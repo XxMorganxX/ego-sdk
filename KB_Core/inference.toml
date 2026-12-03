@@ -1,0 +1,92 @@
+# KB_Core/inference.toml — the ONLY place inference routing lives.
+# Every KB_Core inference task MUST have a [task.<name>] block; startup fails
+# otherwise (kb_core/inference_routing.py holds the registration table and the
+# validation). Providers: local (KB_Inference/Gemma) | claude-cli (claude -p,
+# subscription) | anthropic (Messages API, metered — needs ANTHROPIC_API_KEY) |
+# openai-compatible (a remote /embeddings endpoint; embed only — note text is sent to it).
+# A claude-cli task may also set `effort` (low | medium | high | xhigh | max): how much the
+# model reasons before it answers. Unset, the CLI's default for that model applies.
+# Daemons read this at start: `kb-dev` restart to apply a change.
+
+[provider.claude-cli]
+model = "claude-haiku-4-5-20251001"  # default for the tasks with no override below:
+                              # entity_gate, classify_memory, discover_classes and
+                              # curate_parse. The first three give visibly different
+                              # answers on Haiku 5.5 (it retires more notes as stale and
+                              # picks different classes), so moving them is a decision
+                              # about classifications, not a cost tweak. Haiku 4.5 reasons
+                              # at length by default under `claude -p`; that reasoning is
+                              # most of what these calls cost.
+concurrency = 8               # per-PROCESS ceiling on concurrent `claude -p` calls, shared
+                              # across models on this provider (one subscription). Four
+                              # daemons hold their own router, so system-wide worst case is
+                              # 4x this. Local is capped on the server instead
+                              # (KB_INFERENCE_MAX_CONCURRENCY).
+
+[provider.anthropic]
+model = "claude-sonnet-5"
+
+# [provider.local] takes no model: the local model is whatever KB_Inference
+# serves (OLLAMA_MODEL, swapped via kb-model.sh) — routing never chooses it.
+
+# A remote embedder, for [task.embed] only. Uncomment the block below and set
+# [task.embed] provider = "openai-compatible". url, model and dimensions are required, and
+# dimensions must be 1024: that is the width of every stored vector. The key is named by
+# its environment variable and never written in this file; leave the line out for an
+# endpoint that needs none. Optional keys: query_instruction (a string holding {q}, wrapped
+# around each search query; unset, the bare query is embedded), confidence_strong with
+# confidence_weak (this model's own measured thresholds; unset, search reports its
+# confidence as uncalibrated), send_dimensions (false for an endpoint that rejects a
+# "dimensions" field in the request). Guide: docs/setup/recipes/remote-embedder.md
+#
+# [provider.openai-compatible]
+# url        = "https://example.com/v1"
+# model      = "example-embed"
+# api_key    = { env = "KB_EMBED_API_KEY" }
+# dimensions = 1024
+
+[task.entity_gate]
+provider = "claude-cli"
+
+[task.discover_classes]
+provider = "claude-cli"
+
+[task.classify_memory]
+provider = "claude-cli"
+
+[task.extract_entities]
+provider = "claude-cli"       # heaviest per-memory pass. Haiku 5.5 needs the effort line:
+model = "claude-haiku-5-5"    # at its default effort it misses anchors that Haiku 4.5
+effort = "xhigh"              # finds. On a blind pooled judge "high" scored level with
+                              # Haiku 4.5 and "xhigh" above it, both for a small fraction
+                              # of 4.5's output tokens and latency. The price of "xhigh" is
+                              # that it re-types more of the anchors a note already has.
+
+[task.doc_kind]
+provider = "claude-cli"       # cheap one-label pass on the cheapest Anthropic model, so it
+model = "claude-haiku-5-5"    # never queues behind the single-flight local server
+
+[task.describe_entity]
+provider = "claude-cli"       # same trade-off as doc_kind
+model = "claude-haiku-5-5"
+
+[task.merge_judge]
+provider = "claude-cli"       # same trade-off as doc_kind
+model = "claude-haiku-5-5"
+
+[task.meaning_gate]
+provider = "claude-cli"       # also governs the kb-denoise-instances backfill CLI. Haiku 5.5
+model = "claude-haiku-5-5"    # agrees with 4.5 about as often as 4.5 agrees with itself.
+
+[task.concept_label]
+provider = "claude-cli"
+model = "claude-sonnet-5"     # per-task override beats the [provider.*] default
+
+[task.curate_parse]
+provider = "claude-cli"
+
+[task.embed]
+provider = "local"            # The embedder is chosen once per database. The database
+                              # records which one made its vectors and refuses any other,
+                              # so changing this on a populated database is not supported.
+                              # "local" is the default and keeps note text on this machine.

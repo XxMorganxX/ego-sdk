@@ -1,0 +1,40 @@
+[project]
+name = "ego-os-connectors"
+version = "0.1.0"
+license = "Apache-2.0"
+authors = [{ name = "The ego-OS Authors" }]
+readme = "README.md"
+description = "Connectors for the ego-OS engine: a Markdown notes folder, pushed vault notes, and git-backed file identity"
+requires-python = ">=3.11"
+# Everything this package imports that is not the standard library. The engine is needed
+# only for the connector contract and its pure helpers (kb_core.connectors, kb_core.domain,
+# kb_core.identity, kb_core.paths); a test holds the imports to exactly that.
+dependencies = [
+    "ego-os-core",
+    "python-frontmatter>=1.1",
+    "pydantic>=2.10.4",
+]
+
+[project.urls]
+Homepage = "https://github.com/XxMorganxX/ego-sdk"
+Repository = "https://github.com/XxMorganxX/ego-sdk"
+Issues = "https://github.com/XxMorganxX/ego-sdk/issues"
+Changelog = "https://github.com/XxMorganxX/ego-sdk/blob/main/CHANGELOG.md"
+
+# ego-os-core (KB_Core, import package kb_core) is the sibling engine package;
+# consumed as an editable path dependency. The dependency points this way only: the
+# engine names these connectors by import path in config and never imports this package.
+[tool.uv.sources]
+ego-os-core = { path = "../KB_Core", editable = true }
+
+[dependency-groups]
+dev = [
+    "pytest>=8.0",
+]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/kb_connectors"]

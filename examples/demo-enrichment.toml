@@ -1,0 +1,8 @@
+# enrichment.toml for the README's "Try it in 5 minutes" demo (KB_ENRICHMENT_CONFIG
+# points here). Same format as KB_Core/enrichment.toml.
+#
+# It holds no [[pass]] on purpose. examples/demo-sources.toml keeps the demo notes from
+# ever being queued, but a note an agent writes through add_memory (or the dashboard's
+# new note) is queued by the write itself, whatever the sources say. With no pass here
+# and KB_EMBED_ENABLED=0 beside it, the ingest daemon builds no enricher and settles such
+# a note at once: it is stored and found by its words, and no note is sent to a model.

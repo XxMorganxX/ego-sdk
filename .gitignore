@@ -1,0 +1,52 @@
+# Repository-wide ignores (apply to every package).
+# Packages keep their own .gitignore for project-specific build output.
+
+# OS junk
+.DS_Store
+
+# Python bytecode / caches / environments
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+
+# Tool output: test reports and coverage can embed page text, test data and
+# absolute paths. Also hard-denied from every public export (publish/manifest.py),
+# all but the folder name `coverage`, which this file alone keeps home.
+.coverage
+.coverage.*
+coverage.xml
+htmlcov/
+coverage/
+.nyc_output/
+test-results/
+playwright-report/
+
+# Secrets, repository-wide: any .env in any package is a secret, whether or not
+# the package has an ignore file of its own. Examples stay tracked.
+.env
+.env.*
+!.env.example
+!.env.*.example
+
+# Where the engine's own publishing command keeps its state (pin, last publish,
+# pending coauthors) when it is run in a checkout: one untracked file.
+private/publish-state.json
+
+# A checkout's own files that must never be committed, such as text captured
+# from a live knowledge base. The whole directory stays untracked.
+/private/
+
+# Per-install policy + prompt overlays + engine config — policy.toml.example and
+# kb.toml.example are the committed templates.
+KB_Core/policy.toml
+KB_Core/prompts.local/
+KB_Core/kb.toml
+
+# Backup private keys (age) — keep them outside the repo; this is a backstop.
+kb-backup-key*.txt
+*.agekey
+
+# Database dumps — full plaintext corpus.
+*.dump
+backups/

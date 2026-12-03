@@ -1,0 +1,37 @@
+[project]
+name = "ego-os-agent"
+version = "0.1.0"
+license = "Apache-2.0"
+authors = [{ name = "The ego-OS Authors" }]
+readme = "README.md"
+description = "ego-OS tenant agent: pushes your vault and runs your enrichment on your own Claude login"
+requires-python = ">=3.11"
+# The agent imports one module from outside itself: the note stamper, which lives in
+# ego-os-connectors. ego-os-core stays listed because the connectors are built on it.
+dependencies = [
+    "ego-os-core",
+    "ego-os-connectors",
+]
+
+[project.urls]
+Homepage = "https://github.com/XxMorganxX/ego-sdk"
+Repository = "https://github.com/XxMorganxX/ego-sdk"
+Issues = "https://github.com/XxMorganxX/ego-sdk/issues"
+Changelog = "https://github.com/XxMorganxX/ego-sdk/blob/main/CHANGELOG.md"
+
+[project.scripts]
+kb-agent = "kb_agent.cli:main"
+
+[tool.uv.sources]
+ego-os-core = { path = "../KB_Core", editable = true }
+ego-os-connectors = { path = "../KB_Connectors", editable = true }
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/kb_agent"]
+
+[dependency-groups]
+dev = ["pytest>=8"]

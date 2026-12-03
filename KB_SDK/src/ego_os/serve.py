@@ -1,0 +1,577 @@
+"""`kb serve`: run the engine's services from an installed package, in the foreground.
+
+    kb serve [--config PATH] [--only A,B] [--except A,B]
+
+Five services, each a child process of this one and a module of the same interpreter,
+started with the import path this process has:
+
+    ingest        pulls the configured sources, runs the push receiver, enriches, embeds
+    reanalyze     re-runs enrichment passes over notes whose inputs changed
+    resolve       promotes and merges entities
+    consolidate   derives concepts
+    mcp           the MCP listener an agent connects to, on this machine only
+
+With `[enrichment] llm_passes = false` in the config, the three in the middle only make
+model calls and do not run: the default is `ingest` and `mcp`, `--except` may still name
+the three, and `--only` naming one of them is refused in one line naming the setting.
+
+The dashboard API and the local inference server are not started: neither is needed to
+ingest, embed or serve an agent, the dashboard has a web application beside it that an
+installed package does not carry, and the inference server is a separate program that a
+host points the engine at with `KB_INFERENCE_URL` when its routing uses one.
+
+**Before any child starts.** A child that cannot start exits, and a supervisor restarts
+what exits: a mistake in the config would be the same error printed every thirty seconds
+for ever. So everything that would stop a child at start-up is checked here first, in this
+order, and the first failure is one line on stderr and exit status 1:
+
+1. The config and its sources, exactly as `kb config check` judges them. Every child
+   loads the same file.
+2. The database URL: the variable the config reads it from must be set. No child falls
+   back to an address built from other variables, because none is given the chance.
+3. The receiver's key, when the ingest daemon is selected and the receiver is on. The
+   daemon refuses a missing, short or placeholder key.
+4. The MCP listener's host, when the listener is selected. It is served without
+   authentication, and the MCP library checks the Host header of a request (what stops a
+   web page in a browser on the same machine from reaching it) only for a listener bound
+   to `127.0.0.1`, `localhost` or `::1`. Any other host is refused, another loopback
+   address included.
+5. The ports of the listener and of the receiver: something already listening there
+   would make the child fail to bind.
+6. The inference routing file and the remote embedder's key variable. A daemon and the
+   listener both refuse to start with a routing file that does not validate or a key
+   variable that is unset.
+7. The policy file, which every child loads, and what a selected daemon reads from the
+   enrichment file and the prompt directory as it starts: the passes (ingest and
+   reanalysis), the meaning judge's prompt (ingest, unless `KB_INSTANCE_MEANING_GATE` is
+   `off`), and the concept and area labellers' prompts (consolidation). A prompt is
+   looked for beside the enrichment file in use and then among the ones shipped with the
+   engine, so a host that names an enrichment file of its own needs no prompt beside it;
+   what is refused is a policy that does not load, an enrichment file that does not
+   read, a prompt or schema found in neither place, and, for reanalysis, recrawl passes
+   that are some but not all of the ones a re-crawl reason needs (the daemon finishes
+   with none and stops at start with only some). With the LLM passes off the ingest
+   daemon reads neither its passes nor the meaning judge's prompt, and neither is checked.
+8. The config's `[preferences]`, when it sets any, exactly as an engine opened with it
+   applies them when it builds its `KnowledgeBase`, which every child does: the
+   categories are added to the policy's taxonomy, and each preference must have a place
+   to render in the prompts the install sends. A preference with nowhere to render (a
+   prompt the overlay replaces without its marker, a pass of the host's own, a policy
+   with a taxonomy of its own) would stop every child at start. A config that sets no
+   preference reads nothing more for this check.
+
+Then, when `embed` routes to a remote embedder and embedding is on, that embedder is
+asked for one real embed of one fixed text (never a note), within the probe's five
+seconds. An endpoint that rejects it (HTTP 400, 401, 403 or 404), or answers with a vector
+of another width than every stored vector has, refuses the start in one line naming the
+endpoint and the status or the width; the key and the text are never in it.
+
+Then the database is opened and migrated, once, in this process. An unreachable database,
+a database the engine must not install itself in and a failed migration are refusals too,
+and the children start against a schema that is already current.
+
+**What is only a warning.** An inference provider that is routed to and does not answer
+fails the tasks sent to it, which are retried; the services have other work, and the
+provider may simply come up later. So it is said on stderr and the start goes on. The
+question asked of a provider to learn whether it is there carries no text.
+
+**Each child's environment** is this process's own, with:
+
+- `KB_DATABASE_URL` set to the URL the config points at. The MCP server takes the owner's
+  database from that variable and otherwise builds an address on the local machine, so a
+  config that reads the URL from a variable of the host's own would send that one child
+  to another database. The daemons resolve the same URL either way.
+- `KB_CONFIG` set to the config file in use, so a child reads the file this command
+  chose, the one in the working directory included; removed when there is no file.
+- `KB_SUPERVISOR=none`, which tells the health check that neither launchd nor systemd
+  runs these services, and `PYTHONUNBUFFERED=1`, so a child's lines arrive as written.
+- for the listener only: `KB_MCP_TRANSPORT=http` with the host and port of `[mcp]`, and
+  `KB_MCP_AUTH` and `KB_MCP_PUBLIC_HOSTNAME` removed. Those two belong to the
+  authenticated public listener; left in a shell, one would put an auth wall on this
+  listener and the other would stop it at start-up. `[mcp] transport` is not consulted:
+  a listener is what this command starts.
+
+A child inherits the working directory, where a relative path in the environment still
+means what it meant to the operator. It does not import from there. `python -m` would put
+the working directory first on a child's import path, ahead of the standard library and
+of every installed package, and the `kb` command that ran the checks above has no such
+entry: a file of the host's own named like a module a service imports would pass every
+check and then stop each child at its first import, for ever, and a connector that only
+the working directory holds would be refused here although the children could load it.
+So each child is started with `-P`, and imports exactly what this process can import. A
+host whose connector lives in its working directory puts that directory on `PYTHONPATH`,
+which this process and every child read alike.
+
+**Stopping.** Ctrl-C, SIGTERM or a closed terminal stops every child's process group and
+exits 0. A child that exits by itself with status 0 has finished (the reanalysis daemon
+does when no pass is configured for it) and is not started again; when every child has
+finished that way the command exits 0. A child that fails, or that cannot be started at
+all, is tried again with a growing delay.
+
+**Exit status.** 0 after a stop; 1 for a start that was refused, and when no service is
+left running although one of them never finished cleanly; 2 for a usage error (a service
+name this command does not know, an empty selection, a tenant process).
+
+Only the owner's services are run. Under `KB_TENANT` naming a tenant the command stops at
+once: a tenant process never reads `kb.toml`, and a tenant's services are started by the
+command that knows the tenant registry.
+"""
+from __future__ import annotations
+
+import io
+import os
+import socket
+import sys
+from collections.abc import Mapping, Sequence
+from contextlib import redirect_stderr
+
+import psycopg
+from psycopg.conninfo import conninfo_to_dict
+
+from ego_os.attach import listener_url
+from kb_core.config import (
+    ConfigError,
+    LoadedConfig,
+    command_config_path,
+    load_config,
+    tenant_process,
+)
+from kb_core.config.cli import check_loaded, check_preferences_loaded
+from kb_core.db import SchemaRefusal
+from kb_core.engine import Engine, engine_env, policy_error_for
+from kb_core.inference_probe import PROBE_TIMEOUT, probe_remote_embed, unreachable_providers
+from kb_core.inference_routing import RoutingError, load_embedder_config
+from kb_core.ingest.llm import load_passes, passes_for_phase
+from kb_core.ingest.receiver import InsecureSecretError, require_secret
+from kb_core.policy import PolicyError, load_policy
+from kb_core.preferences import start_up_line
+from kb_core.prompts import PromptResolver, prompts_base_dir
+from kb_core.run_stack import Supervisor
+
+# The services, in the order they are started and listed whatever order was typed.
+SERVICES = ("ingest", "reanalyze", "resolve", "consolidate", "mcp")
+
+# The services that exist only to make model calls. None of them runs for a config with
+# `[enrichment] llm_passes = false`.
+MODEL_SERVICES = ("reanalyze", "resolve", "consolidate")
+
+# The module each service is, run as `python -m <module>` by this interpreter. No console
+# script is looked up, so a child is the code this process was installed with.
+MODULES = {
+    "ingest": "kb_core.ingest.daemon",
+    "reanalyze": "kb_core.analysis.daemon",
+    "resolve": "kb_core.entity_resolve_daemon",
+    "consolidate": "kb_core.consolidate_daemon",
+    "mcp": "kb_mcp.server",
+}
+
+# The hosts the unauthenticated listener may be bound to: the ones for which the MCP
+# server checks a request's Host header (`kb_mcp.server.local_transport_security`). The
+# server is not imported for its own list, because this process has no other use for it;
+# a test holds the two lists together.
+MCP_HOSTS = ("127.0.0.1", "localhost", "::1")
+
+# What this command's own lines start with: the supervisor's on stdout, and refusals and
+# warnings on stderr under the name the operator typed.
+_LABEL = "kb-serve"
+_PROG = "kb serve"
+
+# The variables the engine reads the database URL and the receiver's key from when a
+# config names no other.
+_DSN_ENV = "KB_DATABASE_URL"
+_RECEIVER_SECRET_ENV = "KB_INGEST_SECRET"
+
+# Seconds a connection to a configured port may take before the port counts as free.
+_PORT_PROBE_TIMEOUT = 0.5
+
+
+class ServeRefusal(Exception):
+    """Why `kb serve` will not start. `str(exc)` is the line for the operator, and never
+    holds a credential or a database URL."""
+
+
+def select_services(only: str | None, excluded: str | None) -> list[str]:
+    """The services to run: `only` (all five when None) less `excluded`, in `SERVICES`
+    order whatever order was typed. Both are comma-separated; blanks around a name and
+    empty items are ignored.
+
+    Raises `ValueError`, listing the five names, for a name that is not one of them and
+    for a selection that leaves nothing to run."""
+    known = ", ".join(SERVICES)
+
+    def names(text: str | None) -> set[str]:
+        found = {item.strip() for item in (text or "").split(",")} - {""}
+        unknown = sorted(found - set(SERVICES))
+        if unknown:
+            raise ValueError(f"unknown service {', '.join(map(repr, unknown))}; "
+                             f"the services are {known}")
+        return found
+
+    chosen = set(SERVICES) if only is None else names(only)
+    chosen -= names(excluded)
+    if not chosen:
+        raise ValueError(f"no service is left to run; the services are {known}")
+    return [service for service in SERVICES if service in chosen]
+
+
+def drop_model_services(services: Sequence[str], *, only: str | None,
+                        llm_passes: bool) -> list[str]:
+    """The services to run once the config's `[enrichment] llm_passes` is known.
+
+    On, `services` as they are. Off, `services` without the three that only make model
+    calls (`MODEL_SERVICES`); and when `only` was given and still selects one of them,
+    `ServeRefusal` naming the setting and those services, because the operator asked for
+    something this config cannot run. `--except` may name them as before, unless it
+    leaves nothing but them: then nothing is left to run, and that is refused too, as a
+    selection that leaves no service is, instead of migrating and stopping at once."""
+    if llm_passes:
+        return list(services)
+    asked = [service for service in services if service in MODEL_SERVICES]
+    if only is not None and asked:
+        raise ServeRefusal("enrichment.llm_passes is false; --only names what only makes "
+                           f"model calls: {', '.join(asked)}")
+    kept = [service for service in services if service not in MODEL_SERVICES]
+    if not kept:
+        raise ServeRefusal("enrichment.llm_passes is false; no service is left to run, "
+                           f"because {', '.join(asked)} only make model calls")
+    return kept
+
+
+def child_command(service: str) -> list[str]:
+    """The argv of one service: its module, run by the interpreter running this.
+
+    `-P` keeps the working directory off the child's import path, so the child imports
+    what this process imports and nothing a host keeps beside its `kb.toml` can stand in
+    for an installed module (see the module docstring)."""
+    return [sys.executable, "-P", "-m", MODULES[service]]
+
+
+def child_env(service: str, loaded: LoadedConfig, env: Mapping[str, str],
+              dsn: str) -> dict[str, str]:
+    """The whole environment of one service: `env` with what the module docstring lists
+    laid over it. A new dict every time; `env` is never written."""
+    child = dict(env)
+    child["KB_SUPERVISOR"] = "none"
+    child["PYTHONUNBUFFERED"] = "1"
+    child[_DSN_ENV] = dsn
+    if loaded.path is None:
+        # No file is in use. A blank or stale value must not make a child look for one.
+        child.pop("KB_CONFIG", None)
+    else:
+        child["KB_CONFIG"] = str(loaded.path)
+    if service == "mcp":
+        mcp = loaded.config.mcp
+        child["KB_MCP_TRANSPORT"] = "http"
+        child["KB_MCP_HOST"] = mcp.host
+        child["KB_MCP_PORT"] = str(mcp.port)
+        # The public listener's two settings. With either present this child would not be
+        # the local listener: one adds an auth wall, the other stops it at start-up.
+        child.pop("KB_MCP_AUTH", None)
+        child.pop("KB_MCP_PUBLIC_HOSTNAME", None)
+    return child
+
+
+def start_up_checks(loaded: LoadedConfig, services: Sequence[str],
+                    env: Mapping[str, str]) -> str:
+    """Refuse a start that would leave a child restarting in a loop, and return the
+    database URL the children are given.
+
+    Raises `ServeRefusal` for the first check that fails, in the order of the module
+    docstring. Nothing is started and no database is connected to; the port check makes
+    one loopback connection per configured port."""
+    config = loaded.config
+
+    try:
+        check_loaded(loaded)
+    except ConfigError as exc:
+        raise ServeRefusal(str(exc)) from exc
+
+    url = config.database.url
+    dsn = (url.resolve(env) or "").strip()
+    if not dsn:
+        raise ServeRefusal(f"database.url: the environment variable "
+                           f"{url.env_name or _DSN_ENV} is not set")
+
+    receiver = config.ingest.receiver
+    with_receiver = "ingest" in services and receiver.enabled
+    if with_receiver:
+        try:
+            require_secret(receiver.secret.resolve(env))
+        except InsecureSecretError as exc:
+            # The check words its refusal for the engine's own variable. A config that
+            # reads the key from another one is told about the variable it has to set.
+            named = receiver.secret.env_name or _RECEIVER_SECRET_ENV
+            raise ServeRefusal(str(exc).replace(_RECEIVER_SECRET_ENV, named)) from exc
+
+    with_listener = "mcp" in services
+    if with_listener and config.mcp.host not in MCP_HOSTS:
+        # The value is not repeated: what the operator needs is the three that are taken.
+        raise ServeRefusal("[mcp] host must be 127.0.0.1, localhost or ::1 for the listener "
+                           "kb serve starts (it serves without authentication)")
+
+    if with_listener and _in_use(config.mcp.host, config.mcp.port):
+        raise ServeRefusal(f"[mcp] port {config.mcp.port} on {config.mcp.host} is in use")
+    if with_receiver and _in_use(receiver.host, receiver.port):
+        raise ServeRefusal(
+            f"[ingest] receiver port {receiver.port} on {receiver.host} is in use")
+
+    # The routing as the children will read it: the file `[files] inference` names when
+    # the config names one. Loading the embedder's settings validates the whole file
+    # first, as a daemon does. Only the file and the key's presence are examined; no
+    # client is built here, and the embedder is never asked anything by this check.
+    view = engine_env(config, env)
+    try:
+        embedder = load_embedder_config(view)
+    except RoutingError as exc:
+        raise ServeRefusal(str(exc)) from exc
+    except (OSError, ValueError) as exc:
+        # What the loader does not put in words of its own: a file that is not TOML, a
+        # directory, a file this process may not read. Each stops a daemon just the same.
+        raise ServeRefusal("the inference routing file does not load "
+                           f"({type(exc).__name__}: {exc})") from exc
+    key = embedder.api_key
+    if key is not None and not (key.resolve(view) or "").strip():
+        raise ServeRefusal(f"the inference routing names {key.env_name} for the embedding "
+                           "endpoint's key, and that variable is not set")
+
+    _check_policy_and_prompts(services, view, loaded, env)
+
+    # Last, and whatever is selected: every child builds a `KnowledgeBase`, and that is
+    # where an engine applies its preferences. With none set this reads and imports
+    # nothing.
+    try:
+        check_preferences_loaded(loaded, env)
+    except PolicyError as exc:
+        raise ServeRefusal(str(exc)) from exc
+    return dsn
+
+
+def _check_policy_and_prompts(services: Sequence[str], view: Mapping[str, str],
+                              loaded: LoadedConfig, env: Mapping[str, str]) -> None:
+    """Load what a selected child loads from the policy file, the enrichment file and
+    the prompt directory before it does anything else, and raise `ServeRefusal` for the
+    first of them that does not load. `view` is the environment as the config sees it
+    (`engine_env(loaded.config, env)`), which is how the children read all three. A
+    policy file that `[files] policy` names and that does not load is reported as named
+    there, as the engine reports it, not by the variable the view carries it in.
+
+    Nothing is sent anywhere: the files are read and their prompts expanded, as each
+    daemon does once at start. With `[enrichment] llm_passes = false` the ingest daemon
+    reads neither its passes nor the meaning judge's prompt, so neither is checked: the
+    policy is all that is left."""
+    llm_passes = loaded.config.enrichment.llm_passes
+    try:
+        # The loader says on stderr when it falls back to the built-in policy. Every
+        # child says so too, under its own name; once more here would only be noise.
+        with redirect_stderr(io.StringIO()):
+            policy = load_policy(view)
+    except PolicyError as exc:
+        raise ServeRefusal(str(policy_error_for(exc, loaded.config, env, loaded.path))) from exc
+    except OSError as exc:
+        # A policy path that names a directory, or a file this process may not read: the
+        # loader words only a missing file and one that is not TOML.
+        raise ServeRefusal(f"the policy file does not load ({type(exc).__name__}: {exc})") from exc
+
+    if llm_passes and ("ingest" in services or "reanalyze" in services):
+        try:
+            passes = load_passes(view, policy)
+        except PolicyError as exc:
+            raise ServeRefusal(f"the enrichment passes do not load: {exc}") from exc
+        except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+            # A file a pass names that is nowhere, a file that is not TOML or not JSON, a
+            # pass with no name, a `pass` that is not a list of tables: each stops the
+            # daemon the same way it stops this.
+            raise ServeRefusal("the enrichment passes do not load "
+                               f"({type(exc).__name__}: {exc})") from exc
+        recrawl = passes_for_phase(passes, "recrawl")
+        if "reanalyze" in services and recrawl:
+            # The reanalysis daemon finishes when no recrawl pass is configured, and
+            # stops at start when some are and not every pass a re-crawl reason needs.
+            # Imported here: only that daemon's rule is wanted, and only for this check.
+            from kb_core.analysis.daemon import validate_recrawl_passes
+            try:
+                validate_recrawl_passes(recrawl)
+            except RuntimeError as exc:
+                raise ServeRefusal(f"the enrichment passes do not load: {exc}") from exc
+
+    names: list[str] = []
+    if "ingest" in services and llm_passes and _meaning_gate_on(view):
+        from kb_core.meaning_judge import SYSTEM_FILE as meaning_prompt
+        names.append(meaning_prompt)
+    if "consolidate" in services:
+        # Imported here: the module behind the area labeller loads the graph libraries,
+        # which a start without the consolidation daemon has no use for.
+        from kb_core.concept_judge import SYSTEM_FILE as concept_prompt
+        from kb_core.consolidate import env_flag
+        from kb_core.lobes import LOBE_SYSTEM_FILE
+        names.append(concept_prompt)
+        if env_flag(view.get("KB_CONSOLIDATE_LOBES"), True):
+            names.append(LOBE_SYSTEM_FILE)
+    prompts = PromptResolver(policy, prompts_base_dir(view))
+    for name in names:
+        try:
+            prompts.load(name)
+        except PolicyError as exc:
+            raise ServeRefusal(str(exc)) from exc
+
+
+def _meaning_gate_on(env: Mapping[str, str]) -> bool:
+    """Whether the ingest daemon builds its meaning judge, read as the daemon reads it."""
+    return env.get("KB_INSTANCE_MEANING_GATE", "on").strip().lower() != "off"
+
+
+def _in_use(host: str, port: int) -> bool:
+    """Whether something accepts a connection on `host` and `port` right now.
+
+    Decided by connecting, not by binding: a bind would have to use the very socket
+    options the child's server uses to agree with it about what counts as taken."""
+    try:
+        with socket.create_connection((host, port), timeout=_PORT_PROBE_TIMEOUT):
+            return True
+    except (OSError, OverflowError):
+        # Refused, unreachable, unresolvable, timed out, or a port no socket can name:
+        # nothing listens there. Whether the child can bind it is the child's to find out.
+        return False
+
+
+def migrate_database(loaded: LoadedConfig, dsn: str, env: Mapping[str, str]) -> list[str]:
+    """Apply the pending migrations in this process and return their names.
+
+    Through the engine, like every process that migrates: the engine opens the
+    connection, puts it on the config's schema and runs the start-up check first.
+
+    Done here, before any child starts, so that a database that cannot be reached or
+    must not be installed into stops the command once instead of stopping every child
+    again and again. The pool it opens holds one connection and is closed before this
+    returns.
+
+    Raises `ServeRefusal` for a URL the driver cannot read, a database that does not
+    answer, one the engine refuses to start in, and a migration that fails. The text
+    names the variable the URL is read from and never the URL: what the driver reports
+    has the URL and its password taken out, and a URL the driver cannot read is not
+    quoted at all, because the driver's complaint about one repeats pieces of it."""
+    variable = loaded.config.database.url.env_name or _DSN_ENV
+    try:
+        password = str(conninfo_to_dict(dsn).get("password") or "")
+    except psycopg.Error as exc:
+        raise ServeRefusal(f"database.url: the value of {variable} is not a database URL "
+                           "or connection string the driver can read") from exc
+
+    def reason(exc: Exception) -> str:
+        text = " ".join(str(exc).split())
+        for secret in (dsn, password):
+            if secret:
+                text = text.replace(secret, "<hidden>")
+        return text or type(exc).__name__
+
+    try:
+        engine = Engine.open(loaded, dsn=dsn, max_size=1, env=env)
+        try:
+            return engine.migrate()
+        finally:
+            engine.close()
+    except SchemaRefusal as exc:
+        # The problem, then on the following lines what to change or the SQL to run.
+        raise ServeRefusal(str(exc)) from exc
+    except psycopg.OperationalError as exc:
+        # Also what a pool raises when no connection could be had within its own limit.
+        raise ServeRefusal(
+            f"the database {variable} names cannot be reached ({reason(exc)})") from exc
+    except psycopg.Error as exc:
+        raise ServeRefusal(f"the migration failed in the database {variable} names "
+                           f"({type(exc).__name__}: {reason(exc)})") from exc
+
+
+def remote_embedder_check(loaded: LoadedConfig, env: Mapping[str, str], *,
+                          timeout: float = PROBE_TIMEOUT) -> None:
+    """Prove a remote embedder before anything starts: when `embed` routes to one and
+    embedding is on, send it one real embed of one fixed text, and raise `ServeRefusal`
+    when it rejects that embed (400, 401, 403, 404) or answers with a vector of another
+    width than every stored vector has. The line names the endpoint and the status or the
+    width, never the key or the text.
+
+    Nothing is sent for a local embedder or with embedding off. An endpoint that does not
+    answer within `timeout`, or answers with a failure that may pass, is left to
+    `inference_warnings`, as before. The routing was loaded by `start_up_checks`."""
+    if not loaded.config.embedding.enabled:
+        return
+    view = engine_env(loaded.config, env)
+    embedder = load_embedder_config(view)
+    if embedder.provider == "local":
+        return
+    line = probe_remote_embed(embedder, view, timeout=timeout)
+    if line is not None:
+        raise ServeRefusal(f"the remote embedder at {line}; nothing was started")
+
+
+def inference_warnings(loaded: LoadedConfig, env: Mapping[str, str], *,
+                       timeout: float = 5.0) -> list[str]:
+    """One line for each inference provider the routing sends a task to and that does
+    not answer: the local inference server, a remote embedder. Empty when all answer.
+
+    Never a reason to stop. The routing was loaded by `start_up_checks`, so reading it
+    again here does not fail; a provider is asked whether it is there with a request that
+    carries no text."""
+    return [
+        f"the {found.provider} inference provider is unreachable at {found.target} "
+        f"({found.detail}); tasks that need it: {', '.join(found.tasks)}; "
+        "they fail until it answers"
+        for found in unreachable_providers(engine_env(loaded.config, env), timeout=timeout)
+    ]
+
+
+def main(config: str | None = None, *, only: str | None = None,
+         excluded: str | None = None, env: Mapping[str, str] | None = None) -> int:
+    """Run `kb serve` and return its exit status.
+
+    `config` is the path given on the command line, if any; `only` and `excluded` are the
+    two selections as typed; `env` is the environment to read and to hand the children
+    (the process's own when omitted). Refusals and warnings go to stderr under the
+    command's name; the supervisor's lines and each child's output go to stdout."""
+    env = os.environ if env is None else env
+
+    tenant = tenant_process(env)
+    if tenant is not None:
+        _say("runs the owner's services; for a tenant use kb-run --tenant <slug>")
+        return 2
+    try:
+        services = select_services(only, excluded)
+    except ValueError as exc:
+        _say(str(exc))
+        return 2
+
+    try:
+        loaded = load_config(command_config_path(config, env=env), env=env)
+        services = drop_model_services(services, only=only,
+                                       llm_passes=loaded.config.enrichment.llm_passes)
+        dsn = start_up_checks(loaded, services, env)
+        remote_embedder_check(loaded, env)
+        migrate_database(loaded, dsn, env)
+    except (ConfigError, ServeRefusal) as exc:
+        _say(str(exc))
+        return 1
+    for line in inference_warnings(loaded, env):
+        _say(f"warning: {line}")
+
+    where = loaded.path if loaded.path is not None else "the environment (no kb.toml)"
+    print(f"[{_LABEL}] config: {where}", flush=True)
+    preferences = start_up_line(loaded.config.preferences,
+                                None if loaded.path is None else str(loaded.path))
+    if preferences is not None:
+        print(f"[{_LABEL}] {preferences}", flush=True)
+    if "mcp" in services:
+        # The address `kb mcp --attach` works out from the same config, built by the
+        # same function, so what is printed here is what an agent attaches to.
+        listener = loaded.config.mcp
+        print(f"[{_LABEL}] MCP listener: {listener_url(listener.host, listener.port)}",
+              flush=True)
+    print(f"[{_LABEL}] starting: {', '.join(services)} (Ctrl-C stops everything)", flush=True)
+
+    return Supervisor(
+        services, command=child_command,
+        env=lambda service: child_env(service, loaded, env, dsn),
+        label=_LABEL, restart_clean_exit=False).run()
+
+
+def _say(line: str) -> None:
+    print(f"{_PROG}: {line}", file=sys.stderr, flush=True)

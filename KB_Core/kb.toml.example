@@ -1,0 +1,106 @@
+# kb.toml: one engine instance, typed and validated.
+#
+# Copy to kb.toml (gitignored) and name it with KB_CONFIG=/absolute/path/to/kb.toml.
+# A process reads this file only when it is told to. Check it with:
+#   python -m kb_core.config check kb.toml
+# These variables still override it, so each service can keep its own values:
+#   KB_DATABASE_URL  KB_TICK_SECONDS  KB_INGEST_RECEIVER  KB_INGEST_HOST  KB_INGEST_PORT
+#   KB_INGEST_SECRET  KB_MCP_TRANSPORT  KB_MCP_HOST  KB_MCP_PORT
+
+# Where the engine keeps its tables, and who installs what.
+#   schema = "public"    a database that already holds the engine's tables. Nothing about
+#                        it changes, and existing tables are never moved.
+#   schema = "kb"        (the value when the key is left out) a new database, or one a
+#                        host application also uses. The engine then creates, reads and
+#                        changes nothing outside that schema.
+#   mode = "managed"     the engine may create a missing extension and its schema.
+#   mode = "integrated"  a database someone else administers. The engine creates only its
+#                        schema, and stops with the SQL to run for anything else.
+# The role, the schema and the extensions for a shared database are set up in
+# docs/setup/recipes/shared-database.md.
+[database]
+url    = { env = "KB_DATABASE_URL" }   # a secret is always a reference, never a value
+schema = "public"
+mode   = "managed"
+
+# A source's name is stored on every node it produces. Renaming a source re-keys its nodes.
+[[source]]
+name      = "obsidian"
+connector = "kb_connectors.obsidian:ObsidianAdapter"
+every     = "tick"                     # once per heartbeat; or a duration such as "5m"
+enrich    = true
+[source.options]
+vault = "/Users/you/Notes"
+layer = "Obsidian"
+stamp = true
+
+[[source]]
+name      = "orders"
+connector = "kb_core.connectors:RecordDecoder"
+every     = "1m"
+enrich    = false
+
+[ingest]
+tick     = "20s"
+receiver = { enabled = true, host = "127.0.0.1", port = 8030, secret = { env = "KB_INGEST_SECRET" } }
+
+[mcp]
+transport = "http"                     # stdio | http | streamable-http | sse
+host      = "127.0.0.1"
+port      = 3000
+
+# false stops note embedding: notes are still ingested and enriched and get no vector, so
+# a database filled that way is searched by keyword. The switch covers note vectors only:
+# entities, concepts and search queries are embedded whatever it says, and with a remote
+# embedder their text is still sent to the provider. Which embedder is used is not set
+# here: the inference file's [task.embed] chooses it, the local server by default. A
+# remote embedder sends text to its provider and is chosen once per database:
+# docs/setup/recipes/remote-embedder.md.
+[embedding]
+enabled = true
+
+# false runs no LLM pass: notes are ingested, embedded and searched, and nothing is sent to
+# a model that completes text. No enrichment file or prompt is read (a [files] enrichment
+# path is then allowed and ignored), the re-analysis, entity-resolution and consolidation
+# daemons refuse to start, and a [preferences] value is refused, having nowhere to render.
+# Left out, it is true. No variable sets it.
+[enrichment]
+llm_passes = true
+
+# Each path is optional and resolves beside this file. Left out, the engine looks in the
+# working directory and then uses the defaults shipped with it.
+# [files]
+# policy     = "policy.toml"
+# inference  = "inference.toml"
+# enrichment = "enrichment.toml"
+
+# Prompt preferences: values the engine renders into sentences it writes itself, at fixed
+# places in its prompts, each checked when this file is read and refused with its setting
+# named. docs/setup/recipes/preferences.md lists the settings and what each one reaches.
+# [preferences]
+# domain = "Support tickets, call notes and runbooks for a payments product."
+
+# [preferences.entities]
+# categories = [
+#   { name = "customer", kind = "organization", description = "a business that uses the product" },
+#   { name = "incident", kind = "event",        description = "a dated outage or service problem" },
+# ]
+# prioritize   = ["customer accounts", "product features"]
+# deprioritize = ["ticket numbers", "agent signatures"]
+
+# [preferences.entities.examples]
+# durable     = ["Orchard Pay", "chargeback dispute"]
+# local       = ["tier two escalation"]
+# not_durable = ["TCK-48213", "weekly support sync"]
+
+# [preferences.descriptions]
+# max_chars = 100
+# lead_with = "what the thing is to a support agent"
+
+# [preferences.concepts]
+# name_max_words        = 5
+# description_sentences = 2
+# emphasize             = "the customer problem and the product area involved"
+
+# [preferences.documents]
+# kinds = ["support ticket", "call notes", "runbook"]

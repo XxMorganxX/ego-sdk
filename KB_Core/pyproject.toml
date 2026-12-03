@@ -1,0 +1,99 @@
+[project]
+name = "ego-os-core"
+version = "0.1.0"
+license = "Apache-2.0"
+authors = [{ name = "The ego-OS Authors" }]
+description = "Hierarchical knowledge-base engine: storage, ingestion, enrichment, migrations, and the dashboard API"
+requires-python = ">=3.11"
+dependencies = [
+    "psycopg[binary]>=3.1",
+    "psycopg-pool>=3.2",
+    "python-frontmatter>=1.1",
+    "fastapi>=0.110",
+    "uvicorn[standard]>=0.29",
+    "anthropic>=0.40",
+    "igraph>=0.11",
+    "leidenalg>=0.10",
+    "html2text>=2024.2",
+    "pyjwt[crypto]>=2.8",
+    "pydantic>=2.10.4",
+]
+
+[project.urls]
+Homepage = "https://github.com/XxMorganxX/ego-sdk"
+Repository = "https://github.com/XxMorganxX/ego-sdk"
+Issues = "https://github.com/XxMorganxX/ego-sdk/issues"
+Changelog = "https://github.com/XxMorganxX/ego-sdk/blob/main/CHANGELOG.md"
+
+[project.scripts]
+# Command names preserved so existing cron/launchd/scripts keep working;
+# they now resolve to the kb_core package.
+kb-mcp-sync = "kb_core.cli:main"
+kb-mcp-ingestd = "kb_core.ingest.daemon:main"
+kb-mcp-reanalyzed = "kb_core.analysis.daemon:main"
+kb-mcp-entity-resolved = "kb_core.entity_resolve_daemon:main"
+kb-dashboard-api = "dashboard.api.app:main"
+kb-reset-entities = "kb_core.reset_entities:main"
+kb-prune-instances = "kb_core.prune_instances:main"
+kb-denoise-instances = "kb_core.denoise_instances:main"
+kb-embed-backfill = "kb_core.embed_backfill:main"
+kb-consolidate = "kb_core.consolidate_cli:main"
+kb-mcp-consolidated = "kb_core.consolidate_daemon:main"
+kb-healthcheck = "kb_core.healthcheck:main"
+kb-tenant = "kb_core.tenant_cli:main"
+kb-agent-gateway = "kb_core.gateway.app:main"
+kb-backup = "kb_core.backup:main"
+kb-entity-hygiene = "kb_core.entity_hygiene:main"
+kb-check-publishable = "kb_core.publish.check:main"
+kb-publish = "kb_core.publish.cli:main"
+kb-import-pr = "kb_core.publish.import_pr:main"
+kb-run = "kb_core.run_stack:main"
+kb-policy = "kb_core.policy:main"
+kb-turns-rebuild = "kb_core.turns_rebuild:main"
+kb-library = "kb_core.library_client:main"
+
+[dependency-groups]
+dev = [
+    "pytest>=8.0",
+    "httpx>=0.27",
+    "pytest-cov>=5.0",
+    # The packaged-defaults test builds the wheel in-process: no build isolation, no network.
+    "hatchling>=1.24",
+]
+# The built-in connectors (a Markdown notes folder, pushed vault notes, git-backed
+# identity) live in a package of their own that depends on this one, so the engine cannot
+# require them: [project] dependencies above does not list them, and neither does the
+# published metadata. A checkout still needs them, for the default sources and for this
+# package's own tests, so `uv sync` installs them through this group. It is a group of its
+# own, and not part of dev, so that a sync without the dev group installs it too.
+connectors = ["ego-os-connectors"]
+
+[tool.uv]
+default-groups = ["dev", "connectors"]
+
+# ego-os-connectors (KB_Connectors, import package kb_connectors) is the sibling package;
+# consumed as an editable path dependency. The engine names its classes by import path in
+# config and never imports it.
+[tool.uv.sources]
+ego-os-connectors = { path = "../KB_Connectors", editable = true }
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+# The dashboard web UI lives in the KB_Frontend directory of this repository; only the
+# Python API package ships in the wheel alongside the engine.
+[tool.hatch.build.targets.wheel]
+packages = ["src/kb_core", "dashboard"]
+
+# The default routing, enrichment passes, prompts and schemas ship inside the wheel from
+# the single copies at this project's root, so an installed engine needs no checkout.
+[tool.hatch.build.targets.wheel.force-include]
+"inference.toml"      = "kb_core/_defaults/inference.toml"
+"enrichment.toml"     = "kb_core/_defaults/enrichment.toml"
+"prompts"             = "kb_core/_defaults/prompts"
+"schemas"             = "kb_core/_defaults/schemas"
+"policy.toml.example" = "kb_core/_defaults/policy.toml.example"
