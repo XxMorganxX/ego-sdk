@@ -1,17 +1,25 @@
 """Which inference providers the routing needs, and whether each one answers.
 
 Two providers are servers this process can ask: the local inference server and a remote
-OpenAI-compatible embedder. A health signal that requires the local server on an install
-that routes nothing to it reports a failure that is not one, and an install that embeds
-remotely wants to know its endpoint is there before the first note is sent. Two questions
-are answered here.
+OpenAI-compatible endpoint, which may serve completion tasks, the embedder or both. A
+third is a command on this machine, the `claude` CLI, which can be asked whether it is
+there and signed in. A
+health signal that requires the local server on an install that routes nothing to it
+reports a failure that is not one, and an install that sends its notes to a remote
+endpoint wants to know it is there before the first note is sent. Two questions are
+answered here.
 
 "Is it routed to" is asked here by every caller: the start-up warning of `kb serve`,
 `kb-healthcheck` and the dashboard's `/healthz` (`local_inference_in_use`,
 `remote_embedder`, `routing_view`).
 
 "Does it answer" is asked here by `kb serve` for both providers (`unreachable_providers`)
-and by `kb-healthcheck` for a remote embedder (`probe_remote`). "Does it embed" is asked
+and by `kb-healthcheck` for a remote embedder (`probe_remote`). `kb serve` asks only about
+tasks its install uses: with the LLM passes off it passes `completions=False`, the
+completion tasks are left out of every provider's list, and a provider that only they
+route to is not asked at all. With embedding off it passes `embedding=False`, and the
+same holds for `embed`: an install with no embedder asks no embedding provider anything.
+"Does it embed" is asked
 here by `kb serve` alone, of a remote embedder, before it starts anything
 (`probe_remote_embed`). The two health signals still make their own request to the local
 server: each had one before this module, with its own time limit and its own wording,
@@ -22,25 +30,37 @@ What is asked, and nothing else:
 
   local               GET <KB_INFERENCE_URL>/health, with the inference token when one is
                       set. Healthy is HTTP 200.
-  openai-compatible   GET <url>/models, with the bearer key when its variable is set.
-                      Reachable is any answer except 401 or 403: an endpoint that has no
-                      such route is still there, and only a refused key is a finding.
+  openai-compatible   GET <url>/models, with the bearer key when its variable is set:
+                      the address and the key of the routing file's one block, whichever
+                      kind of task routes there. Reachable is any answer except 401 or
+                      403: an endpoint that has no such route is still there, and only a
+                      refused key is a finding.
 
 Neither request has a body. No note, query or prompt is sent, no model is run and no
 inference client is built. A redirect is never followed: the token and the key are for the
 configured address only.
 
-`probe_remote_embed` is the exception, and the one inference call site here (it has its
-row in the inference map): one real embed of one fixed text (`EMBED_PROBE_TEXT`), never a
-note, through the remote client the engine embeds with, built with this module's time
-limit. It is asked only when `embed` routes to a remote embedder and embedding is on.
+`embed_probe` is the exception, and the one inference call site here (it has its row in
+the inference map): one real embed of one fixed text (`EMBED_PROBE_TEXT`), never a note,
+through the remote client the engine embeds with, built with this module's time limit.
+`kb serve` asks it, through `probe_remote_embed`, which keeps only the refusal, and only
+when `embed` routes to a remote embedder and embedding is on. `kb init` asks it of the
+endpoint it is about to write into a routing file (`ego_os.init`), before any file is
+kept, and reads from it also whether the width was verified.
 
 Nothing returned from here holds a credential. An address is shown as scheme, host, port
 and path; the reason for a failure has the token, the key and any password written into a
 URL taken out of it.
 
-The claude-cli, anthropic and agent providers are not asked: none is a server with an
-address to try, and the Claude login has its own check (`kb_core.claude_auth`).
+The anthropic and agent providers are not asked: neither is a server with an address to
+try. The claude-cli provider has no address either, and it is asked another way
+(`claude_cli_unready`): `claude auth status` is run, through the one reader of the CLI's
+sign-in (`kb_core.ingest.claude_cli_client.cli_login_status`), and a CLI that is missing,
+cannot be read, is signed out, or whose sign-in ends within days is named with the tasks
+routed to it. The first three cannot run those tasks; the last still runs them, and the
+finding says which it is (`Unreachable.serving`). `kb serve` asks it at start, and only
+while the LLM passes are on. That command sends no text to a model and prints no
+credential, and nothing returned from it holds one or an email address.
 """
 from __future__ import annotations
 
@@ -54,10 +74,15 @@ from dataclasses import dataclass
 
 from kb_core.config import config_path, load_config
 from kb_core.inference_routing import (
+    COMPLETION,
+    EMBED,
     EMBED_DIMENSIONS,
+    TASKS,
     EmbedderConfig,
+    OpenAIEndpoint,
     build_embedding_client,
     load_embedder_config,
+    load_openai_endpoint,
     load_routing,
 )
 from kb_core.ingest.inference import LOCAL_INFERENCE_URL, InferenceError, inference_auth_headers
@@ -69,6 +94,9 @@ PROBE_TIMEOUT = 5.0
 
 LOCAL = "local"
 REMOTE = "openai-compatible"
+CLAUDE_CLI = "claude-cli"
+# The names a routing file may give that provider.
+_CLAUDE_CLI_NAMES = (CLAUDE_CLI, "claude-p")
 
 _KEY_REFUSED = (401, 403)
 _REDACTED = "<secret>"
@@ -87,10 +115,15 @@ _EMBED_REJECTED = (400, 401, 403, 404)
 class Unreachable:
     """One provider that is routed to and did not pass its probe. Safe to print."""
 
-    provider: str              # "local" or "openai-compatible"
-    target: str                # scheme://host[:port]/path, no userinfo, no query
+    provider: str              # "local", "openai-compatible" or "claude-cli"
+    target: str                # scheme://host[:port]/path, no userinfo, no query; for
+                               # claude-cli the executable asked, or its name when absent
     tasks: tuple[str, ...]     # the routed task names that need it, sorted
     detail: str                # one line; never a credential
+    serving: bool = False      # True when the provider runs its tasks all the same: a
+                               # claude-cli that is signed in and gives an end of sign-in
+                               # in sight. Then the finding is a notice that the tasks
+                               # will stop, and a caller must not say that they fail.
 
 
 def routing_view(env: Mapping[str, str] | None = None) -> Mapping[str, str]:
@@ -150,17 +183,27 @@ def probe_remote(config: EmbedderConfig, env: Mapping[str, str] | None = None, *
     return None if detail is None else f"{target} {detail}"
 
 
-def probe_remote_embed(config: EmbedderConfig, env: Mapping[str, str] | None = None, *,
-                       timeout: float = PROBE_TIMEOUT) -> str | None:
-    """One line saying why the remote embedder will not embed for this install, or None.
+@dataclass(frozen=True)
+class EmbedProbe:
+    """What one embed of the probe text showed about a remote embedder.
 
-    One real embed of `EMBED_PROBE_TEXT`, through the client the engine embeds with, given
-    `timeout` for the request. The line starts with the address asked and gives the status
-    of a rejection (400, 401, 403, 404) or the width of a vector that is not the one every
-    stored vector has. It never holds the key, the text sent, or anything the endpoint
-    said. None when the vector came back at that width, and also when nothing answered,
-    the request timed out, or the endpoint answered with any other failure: those may pass,
-    and whether the endpoint is there at all is `probe_remote`'s to say."""
+    `refusal` is one line saying why the embedder will not embed for this install, or
+    None. `verified` is whether a vector came back at the width every stored vector has.
+    Both are empty when nothing answered, the request timed out, or the endpoint answered
+    with a failure that is not a rejection: nothing is refused, and nothing was verified
+    either."""
+    refusal: str | None
+    verified: bool
+
+
+def embed_probe(config: EmbedderConfig, env: Mapping[str, str] | None = None, *,
+                timeout: float = PROBE_TIMEOUT) -> EmbedProbe:
+    """One real embed of `EMBED_PROBE_TEXT`, through the client the engine embeds with,
+    given `timeout` for the request, and what it showed.
+
+    The refusal line starts with the address asked and gives the status of a rejection
+    (400, 401, 403, 404) or the width of a vector that is not the one every stored vector
+    has. It never holds the key, the text sent, or anything the endpoint said."""
     env = os.environ if env is None else env
     target = f"{_printable((config.url or '').rstrip('/'))}/embeddings"
     client = build_embedding_client(env, config, timeout=timeout)
@@ -169,19 +212,48 @@ def probe_remote_embed(config: EmbedderConfig, env: Mapping[str, str] | None = N
     except InferenceError as exc:
         status = getattr(exc, "status", None)
         if status in _EMBED_REJECTED:
-            return f"{target} rejected a one-text embed (HTTP {status})"
-        return None
+            return EmbedProbe(f"{target} rejected a one-text embed (HTTP {status})", False)
+        return EmbedProbe(None, False)
     width = len(vectors[0])
     if width != EMBED_DIMENSIONS:
-        return (f"{target} answered a one-text embed with a vector of {width} values; "
-                f"every stored vector has {EMBED_DIMENSIONS}")
-    return None
+        return EmbedProbe(f"{target} answered a one-text embed with a vector of {width} "
+                          f"values; every stored vector has {EMBED_DIMENSIONS}", False)
+    return EmbedProbe(None, True)
+
+
+def probe_remote_embed(config: EmbedderConfig, env: Mapping[str, str] | None = None, *,
+                       timeout: float = PROBE_TIMEOUT) -> str | None:
+    """One line saying why the remote embedder will not embed for this install, or None.
+
+    The refusal of `embed_probe`: one real embed of one fixed text. None when the vector
+    came back at the stored width, and also when nothing answered, the request timed out,
+    or the endpoint answered with any other failure: those may pass, and whether the
+    endpoint is there at all is `probe_remote`'s to say. A caller that has to tell a
+    verified width from no answer asks `embed_probe` itself."""
+    return embed_probe(config, env, timeout=timeout).refusal
 
 
 def unreachable_providers(env: Mapping[str, str] | None = None, *,
-                          timeout: float = PROBE_TIMEOUT) -> list[Unreachable]:
-    """Every provider some task routes to that did not pass its probe, the local server
-    first. A provider nothing routes to is not asked.
+                          timeout: float = PROBE_TIMEOUT,
+                          completions: bool = True,
+                          embedding: bool = True) -> list[Unreachable]:
+    """Every provider some task in use routes to that did not pass its probe, the local
+    server first. A provider nothing in use routes to is not asked.
+
+    `completions=False` is for an install that runs no LLM pass (`[enrichment] llm_passes
+    = false`): its completion tasks are routed, because a routing file names every task,
+    and never run. They are left out of every provider's tasks, so a provider that only
+    they route to gets no request, and one that also embeds is named for `embed` alone.
+
+    `embedding=False` is for an install with embedding off (`[embedding] enabled = false`):
+    it has no embedder, so `embed` is routed, because a routing file names every task, and
+    never run. It is left out the same way: the local server that only `embed` routes to
+    (the shipped route) gets no request and no line, and an endpoint that also completes
+    is named for its completion tasks alone.
+
+    The OpenAI-compatible endpoint is asked at the address and with the key of its own
+    block, whichever kind of task routes to it: the embedder's config would answer for
+    the local server whenever `embed` is local.
 
     Strict where the two questions above are lenient: a routing file that cannot be read
     raises `RoutingError`, because a caller that warns about providers has to know which
@@ -191,8 +263,11 @@ def unreachable_providers(env: Mapping[str, str] | None = None, *,
     routes = load_routing(env)
 
     def tasks_of(provider: str) -> tuple[str, ...]:
-        return tuple(sorted(name for name, route in routes.items()
-                            if route.provider == provider))
+        return tuple(sorted(
+            name for name, route in routes.items()
+            if route.provider == provider
+            and (completions or TASKS[name].kind != COMPLETION)
+            and (embedding or TASKS[name].kind != EMBED)))
 
     found: list[Unreachable] = []
     if tasks_of(LOCAL):
@@ -200,10 +275,81 @@ def unreachable_providers(env: Mapping[str, str] | None = None, *,
         if detail is not None:
             found.append(Unreachable(LOCAL, target, tasks_of(LOCAL), detail))
     if tasks_of(REMOTE):
-        target, detail = _ask_remote(load_embedder_config(env), env, timeout)
+        # A task routes there, so the loader has already refused a file with no block.
+        target, detail = _ask_remote(load_openai_endpoint(env), env, timeout)
         if detail is not None:
             found.append(Unreachable(REMOTE, target, tasks_of(REMOTE), detail))
     return found
+
+
+def claude_cli_unready(env: Mapping[str, str] | None = None, *,
+                       timeout: float = PROBE_TIMEOUT) -> Unreachable | None:
+    """The `claude` CLI as a provider that cannot serve the completion tasks routed to
+    it, or is signed in with the end of its sign-in in sight, or None.
+
+    None when no completion task routes to claude-cli (then the CLI is not run at all),
+    and when the CLI is signed in with no end of sign-in in sight. Otherwise the provider
+    `claude-cli`, the sorted names of the tasks routed to it, and one of five details:
+
+        claude was not found on PATH
+        its sign-in could not be read
+        claude is signed out
+        its sign-in ends in N days (date)
+        claude gives an end of sign-in less than a day ahead, or past (date)
+
+    With the first three the tasks fail, and `serving` is False. With the last two the
+    CLI is signed in and the tasks run: `serving` is True, and the finding is a notice
+    that they will stop. The fourth is said from `LOGIN_WARN_DAYS` before the end the CLI
+    reports. The fifth is the reader's `unconfirmed_end` (see `SHORT_EXPIRY_DAYS` beside
+    it): the last day of a sign-in, or a date that is not the sign-in's end, and said
+    either way so that a sign-in about to end never starts without a word. A date the CLI
+    does not report is no finding. The CLI is found and run with `env` alone, by the rule
+    the provider runs it with, within `timeout` seconds. Nothing returned holds a
+    credential or an email address.
+
+    Whether the LLM passes are on is the caller's question: an install that runs none
+    routes its completion tasks all the same, and should not call this. Strict like
+    `unreachable_providers`: a routing file that cannot be read raises `RoutingError`.
+    `env` is read as given; pass `routing_view(env)` for a process that follows a
+    `kb.toml`."""
+    # Imported here: the reader is the provider's own module, and a caller that asks only
+    # the questions above has no use for it.
+    from kb_core.ingest.claude_cli_client import (
+        DEFAULT_CLI_BINARY,
+        LOGIN_WARN_DAYS,
+        MISSING,
+        SIGNED_OUT,
+        UNREADABLE,
+        cli_login_status,
+    )
+
+    env = os.environ if env is None else env
+    tasks = tuple(sorted(name for name, route in load_routing(env).items()
+                         if route.provider in _CLAUDE_CLI_NAMES
+                         and TASKS[name].kind == COMPLETION))
+    if not tasks:
+        return None
+    login = cli_login_status(env, timeout=timeout)
+    serving = False
+    if login.state == MISSING:
+        detail = "claude was not found on PATH"
+    elif login.state == UNREADABLE:
+        detail = "its sign-in could not be read"
+    elif login.state == SIGNED_OUT:
+        detail = "claude is signed out"
+    elif (login.days_left is not None and login.expires_at is not None
+          and login.days_left < LOGIN_WARN_DAYS):
+        serving = True
+        detail = (f"its sign-in ends in {login.days_left:.1f} days "
+                  f"({login.expires_at.date().isoformat()})")
+    elif login.unconfirmed_end is not None:
+        serving = True
+        detail = ("claude gives an end of sign-in less than a day ahead, or past "
+                  f"({login.unconfirmed_end.date().isoformat()})")
+    else:
+        return None
+    return Unreachable(CLAUDE_CLI, login.binary or DEFAULT_CLI_BINARY, tasks, detail,
+                       serving=serving)
 
 
 def _ask_local(env: Mapping[str, str], timeout: float) -> tuple[str, str | None]:
@@ -221,11 +367,13 @@ def _ask_local(env: Mapping[str, str], timeout: float) -> tuple[str, str | None]
     return target, f"unreachable: {reason}"
 
 
-def _ask_remote(config: EmbedderConfig, env: Mapping[str, str],
+def _ask_remote(config: EmbedderConfig | OpenAIEndpoint, env: Mapping[str, str],
                 timeout: float) -> tuple[str, str | None]:
-    """(the address shown, what is wrong with it or None) for a remote embedder."""
+    """(the address shown, what is wrong with it or None) for the OpenAI-compatible
+    endpoint. `config` is whichever description of it the caller holds: both carry the
+    block's `url` and `api_key`."""
     base = (config.url or "").rstrip("/")
-    # Read now and held only for this request, as the embedding client reads it.
+    # Read now and held only for this request, as the clients read it.
     key = ((config.api_key.resolve(env) if config.api_key is not None else None) or "").strip()
     headers = {"Authorization": f"Bearer {key}"} if key else {}
     status, reason = _get(f"{base}/models", headers, timeout, (key, _password(base)))

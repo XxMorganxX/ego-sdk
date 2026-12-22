@@ -343,7 +343,8 @@ def _pause_read_breaks(monkeypatch, kb):
     monkeypatch.setattr(type(kb), "provider_paused", boom)
 
 
-def test_a_failing_pause_check_fails_open_on_the_serial_path(kb, pool, monkeypatch, capsys):
+def test_a_failing_pause_check_fails_open_on_the_serial_path(kb, pool, monkeypatch,
+                                                            engine_log):
     """The per-node pause read is advisory: if it raises (a transient pool timeout), the
     node proceeds exactly as before the gate existed. The worker never raises, and no
     claimed node is stranded at 'processing'."""
@@ -351,7 +352,9 @@ def test_a_failing_pause_check_fails_open_on_the_serial_path(kb, pool, monkeypat
     _pause_read_breaks(monkeypatch, kb)
     assert EnrichmentWorker(kb, [_SummaryEnricher()], gate_providers=("agent",)).run() == 3
     assert {kb.get(i).enrichment_status for i in ids} == {"done"}
-    assert capsys.readouterr().out.count("pause check failed") == 1   # logged once
+    assert engine_log("kb_core.ingest.enrichment") == [              # once, not per node
+        ("WARNING", "[enrichment] pause check failed, proceeding as not paused: RuntimeError: "
+                    "PoolTimeout: couldn't get a connection after 30.00 sec")]
 
 
 def test_a_failing_pause_check_fails_open_in_the_pool(kb, pool, monkeypatch):

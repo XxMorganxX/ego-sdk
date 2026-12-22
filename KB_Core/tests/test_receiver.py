@@ -1,13 +1,17 @@
+import ast
 import json
 import re
 import shutil
 import subprocess
+import sys
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from fastapi.testclient import TestClient
 
+from kb_core.ingest import receiver, signing
 from kb_core.ingest.inbox import Inbox
 from kb_core.ingest.receiver import (
     MIN_SECRET_LEN, InsecureSecretError, build_receiver, require_secret, sign, signed_headers,
@@ -265,12 +269,118 @@ def test_build_receiver_refuses_a_weak_secret():
         build_receiver(_FakeInbox(), secret="dev-secret")
 
 
+# --- where the signing code lives -----------------------------------------------------
+# The signing helpers are defined in kb_core.ingest.signing, which imports only the
+# standard library, so the receiver verifies a request without loading the tenant gateway
+# and a sender signs one without an HTTP server installed. They stay importable from
+# kb_core.ingest.receiver, and both paths must put the same bytes on the wire.
+
+# A known answer for the webhook scheme: SECRET, this timestamp, POST /ingest/webhook, and
+# the body b"{}". It was computed by the code before the helpers moved and by the
+# documented openssl recipe; the recipe is checked against it again below.
+VECTOR_TS = 1700000000
+VECTOR_PATH = "/ingest/webhook"
+VECTOR_BODY = b"{}"
+VECTOR_SIGNATURE = "42ed3014be61f95021ec7728f3f9f5653261a5dffd198ff46b9848f1062db398"
+
+APP_EXTENSION = ("kb_core.gateway", "kb_core.tenants", "kb_core.tenancy",
+                 "kb_core.tenant_cli", "dashboard")
+
+
+def _imports(module) -> set[str]:
+    """Every module the file behind `module` imports, anywhere in it, by absolute name.
+    The file is found through the imported module, so this reads what is installed. A
+    relative import would hide its target from the name check, so there may be none."""
+    found = set()
+    for node in ast.walk(ast.parse(Path(module.__file__).read_text(encoding="utf-8"))):
+        if isinstance(node, ast.ImportFrom):
+            assert node.level == 0 and node.module, f"relative import in {module.__name__}"
+            found.add(node.module)
+        elif isinstance(node, ast.Import):
+            found |= {alias.name for alias in node.names}
+        elif (isinstance(node, ast.Call) and node.args
+              and isinstance(node.args[0], ast.Constant) and isinstance(node.args[0].value, str)
+              and getattr(node.func, "attr", getattr(node.func, "id", "")) in
+              ("import_module", "__import__")):
+            found.add(node.args[0].value)
+    return found
+
+
+def _under(module: str, prefixes) -> bool:
+    return any(module == prefix or module.startswith(prefix + ".") for prefix in prefixes)
+
+
+def _loaded_after(statement: str) -> set[str]:
+    """The names in sys.modules after `statement` runs in a fresh interpreter. A fresh one,
+    because this suite's own process has long since imported the gateway."""
+    out = subprocess.run(
+        [sys.executable, "-I", "-c", f"import sys\n{statement}\nprint('\\n'.join(sys.modules))"],
+        capture_output=True, text=True, check=True)
+    return set(out.stdout.split())
+
+
+def test_the_old_import_path_is_the_same_function():
+    assert receiver.sign is signing.sign is sign
+    assert receiver.signed_headers is signing.signed_headers is signed_headers
+    assert signing.sign.__module__ == signing.signed_headers.__module__ == "kb_core.ingest.signing"
+
+
+def test_both_import_paths_give_the_pinned_signature():
+    expected = {"X-KB-Timestamp": str(VECTOR_TS), "X-KB-Signature": VECTOR_SIGNATURE,
+                "Content-Type": "application/json"}
+    for module in (receiver, signing):
+        assert module.signed_headers(SECRET, VECTOR_PATH, VECTOR_BODY, ts=VECTOR_TS) == expected
+        assert module.sign(SECRET, str(VECTOR_TS), "POST", VECTOR_PATH, VECTOR_BODY) == VECTOR_SIGNATURE
+        assert module.sign(SECRET, str(VECTOR_TS), "post", VECTOR_PATH, VECTOR_BODY) == VECTOR_SIGNATURE
+
+
+def test_the_receiver_verifies_with_the_shared_names():
+    """The header names, the skew window and the replay cache the receiver uses are the
+    signing module's own objects, not copies that could drift from the gateway's."""
+    for name in ("HDR_TS", "HDR_SIG", "MAX_SKEW_S", "ReplayCache"):
+        assert getattr(receiver, name) is getattr(signing, name), name
+    assert (signing.HDR_TS, signing.HDR_SIG, signing.MAX_SKEW_S) == (
+        "x-kb-timestamp", "x-kb-signature", 300)
+    headers = signing.signed_headers(SECRET, VECTOR_PATH, VECTOR_BODY, ts=VECTOR_TS)
+    assert {signing.HDR_TS, signing.HDR_SIG} <= {name.lower() for name in headers}
+
+
+def test_the_import_reader_sees_every_form():
+    seen = _imports(SimpleNamespace(__file__=__file__, __name__="this file"))
+    assert {"kb_core.ingest", "kb_core.ingest.inbox", "fastapi.testclient", "hashlib"} <= seen
+    assert _under("kb_core.gateway.auth", APP_EXTENSION) and _under("dashboard", APP_EXTENSION)
+    assert not _under("kb_core.tenants_extra", APP_EXTENSION)
+    assert not _under("kb_core.ingest.signing", APP_EXTENSION)
+
+
+def test_the_receiver_imports_no_app_extension_module():
+    hits = sorted(m for m in _imports(receiver) if _under(m, APP_EXTENSION))
+    assert hits == []
+    assert "kb_core.ingest.signing" in _imports(receiver)
+
+
+def test_the_signing_module_imports_only_the_standard_library():
+    imported = _imports(signing)
+    assert imported and sorted(m for m in imported
+                               if m.split(".")[0] not in sys.stdlib_module_names) == []
+
+
+def test_importing_the_receiver_does_not_load_the_gateway():
+    loaded = _loaded_after("import kb_core.ingest.receiver")
+    assert "kb_core.ingest.receiver" in loaded and "kb_core.ingest.signing" in loaded
+    assert sorted(m for m in loaded if _under(m, ("kb_core.gateway",))) == []
+
+
+def test_importing_the_signing_module_loads_nothing_else_of_the_engine_and_no_http_server():
+    loaded = _loaded_after("import kb_core.ingest.signing")
+    assert {m for m in loaded if _under(m, ("kb_core",))} == {
+        "kb_core", "kb_core.ingest", "kb_core.ingest.signing"}
+    assert sorted(m for m in loaded if _under(m, ("fastapi", "starlette", "uvicorn"))) == []
+
+
 # --- the documented shell recipe signs exactly what the server verifies ---------------
 
-@pytest.mark.skipif(shutil.which("openssl") is None, reason="openssl not on PATH")
-def test_documented_openssl_recipe_matches_the_server_signature():
-    body = '{"event_type":"upsert","external_id":"hello-1","payload":{"external_id":"hello-1"}}'
-    ts = "1700000000"
+def _openssl_recipe(body: str, ts: str) -> str:
     script = r"""
 BODY_SHA="$(printf '%s' "$BODY" | openssl dgst -sha256 | sed 's/^.* //')"
 printf '%s\n%s\n%s\n%s' "$TS" POST /ingest/webhook "$BODY_SHA" \
@@ -279,7 +389,19 @@ printf '%s\n%s\n%s\n%s' "$TS" POST /ingest/webhook "$BODY_SHA" \
     out = subprocess.run(["bash", "-c", script], capture_output=True, text=True, check=True,
                          env={"BODY": body, "TS": ts, "SECRET": SECRET,
                               "PATH": "/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin"})
-    assert out.stdout.strip() == sign(SECRET, ts, "POST", "/ingest/webhook", body.encode())
+    return out.stdout.strip()
+
+
+@pytest.mark.skipif(shutil.which("openssl") is None, reason="openssl not on PATH")
+def test_documented_openssl_recipe_matches_the_server_signature():
+    body = '{"event_type":"upsert","external_id":"hello-1","payload":{"external_id":"hello-1"}}'
+    ts = "1700000000"
+    assert _openssl_recipe(body, ts) == sign(SECRET, ts, "POST", "/ingest/webhook", body.encode())
+
+
+@pytest.mark.skipif(shutil.which("openssl") is None, reason="openssl not on PATH")
+def test_documented_openssl_recipe_gives_the_pinned_signature():
+    assert _openssl_recipe(VECTOR_BODY.decode(), str(VECTOR_TS)) == VECTOR_SIGNATURE
 
 # --- shipped config: no usable credential in the example env or compose file ----------
 # A value printed in a public repo is not a secret: copying .env.example as-is must leave

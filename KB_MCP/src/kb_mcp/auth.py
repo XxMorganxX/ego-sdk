@@ -25,7 +25,7 @@ import anyio
 
 from kb_core.cf_access import AuthRejected, CfAccessConfig, CfAccessVerifier  # noqa: F401 — re-exported
 
-log = logging.getLogger("kb-mcp.auth")
+log = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)

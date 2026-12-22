@@ -77,6 +77,30 @@ start the first process with `KB_CONFIG` set.
 engine process to start then creates the engine's tables in `kb`. A database the engine
 cannot start in is refused before any table is created, with the fix in the message.
 
+**If your team has its own migration process.** By default every engine process applies
+the engine's pending migrations as it starts, the first start and every upgrade
+included. In a database that others administer you may want that to be a step somebody
+runs on purpose. Add one key:
+
+```toml
+[database]
+url     = { env = "KB_DATABASE_URL" }
+schema  = "kb"
+mode    = "integrated"
+migrate = "manual"
+```
+
+Then no engine process changes the schema. Each refuses to start while `kb` lacks a
+migration, with one line that names every missing version, and the migrations are applied
+by the `kb migrate` command of the `ego-os` package (`kb migrate --list` shows them
+first). That includes the first start: on a database that holds no engine tables yet,
+`kb migrate` is what creates them. The engine's migrations still touch nothing outside
+its schema, are forward-only, and are recorded in `kb.schema_migrations`, never in a
+`schema_migrations` table of your own. As with the schema, a process that is started
+without `KB_CONFIG` does not know the setting. Which commands refuse, which keep working
+so that a backup can be taken first, and how to go back to an earlier version are in
+[Migrations](../../operations.md#migrations) in the operator guide.
+
 ## `managed` and `integrated`
 
 `[database] mode` says who installs what. Both modes stop before any migration runs when

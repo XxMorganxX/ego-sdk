@@ -55,9 +55,18 @@ def _clean_environment(monkeypatch, tmp_path):
     monkeypatch.chdir(tmp_path)
 
 
+# The hosts of these tests run the LLM passes, and a `kb.toml` has to say so: left out,
+# the passes are off, and a preference then has nowhere to render.
+_PASSES_ON = "[enrichment]\nllm_passes = true\n"
+
+
 def _file(tmp_path, body: str, files: str = ""):
+    """A `kb.toml` with the LLM passes on, unless `body` has an `[enrichment]` table of
+    its own."""
     path = tmp_path / "kb.toml"
-    path.write_text('[database]\nschema = "public"\n' + files + body, encoding="utf-8")
+    switch = "" if "[enrichment]" in body else _PASSES_ON
+    path.write_text('[database]\nschema = "public"\n' + files + switch + body,
+                    encoding="utf-8")
     return path
 
 

@@ -117,7 +117,7 @@ def test_without_a_database_only_the_width_is_checked():
         Embedder(_Client(width=3), LOCAL).embed(["a"])
 
 
-def test_a_wrong_length_vector_is_refused_and_latches(kb, capsys):
+def test_a_wrong_length_vector_is_refused_and_latches(kb, engine_log):
     client = _Client(width=3)
     embedder = Embedder(client, LOCAL, kb)
     for _ in range(2):
@@ -125,14 +125,15 @@ def test_a_wrong_length_vector_is_refused_and_latches(kb, capsys):
             embedder.embed(["a note"])
     assert " 3 " in str(caught.value) and "OLLAMA_EMBED_DIMENSIONS" in str(caught.value)
     assert len(client.calls) == 1 and kb.embedding_identity() is None
-    assert capsys.readouterr().err.count("[kb] embedding:") == 1
+    assert engine_log("kb_core.embedder") == [("ERROR", f"[kb] embedding: {caught.value}")]
 
 
-def test_a_wrong_length_remote_reply_does_not_name_the_local_setting(capsys):
+def test_a_wrong_length_remote_reply_does_not_name_the_local_setting(engine_log):
     with pytest.raises(EmbeddingDimensionError, match="1024") as caught:
         Embedder(_Client(width=1536), REMOTE).embed(["a note"])
     assert "1536" in str(caught.value) and "OLLAMA_EMBED_DIMENSIONS" not in str(caught.value)
-    assert "openai-compatible:example-embed" in capsys.readouterr().err
+    assert "openai-compatible:example-embed" in str(caught.value)
+    assert engine_log("kb_core.embedder") == [("ERROR", f"[kb] embedding: {caught.value}")]
 
 
 def test_one_narrow_vector_among_good_ones_refuses_the_batch(kb):

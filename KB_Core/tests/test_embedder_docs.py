@@ -18,7 +18,9 @@ from pathlib import Path
 
 import pytest
 
-from kb_core.inference_routing import TASKS, load_embedder_config
+from kb_core.inference_routing import (
+    COMPLETION, TASKS, load_embedder_config, load_openai_endpoint, load_routing,
+)
 
 REPO = Path(__file__).resolve().parents[2]
 GUIDE = REPO / "docs" / "setup" / "recipes" / "remote-embedder.md"
@@ -177,6 +179,62 @@ def test_the_documented_provider_block_loads(tmp_path):
     path.write_text(tasks + block)
     config = load_embedder_config({}, path=str(path))
     assert (config.provider, config.url) == ("openai-compatible", "https://example.com/v1")
+
+
+def _holds_one_endpoint_for_everything(path) -> None:
+    """The routing file at `path` sends every task to one `[provider.openai-compatible]`
+    block that names one key variable, read as the loaders a daemon uses read it."""
+    routes = load_routing({}, path=str(path))
+    assert {route.provider for route in routes.values()} == {"openai-compatible"}
+    completions = {name for name, spec in TASKS.items() if spec.kind == COMPLETION}
+    assert {routes[name].model for name in completions} == {"example-chat"}
+    assert routes["embed"].model == "example-embed"
+    endpoint = load_openai_endpoint({}, str(path))
+    assert (endpoint.url, endpoint.completion_model) == (
+        "https://example.com/v1", "example-chat")
+    assert endpoint.api_key.env_name == "KB_LLM_API_KEY"
+    config = load_embedder_config({}, path=str(path))
+    assert (config.provider, config.url, config.model, config.dimensions) == (
+        "openai-compatible", "https://example.com/v1", "example-embed", 1024)
+    assert config.api_key == endpoint.api_key
+
+
+def test_the_documented_file_for_one_endpoint_loads_as_written(tmp_path):
+    """The recipe's complete routing file (one endpoint and one key for the LLM passes and
+    the embedder) is a whole file: it loads with nothing added to it."""
+    blocks = re.findall(r"```toml\n(\[provider\.openai-compatible\].*?)```", _guide(), re.S)
+    assert len(blocks) == 1
+    assert "completion_model" in blocks[0]
+    path = tmp_path / "inference.toml"
+    path.write_text(blocks[0], encoding="utf-8")
+    _holds_one_endpoint_for_everything(path)
+    # It shows the key only as the name of its variable.
+    assert re.findall(r"^api_key\s*=\s*(.*)$", blocks[0], re.M) == ['{ env = "KB_LLM_API_KEY" }']
+
+
+def test_the_shipped_file_s_commented_example_for_one_endpoint_loads_as_written(tmp_path):
+    """`KB_Core/inference.toml` carries the same file as a comment. Uncommented, it is a
+    complete routing file, and it says what the recipe's file says."""
+    shipped = REPO / "KB_Core" / "inference.toml"
+    lines = shipped.read_text(encoding="utf-8").splitlines()
+    starts = [n for n, line in enumerate(lines) if line == "# [provider.openai-compatible]"]
+    assert len(starts) == 2, "the embed-only example, then the one for everything"
+    block = []
+    for line in lines[starts[1]:]:
+        if not line.startswith("# "):
+            break
+        block.append(line[2:])
+    path = tmp_path / "inference.toml"
+    path.write_text("\n".join(block) + "\n", encoding="utf-8")
+    _holds_one_endpoint_for_everything(path)
+
+    import tomllib
+    documented = re.search(r"```toml\n(\[provider\.openai-compatible\].*?)```", _guide(), re.S)
+    assert tomllib.loads("\n".join(block)) == tomllib.loads(documented.group(1))
+    # A comment stays a comment: the file itself still routes nothing to the endpoint.
+    live = tomllib.loads(shipped.read_text(encoding="utf-8"))
+    assert "openai-compatible" not in live["provider"]
+    assert all(task["provider"] != "openai-compatible" for task in live["task"].values())
 
 
 def test_the_operations_guide_and_the_template_point_at_the_guide():

@@ -9,9 +9,18 @@ is told the SQL an administrator runs; an install in `public` runs the statement
 always ran; and a first migrate in `public` refuses to build a second engine beside one
 that lives in another schema. A static audit of the migration files says why they need no change to run
 inside any schema.
+
+The last part is `[database] migrate = "manual"`: what a database lacks is read without
+writing anything (`pending_migrations`), the refusal is one line that names every missing
+version (`MigrationsPending`), every entry point that would have migrated refuses a stale
+schema instead and applies nothing, the commands that never migrate refuse it too, and
+without the setting every one of them does exactly what it did before.
 """
 
+import importlib
+import pickle
 import re
+import sys
 from pathlib import Path
 
 import psycopg
@@ -20,10 +29,13 @@ from psycopg import sql
 from psycopg.conninfo import make_conninfo
 from psycopg.rows import dict_row
 
+from kb_core import engine as E
 from kb_core.db import (
     ENGINE_EXTENSIONS,
     MIGRATIONS_DIR,
+    MigrationsPending,
     SchemaRefusal,
+    applied_versions,
     check_schema,
     connect,
     ensure_extensions,
@@ -32,9 +44,12 @@ from kb_core.db import (
     migrate_pool,
     migrations_table,
     open_pool,
+    pending_migrations,
 )
 from tests.schema_db import (
+    migrations_from,
     needs_superuser,
+    older_migrations,
     outside_snapshot,
     scratch_database,
     shared_database,
@@ -395,3 +410,413 @@ def test_the_schema_fixture_is_a_migrated_engine_schema(schema_db):
     with schema_db.pool.connection() as conn:
         assert conn.execute("SELECT to_regclass('nodes')::text AS t").fetchone()["t"] == "nodes"
         assert conn.execute("SELECT to_regclass('public.nodes') AS t").fetchone()["t"] is None
+
+
+# ---- what a database lacks, read without writing -------------------------------------------
+
+def _versions(url: str, schema: str = "public") -> set[str]:
+    with connect(url, schema=schema) as conn:
+        return applied_versions(conn, schema)
+
+
+def test_pending_migrations_on_a_fresh_a_stale_and_a_current_database(stale_db):
+    """Everything on a database with no engine, the newest two on one an earlier version
+    migrated, nothing once they are applied; and in the order `migrate` applies them."""
+    with scratch_database("pendingfresh") as fresh:
+        with psycopg.connect(fresh) as conn:
+            assert pending_migrations(conn) == EVERY
+        with psycopg.connect(fresh) as c:           # it wrote nothing: no version table
+            assert c.execute("SELECT to_regclass('public.schema_migrations')"
+                             ).fetchone()[0] is None
+    assert len(stale_db.missing) == 2 and stale_db.missing == EVERY[-2:]
+    with psycopg.connect(stale_db.url) as conn:
+        assert pending_migrations(conn) == stale_db.missing
+        assert pending_migrations(conn, schema="public") == stale_db.missing
+    assert _versions(stale_db.url) == set(EVERY[:-2])          # reading applied nothing
+    with psycopg.connect(stale_db.url) as conn:
+        assert migrate(conn) == stale_db.missing
+    with psycopg.connect(stale_db.url) as conn:
+        assert pending_migrations(conn) == []
+
+
+def test_pending_migrations_reads_the_engines_own_schema(tmp_path):
+    """For an engine in `kb` the version table is `kb.schema_migrations`, never the one a
+    host keeps in `public` (which the engine's role may not even read), and asking writes
+    nothing anywhere: the host's half of the database is exactly as it was."""
+    missing = older_migrations(tmp_path)
+    with shared_database("pendingkb") as db:
+        before = outside_snapshot(db.admin)
+        with connect(db.engine, schema="kb", mode="integrated") as conn:
+            assert pending_migrations(conn, schema="kb") == EVERY
+        with psycopg.connect(db.admin) as c:              # nothing was built by asking
+            assert c.execute("SELECT to_regclass('kb.schema_migrations')").fetchone()[0] is None
+        with migrations_from(tmp_path), connect(db.engine, schema="kb",
+                                                mode="integrated") as conn:
+            migrate(conn, schema="kb", mode="integrated")
+        with connect(db.engine, schema="kb", mode="integrated") as conn:
+            assert pending_migrations(conn, schema="kb") == missing
+        assert outside_snapshot(db.admin) == before
+
+
+def test_a_version_no_file_carries_is_ignored(stale_db):
+    """What happens today when the database is newer than the code: a recorded version the
+    code has no file for is not an error and is not reported. Pinned so that a change to
+    it is a decision, not an accident."""
+    with psycopg.connect(stale_db.url) as conn:
+        conn.execute("INSERT INTO schema_migrations (version) VALUES ('9999_from_a_newer_engine')")
+    with psycopg.connect(stale_db.url) as conn:
+        assert pending_migrations(conn) == stale_db.missing
+        assert migrate(conn) == stale_db.missing
+        assert pending_migrations(conn) == []
+
+
+def test_pending_migrations_refuses_an_install_in_another_schema_as_migrate_does(schema_db):
+    """A process started without the config that names the engine's schema must be told
+    that, in the words `migrate` uses, and never that the database lacks every migration.
+    For a boot in `public`, and for one whose config names a different schema."""
+    with psycopg.connect(starting_in_public(schema_db.url), row_factory=dict_row) as conn:
+        with pytest.raises(SchemaRefusal) as by_migrate:
+            migrate(conn)
+    with psycopg.connect(starting_in_public(schema_db.url)) as conn:
+        with pytest.raises(SchemaRefusal) as by_look:
+            pending_migrations(conn)
+    assert by_look.value.kind == "install-elsewhere"
+    assert str(by_look.value) == str(by_migrate.value)
+    assert not isinstance(by_look.value, MigrationsPending)
+
+    with scratch_database("pendingelsewhere") as url:
+        with connect(url, schema="kb", row_factory=dict_row) as conn:
+            migrate(conn, schema="kb")
+        with connect(url, schema="kb2", row_factory=dict_row) as conn:
+            with pytest.raises(SchemaRefusal) as by_migrate:
+                migrate(conn, schema="kb2")
+        with connect(url, schema="kb2") as conn:
+            with pytest.raises(SchemaRefusal) as by_look:
+                pending_migrations(conn, schema="kb2")
+        assert by_look.value.kind == "install-elsewhere"
+        assert str(by_look.value) == str(by_migrate.value)
+        assert '"kb2"' in by_look.value.problem
+
+
+def test_the_refusal_is_one_line_that_names_every_missing_version():
+    refusal = MigrationsPending(["0098_example_one", "0099_example_two"], "kb")
+    assert str(refusal) == (
+        '[database] migrate is "manual" and the engine\'s tables in schema "kb" lack 2 '
+        'migrations: 0098_example_one, 0099_example_two; nothing was applied; run kb migrate')
+    assert "\n" not in str(refusal)
+    assert isinstance(refusal, SchemaRefusal) and refusal.kind == "migrations-pending"
+    assert refusal.pending == ("0098_example_one", "0099_example_two")
+    assert refusal.schema == "kb" and refusal.fix == "run kb migrate"
+    assert str(MigrationsPending(["0099_example_two"], "public")) == (
+        '[database] migrate is "manual" and the engine\'s tables in schema "public" lack 1 '
+        'migration: 0099_example_two; nothing was applied; run kb migrate')
+
+    again = pickle.loads(pickle.dumps(refusal))
+    assert type(again) is MigrationsPending and str(again) == str(refusal)
+    assert (again.pending, again.schema, again.kind) == (refusal.pending, "kb",
+                                                         "migrations-pending")
+
+
+# ---- every entry point, on a schema an earlier version migrated -----------------------------
+
+class _Reached(Exception):
+    """Raised in place of building a `KnowledgeBase`: the entry point got past its
+    migration step, which is all these tests need of it."""
+
+
+# Each entry point that applies the pending migrations as it starts: its module, the
+# arguments it is run with, whether its `main` takes them as a parameter (else it reads
+# `sys.argv`), and what its refusal line starts with.
+MIGRATING = {
+    "kb-mcp-sync": ("kb_core.cli", ["--source", "notes"], True, "kb-mcp-sync: "),
+    "kb-mcp-ingestd": ("kb_core.ingest.daemon", [], False, "[ingestd] "),
+    "kb-mcp-reanalyzed": ("kb_core.analysis.daemon", [], False, "[reanalyzed] "),
+    "kb-mcp-reanalyzed --adopt-only": ("kb_core.analysis.daemon", ["--adopt-only"], False,
+                                       "[reanalyzed] "),
+    "kb-mcp-entity-resolved": ("kb_core.entity_resolve_daemon", [], False,
+                               "[entity-resolved] "),
+    "kb-mcp-consolidated": ("kb_core.consolidate_daemon", [], False, "[consolidated] "),
+    "kb-consolidate": ("kb_core.consolidate_cli", [], False, "[kb-consolidate] "),
+    "kb-consolidate --list": ("kb_core.consolidate_cli", ["--list"], False,
+                              "[kb-consolidate] "),
+    "kb-denoise-instances": ("kb_core.denoise_instances", [], False,
+                             "[kb-denoise-instances] "),
+    "kb-entity-hygiene": ("kb_core.entity_hygiene", [], False, "[kb-entity-hygiene] "),
+}
+
+# Each command that never applies a migration and must not run on a stale schema either.
+CHECKING = {
+    "kb-embed-backfill": ("kb_core.embed_backfill", [], True, "kb-embed-backfill: "),
+    "kb-embed-backfill --queue-agent-notes": ("kb_core.embed_backfill",
+                                              ["--queue-agent-notes"], True,
+                                              "kb-embed-backfill: "),
+    "kb-prune-instances": ("kb_core.prune_instances", [], True, "kb-prune-instances: "),
+    "kb-reset-entities": ("kb_core.reset_entities", ["--dry-run"], True,
+                          "kb-reset-entities: "),
+    "kb-turns-rebuild": ("kb_core.turns_rebuild", [], True, "kb-turns-rebuild: "),
+}
+
+_AMBIENT = ("KB_TENANT", "KB_OBSIDIAN_VAULT", "KB_OBSIDIAN_LAYER", "KB_OBSIDIAN_STAMP",
+            "KB_SOURCES_CONFIG", "KB_INFERENCE_ROUTING", "KB_ENRICHMENT_CONFIG",
+            "KB_POLICY_CONFIG", "KB_EMBED_ENABLED", "KB_INGEST_SECRET")
+
+
+@pytest.fixture
+def install(stale_db, tmp_path, monkeypatch):
+    """Runs one entry point, in this process, against the stale database: `install(name,
+    setting)` returns its exit status, or raises `_Reached` when it got as far as building
+    its `KnowledgeBase`. `setting` is the `[database] migrate` line of its `kb.toml`
+    ("manual", "auto", or "" for a file that leaves the key out), or None for an install
+    with no `kb.toml` at all. Every pool the entry point opened is closed afterwards."""
+    vault = tmp_path / "vault"
+    vault.mkdir()
+    (vault / "note.md").write_text("hello", encoding="utf-8")
+    for name in _AMBIENT:
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("KB_DATABASE_URL", stale_db.url)
+    monkeypatch.setenv("KB_INGEST_RECEIVER", "0")
+    monkeypatch.setattr(E, "_REPORTED", set())
+
+    pools = []
+    real_open = E.open_pool
+
+    def open_and_remember(*args, **kwargs):
+        pools.append(real_open(*args, **kwargs))
+        return pools[-1]
+
+    def reached(*args, **kwargs):
+        raise _Reached
+
+    monkeypatch.setattr(E, "open_pool", open_and_remember)
+    monkeypatch.setattr(E, "KnowledgeBase", reached)
+
+    def run(name: str, setting: "str | None", *, url_variable: "str | None" = None,
+            url_set: bool = True) -> int:
+        module, argv, takes_argv, _prefix = {**MIGRATING, **CHECKING}[name]
+        argv = list(argv)
+        if setting is None:
+            if name == "kb-mcp-sync":       # an install with no kb.toml names its vault
+                argv = ["--vault", str(vault)]
+        else:
+            line = f'migrate = "{setting}"\n' if setting else ""
+            if url_variable is not None:
+                # The kb.toml `kb init --database-url-env` writes: the URL is in a
+                # variable of the host's own, and the engine's variable is not set.
+                line = f'url = {{ env = "{url_variable}" }}\n{line}'
+                monkeypatch.delenv("KB_DATABASE_URL")
+                if url_set:
+                    monkeypatch.setenv(url_variable, stale_db.url)
+                else:
+                    monkeypatch.delenv(url_variable, raising=False)
+                # Nothing that falls back to an address built from other variables can
+                # reach a server: that address is on this port of the local machine.
+                monkeypatch.setenv("DB_HOST_PORT", "1")
+            config = tmp_path / "kb.toml"
+            # The LLM passes are written on: the daemons that only call models are among
+            # the entry points, and with the passes left out (off) each of them stops for
+            # that before it looks at the schema.
+            config.write_text(
+                f'[database]\nschema = "public"\n{line}\n[enrichment]\nllm_passes = true\n'
+                '\n[[source]]\nname = "notes"\n'
+                'connector = "kb_connectors.obsidian:ObsidianAdapter"\n'
+                f'[source.options]\nvault = "{vault}"\nlayer = "Notes"\nstamp = false\n',
+                encoding="utf-8")
+            monkeypatch.setenv("KB_CONFIG", str(config))
+        monkeypatch.setattr(sys, "argv", [name.split()[0], *argv])
+        main = importlib.import_module(module).main
+        try:
+            return (main(argv) if takes_argv else main()) or 0
+        except SystemExit as stop:
+            return stop.code
+
+    yield run
+    for pool in pools:
+        pool.close()
+
+
+@pytest.mark.parametrize("name", [*MIGRATING, *CHECKING])
+def test_under_manual_every_entry_point_refuses_a_stale_schema_and_applies_nothing(
+        name, install, stale_db, monkeypatch, capsys):
+    """One line on stderr that names both missing versions and the command to run, exit
+    status 1, `schema_migrations` as it was, and nothing after the check reached: no
+    migration, no `KnowledgeBase`, no query of the command's own."""
+    import kb_core.embed_backfill as backfill
+    import kb_core.reset_entities as reset
+
+    monkeypatch.setattr(E, "migrate_pool", lambda *a, **k: pytest.fail("migrated"))
+    monkeypatch.setattr(E, "KnowledgeBase", lambda *a, **k: pytest.fail("built a KnowledgeBase"))
+    monkeypatch.setattr(reset, "_counts", lambda pool: pytest.fail("counted the entities"))
+    monkeypatch.setattr(backfill, "revival_applied",
+                        lambda engine: pytest.fail("read the version table again"))
+
+    assert install(name, "manual") == 1
+
+    prefix = {**MIGRATING, **CHECKING}[name][3]
+    out, err = capsys.readouterr()
+    assert err.splitlines() == [prefix + str(MigrationsPending(stale_db.missing, "public"))]
+    assert all(version in err for version in stale_db.missing) and "run kb migrate" in err
+    assert stale_db.url not in err and out == ""
+    assert _versions(stale_db.url) == set(EVERY[:-2])
+
+
+# The variable a host's own kb.toml reads the database URL from, as `kb init
+# --database-url-env` writes it. Not the engine's.
+HOST_URL_VARIABLE = "ORCHARD_KB_DATABASE_URL"
+
+
+@pytest.mark.parametrize("name", [*MIGRATING, *CHECKING])
+def test_under_manual_every_entry_point_checks_the_database_the_kb_toml_names(
+        name, install, stale_db, monkeypatch, capsys):
+    """A `kb.toml` whose `[database] url` names a variable of the host's own, with
+    `KB_DATABASE_URL` not set: what `kb init` writes for a host that keeps its URL under
+    its own name. Every entry point opens the database that file names and refuses its
+    stale schema, with the same line. None stops for want of `KB_DATABASE_URL`, and none
+    looks for the database anywhere else."""
+    import kb_core.embed_backfill as backfill
+    import kb_core.reset_entities as reset
+
+    monkeypatch.setattr(E, "migrate_pool", lambda *a, **k: pytest.fail("migrated"))
+    monkeypatch.setattr(E, "KnowledgeBase", lambda *a, **k: pytest.fail("built a KnowledgeBase"))
+    monkeypatch.setattr(reset, "_counts", lambda pool: pytest.fail("counted the entities"))
+    monkeypatch.setattr(backfill, "revival_applied",
+                        lambda engine: pytest.fail("read the version table again"))
+
+    assert install(name, "manual", url_variable=HOST_URL_VARIABLE) == 1
+
+    prefix = {**MIGRATING, **CHECKING}[name][3]
+    out, err = capsys.readouterr()
+    assert err.splitlines() == [prefix + str(MigrationsPending(stale_db.missing, "public"))]
+    assert stale_db.url not in err and out == ""
+    assert _versions(stale_db.url) == set(EVERY[:-2])
+
+
+@pytest.mark.parametrize("name", [*MIGRATING, *CHECKING])
+def test_with_the_kb_tomls_variable_unset_an_entry_point_names_it_and_opens_nothing(
+        name, install, stale_db, monkeypatch, capsys):
+    """The `kb.toml` names the host's variable and nothing sets it. The command stops
+    before it opens anything, and what it says names that variable, the one the operator
+    has to set, whether it is a usage error or the engine's own `KeyError`."""
+    monkeypatch.setattr(E, "open_pool", lambda *a, **k: pytest.fail("opened a pool"))
+    try:
+        status = install(name, "manual", url_variable=HOST_URL_VARIABLE, url_set=False)
+    except KeyError as missing:
+        status, said = None, str(missing)
+    else:
+        # A status that is a text is what `SystemExit(text)` carries: the line itself.
+        said = f"{status}\n{capsys.readouterr().err}"
+    assert status != 0 and HOST_URL_VARIABLE in said
+    assert "KB_DATABASE_URL" not in said.replace(HOST_URL_VARIABLE, "")
+    assert _versions(stale_db.url) == set(EVERY[:-2])
+
+
+@pytest.mark.parametrize("setting", ["", "auto"], ids=["left-out", "auto"])
+@pytest.mark.parametrize("name", list(MIGRATING))
+def test_without_manual_every_migrating_entry_point_applies_what_is_pending(
+        name, setting, install, stale_db, monkeypatch):
+    """A `kb.toml` that leaves the key out, or writes `auto`, migrates at start as every
+    install did before the key existed, and asks nothing about what is pending."""
+    monkeypatch.setattr(E, "pending_migrations",
+                        lambda *a, **k: pytest.fail("looked for pending migrations"))
+    with pytest.raises(_Reached):
+        install(name, setting)
+    assert _versions(stale_db.url) == set(EVERY)
+
+
+@pytest.mark.parametrize("name", list(MIGRATING))
+def test_an_install_with_no_kb_toml_migrates_as_it_always_did(name, install, stale_db,
+                                                              monkeypatch):
+    """No `kb.toml`: the pending migrations are applied, nothing is asked about them, and
+    an engine opened with no config in hand still has none afterwards (resolving it would
+    read `sources.toml` in a daemon that never looked at it)."""
+    engines = []
+    real_open = E.Engine.open.__func__
+
+    def open_and_remember(cls, *args, **kwargs):
+        engines.append(real_open(cls, *args, **kwargs))
+        return engines[-1]
+
+    monkeypatch.setattr(E.Engine, "open", classmethod(open_and_remember))
+    monkeypatch.setattr(E, "pending_migrations",
+                        lambda *a, **k: pytest.fail("looked for pending migrations"))
+    with pytest.raises(_Reached):
+        install(name, None)
+    assert _versions(stale_db.url) == set(EVERY)
+    (engine,) = engines
+    if name not in ("kb-mcp-sync", "kb-mcp-ingestd"):
+        # These two resolve the whole config before they open, with or without a kb.toml.
+        assert engine._config is None
+
+
+@pytest.mark.parametrize("setting", [None, "", "auto"], ids=["no-kb-toml", "left-out", "auto"])
+@pytest.mark.parametrize("name", list(CHECKING))
+def test_without_manual_the_data_commands_check_nothing_and_apply_nothing(
+        name, setting, install, stale_db, monkeypatch):
+    """The four commands that never migrate still never do, and outside `manual` they do
+    not look either: they run on the stale schema exactly as they did before."""
+    import kb_core.embed_backfill as backfill
+
+    monkeypatch.setattr(E, "pending_migrations",
+                        lambda *a, **k: pytest.fail("looked for pending migrations"))
+    monkeypatch.setattr(E, "migrate_pool", lambda *a, **k: pytest.fail("migrated"))
+    asked = []
+    real = backfill.revival_applied
+    monkeypatch.setattr(backfill, "revival_applied",
+                        lambda engine: asked.append(1) or real(engine))
+    try:
+        status = install(name, setting)
+    except _Reached:
+        status = None                     # it went on to its own work
+    if name == "kb-embed-backfill --queue-agent-notes":
+        # Its own, older refusal, untouched: the revival migration is one this schema lacks.
+        assert status == 1 and asked == [1]
+    elif name == "kb-reset-entities":
+        assert status == 0                # --dry-run: counted, and changed nothing
+    else:
+        assert status is None
+    assert _versions(stale_db.url) == set(EVERY[:-2])
+
+
+def test_a_current_schema_starts_under_manual(install, stale_db):
+    """`manual` refuses a stale schema, not a start: once the operator has applied the
+    migrations, the same entry point goes on."""
+    with psycopg.connect(stale_db.url) as conn:
+        migrate(conn)
+    with pytest.raises(_Reached):
+        install("kb-mcp-reanalyzed", "manual")
+    with pytest.raises(_Reached):
+        install("kb-turns-rebuild", "manual")
+
+
+def test_the_check_closes_the_engine_and_leaves_an_adopted_pool_open(stale_db, tmp_path):
+    """`require_migrated` closes the engine before it raises, as `Engine.migrate` does for
+    a migration that fails: a pool the engine opened is closed, one it was handed is its
+    owner's. `start_schema(migrate=False)` is the same check behind a daemon's line."""
+    from kb_core.config import Database, EngineConfig, Secret
+
+    config = EngineConfig(database=Database(url=Secret.value(stale_db.url), schema="public",
+                                            migrate="manual"))
+    engine = E.Engine.open(config)
+    with pytest.raises(MigrationsPending) as refused:
+        E.require_migrated(engine)
+    assert list(refused.value.pending) == stale_db.missing and engine.pool.closed
+    engine = E.Engine.open(config)
+    with pytest.raises(MigrationsPending):
+        E.migrate_at_start(engine)
+    assert engine.pool.closed
+
+    pool = open_pool(stale_db.url, max_size=1)
+    try:
+        engine = E.Engine.open(config, pool=pool)
+        with pytest.raises(SystemExit) as stop:
+            E.start_schema(engine, "example", migrate=False)
+        assert stop.value.code == 1 and not pool.closed
+        with pool.connection() as conn:
+            assert pending_migrations(conn) == stale_db.missing
+    finally:
+        pool.close()
+
+    # The operator's step is not governed by the setting: Engine.migrate applies them.
+    with E.Engine.open(config) as engine:
+        assert engine.migrate() == stale_db.missing
+        assert E.migrate_at_start(engine) == []

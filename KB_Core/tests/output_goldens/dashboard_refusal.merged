@@ -1,0 +1,1 @@
+refusing to start the dashboard API: unknown KB_DASHBOARD_AUTH 'sso' (expected cf-access | none, or unset)

@@ -259,7 +259,10 @@ def test_ingest_main_with_the_receiver_switched_off_by_the_variable_says_so(monk
 
 def test_a_receiver_switched_off_in_kb_toml_is_blamed_on_the_file(monkeypatch, tmp_path, capsys):
     p = tmp_path / "kb.toml"
-    p.write_text('[database]\nschema = "public"\n[ingest.receiver]\nenabled = false\n')
+    # The passes are written on in these files: the fakes below take the calls an
+    # install with its passes on makes, and left out the passes are off.
+    p.write_text('[database]\nschema = "public"\n[enrichment]\nllm_passes = true\n'
+                 '[ingest.receiver]\nenabled = false\n')
     _wire_ingest_main(monkeypatch, receiver=None)
     monkeypatch.delenv("KB_TENANT", raising=False)
     monkeypatch.setenv("KB_CONFIG", str(p))
@@ -295,7 +298,8 @@ def test_a_source_that_cannot_be_built_stops_the_daemon_before_it_migrates(monke
 def test_a_kb_toml_boot_takes_tick_and_sources_from_the_file_and_leaves_the_receiver_off(
         monkeypatch, tmp_path, capsys):
     p = tmp_path / "kb.toml"
-    p.write_text('[database]\nschema = "public"\n[ingest]\ntick = "7s"\n'
+    p.write_text('[database]\nschema = "public"\n[enrichment]\nllm_passes = true\n'
+                 '[ingest]\ntick = "7s"\n'
                  '[[source]]\nname = "orders"\n'
                  'connector = "kb_core.connectors:RecordDecoder"\n')
     seen, _pool = _wire_ingest_main(monkeypatch, receiver=None)        # KB_INGEST_RECEIVER unset

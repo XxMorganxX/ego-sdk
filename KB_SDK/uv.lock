@@ -261,34 +261,53 @@ dependencies = [
     { name = "anyio" },
     { name = "ego-os-connectors" },
     { name = "ego-os-core" },
-    { name = "ego-os-mcp" },
     { name = "ego-os-retrieval" },
     { name = "httpx" },
-    { name = "mcp" },
     { name = "psycopg", extra = ["binary"] },
+]
+
+[package.optional-dependencies]
+graph = [
+    { name = "ego-os-core", extra = ["graph"] },
+]
+server = [
+    { name = "ego-os-core", extra = ["server"] },
+    { name = "ego-os-mcp" },
+    { name = "mcp" },
+]
+telemetry = [
+    { name = "ego-os-core", extra = ["telemetry"] },
 ]
 
 [package.dev-dependencies]
 dev = [
+    { name = "ego-os", extra = ["graph", "server", "telemetry"] },
     { name = "hatchling" },
+    { name = "opentelemetry-sdk" },
     { name = "pytest" },
 ]
 
 [package.metadata]
 requires-dist = [
-    { name = "anyio", specifier = ">=4.14.2" },
+    { name = "anyio", specifier = ">=4.14.2,<5" },
     { name = "ego-os-connectors", editable = "../KB_Connectors" },
     { name = "ego-os-core", editable = "../KB_Core" },
-    { name = "ego-os-mcp", editable = "../KB_MCP" },
+    { name = "ego-os-core", extras = ["graph"], marker = "extra == 'graph'", editable = "../KB_Core" },
+    { name = "ego-os-core", extras = ["server"], marker = "extra == 'server'", editable = "../KB_Core" },
+    { name = "ego-os-core", extras = ["telemetry"], marker = "extra == 'telemetry'", editable = "../KB_Core" },
+    { name = "ego-os-mcp", marker = "extra == 'server'", editable = "../KB_MCP" },
     { name = "ego-os-retrieval", editable = "../KB_Retrieval" },
-    { name = "httpx", specifier = ">=0.27" },
-    { name = "mcp", specifier = ">=1.28.1,<2" },
-    { name = "psycopg", extras = ["binary"], specifier = ">=3.1" },
+    { name = "httpx", specifier = ">=0.27,<1" },
+    { name = "mcp", marker = "extra == 'server'", specifier = ">=1.28.1,<2" },
+    { name = "psycopg", extras = ["binary"], specifier = ">=3.2.1,<4" },
 ]
+provides-extras = ["graph", "server", "telemetry"]
 
 [package.metadata.requires-dev]
 dev = [
+    { name = "ego-os", extras = ["graph", "server", "telemetry"] },
     { name = "hatchling", specifier = ">=1.24" },
+    { name = "opentelemetry-sdk", specifier = ">=1.45,<2" },
     { name = "pytest", specifier = ">=8.0" },
 ]
 
@@ -305,8 +324,8 @@ dependencies = [
 [package.metadata]
 requires-dist = [
     { name = "ego-os-core", editable = "../KB_Core" },
-    { name = "pydantic", specifier = ">=2.10.4" },
-    { name = "python-frontmatter", specifier = ">=1.1" },
+    { name = "pydantic", specifier = ">=2.10.4,<3" },
+    { name = "python-frontmatter", specifier = ">=1.1,<2" },
 ]
 
 [package.metadata.requires-dev]
@@ -318,38 +337,51 @@ version = "0.1.0"
 source = { editable = "../KB_Core" }
 dependencies = [
     { name = "anthropic" },
-    { name = "fastapi" },
-    { name = "html2text" },
-    { name = "igraph" },
-    { name = "leidenalg" },
     { name = "psycopg", extra = ["binary"] },
     { name = "psycopg-pool" },
     { name = "pydantic" },
     { name = "pyjwt", extra = ["crypto"] },
     { name = "python-frontmatter" },
+]
+
+[package.optional-dependencies]
+graph = [
+    { name = "igraph" },
+    { name = "leidenalg" },
+]
+server = [
+    { name = "fastapi" },
+    { name = "starlette" },
     { name = "uvicorn", extra = ["standard"] },
+]
+telemetry = [
+    { name = "opentelemetry-api" },
 ]
 
 [package.metadata]
 requires-dist = [
-    { name = "anthropic", specifier = ">=0.40" },
-    { name = "fastapi", specifier = ">=0.110" },
-    { name = "html2text", specifier = ">=2024.2" },
-    { name = "igraph", specifier = ">=0.11" },
-    { name = "leidenalg", specifier = ">=0.10" },
-    { name = "psycopg", extras = ["binary"], specifier = ">=3.1" },
-    { name = "psycopg-pool", specifier = ">=3.2" },
-    { name = "pydantic", specifier = ">=2.10.4" },
+    { name = "anthropic", specifier = ">=0.40,<3" },
+    { name = "fastapi", marker = "extra == 'server'", specifier = ">=0.110,<1" },
+    { name = "igraph", marker = "extra == 'graph'", specifier = ">=0.11,<2" },
+    { name = "leidenalg", marker = "extra == 'graph'", specifier = ">=0.12,<1" },
+    { name = "opentelemetry-api", marker = "extra == 'telemetry'", specifier = ">=1.45,<2" },
+    { name = "psycopg", extras = ["binary"], specifier = ">=3.2.1,<4" },
+    { name = "psycopg-pool", specifier = ">=3.2,<4" },
+    { name = "pydantic", specifier = ">=2.10.4,<3" },
     { name = "pyjwt", extras = ["crypto"], specifier = ">=2.8" },
-    { name = "python-frontmatter", specifier = ">=1.1" },
-    { name = "uvicorn", extras = ["standard"], specifier = ">=0.29" },
+    { name = "python-frontmatter", specifier = ">=1.1,<2" },
+    { name = "starlette", marker = "extra == 'server'", specifier = ">=0.36.3,<2" },
+    { name = "uvicorn", extras = ["standard"], marker = "extra == 'server'", specifier = ">=0.29,<1" },
 ]
+provides-extras = ["graph", "server", "telemetry"]
 
 [package.metadata.requires-dev]
 connectors = [{ name = "ego-os-connectors", editable = "../KB_Connectors" }]
 dev = [
+    { name = "ego-os-core", extras = ["graph", "server", "telemetry"] },
     { name = "hatchling", specifier = ">=1.24" },
     { name = "httpx", specifier = ">=0.27" },
+    { name = "opentelemetry-sdk", specifier = ">=1.45,<2" },
     { name = "pytest", specifier = ">=8.0" },
     { name = "pytest-cov", specifier = ">=5.0" },
 ]
@@ -372,20 +404,22 @@ dependencies = [
 
 [package.metadata]
 requires-dist = [
-    { name = "anyio", specifier = ">=4.14.2" },
+    { name = "anyio", specifier = ">=4.14.2,<5" },
     { name = "cryptography", specifier = ">=50" },
     { name = "ego-os-connectors", editable = "../KB_Connectors" },
     { name = "ego-os-core", editable = "../KB_Core" },
     { name = "ego-os-retrieval", editable = "../KB_Retrieval" },
     { name = "mcp", specifier = ">=1.28.1,<2" },
-    { name = "pydantic-settings", specifier = ">=2.14.2" },
-    { name = "pyjwt", extras = ["crypto"], specifier = ">=2.15" },
-    { name = "uvicorn", specifier = ">=0.23" },
+    { name = "pydantic-settings", specifier = ">=2.14.2,<3" },
+    { name = "pyjwt", extras = ["crypto"], specifier = ">=2.15,<3" },
+    { name = "uvicorn", specifier = ">=0.23,<1" },
 ]
 
 [package.metadata.requires-dev]
 dev = [
+    { name = "ego-os-core", extras = ["graph", "server", "telemetry"], editable = "../KB_Core" },
     { name = "httpx", specifier = ">=0.27" },
+    { name = "opentelemetry-sdk", specifier = ">=1.45,<2" },
     { name = "pytest", specifier = ">=8.0" },
 ]
 
@@ -442,15 +476,6 @@ dependencies = [
 sdist = { url = "https://files.pythonhosted.org/packages/7a/f1/e47b937226ae3b093bbd0132eb0b7ee5bfad12c2b5324afd10ae49946b05/hatchling-1.33.0.tar.gz", hash = "sha256:4c422bd4d554fcff5de5b73e9596f85e41e9f97f7e553d8f7595ecb31a627bef", size = 58079, upload-time = "2026-10-28T02:27:30.694Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/32/64/4afe5dd77b2939a93e8c9513f8082dbd049ecba9c1484a379a0f6ae29d6b/hatchling-1.33.0-py3-none-any.whl", hash = "sha256:415290b84f464d2884303fca8974d38e7b85579069fab02a15db0828fbb1446d", size = 78750, upload-time = "2026-10-28T02:27:29.033Z" },
-]
-
-[[package]]
-name = "html2text"
-version = "2025.4.15"
-source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/f8/27/e158d86ba1e82967cc2f790b0cb02030d4a8bef58e0c79a8590e9678107f/html2text-2025.4.15.tar.gz", hash = "sha256:948a645f8f0bc3abe7fd587019a2197a12436cd73d0d4908af95bfc8da337588", size = 64316, upload-time = "2025-04-15T04:02:30.045Z" }
-wheels = [
-    { url = "https://files.pythonhosted.org/packages/1d/84/1a0f9555fd5f2b1c924ff932d99b40a0f8a6b12f6dd625e2a47f415b00ea/html2text-2025.4.15-py3-none-any.whl", hash = "sha256:00569167ffdab3d7767a4cdf589b7f57e777a5ed28d12907d8c58769ec734acc", size = 34656, upload-time = "2025-04-15T04:02:28.44Z" },
 ]
 
 [[package]]
@@ -737,6 +762,45 @@ dependencies = [
 sdist = { url = "https://files.pythonhosted.org/packages/ba/93/0142dc84a666daf8ad51a34268f34c12fd6fda4f3810c4be2504eecc8212/mcp-1.30.0.tar.gz", hash = "sha256:445414625fce5c295faa505bb11bacece661ab6f4028d57c935db57820b7a3e4", size = 680511, upload-time = "2026-09-07T14:34:15.845Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/f5/f4/e58bc33317c92a0203664daaf00bf6f41166cc0149e5d6870a03f7cd004a/mcp-1.30.0-py3-none-any.whl", hash = "sha256:666edb5009503e1047c9d60346a756f94b261f05cc2625f23d41c728ffc484d0", size = 234581, upload-time = "2026-09-07T14:34:14.266Z" },
+]
+
+[[package]]
+name = "opentelemetry-api"
+version = "1.46.2"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "typing-extensions" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/ce/34/4c10355ecd42186c1b6585ec1bb8515e7ea2b62aa271664feb60f723e9e1/opentelemetry_api-1.46.2.tar.gz", hash = "sha256:8d740299afccbd592fce4e3b37cb48f5f4719ed1ace5415b6e5db9654725ad16", size = 86882, upload-time = "2026-12-17T10:11:16.518Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/df/7a/5fb1f2575720f2eede57a24fa0b30a44b12e38d3ca1ca1268a4df2b6475b/opentelemetry_api-1.46.2-py3-none-any.whl", hash = "sha256:fabde235081afc2c5a5203d5df75e15297720295c423a6258ac729b60d6ac15e", size = 66146, upload-time = "2026-12-17T10:10:55.957Z" },
+]
+
+[[package]]
+name = "opentelemetry-sdk"
+version = "1.46.2"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "opentelemetry-api" },
+    { name = "opentelemetry-semantic-conventions" },
+    { name = "typing-extensions" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/9a/cc/44fc87fca6fb42087e4897e5cffa5064277b838b55e66a7cf1c6c9ccef0b/opentelemetry_sdk-1.46.2.tar.gz", hash = "sha256:b7d4f1089b9ffcd76a786c3531a9b781bfa546204828fb154d6b5900bf62c8da", size = 237381, upload-time = "2026-12-17T10:11:28.888Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/d6/c7/68a49e841ce753490b6ce27f3d7ff4d7826cbf720bc41207d5e6c6f097c9/opentelemetry_sdk-1.46.2-py3-none-any.whl", hash = "sha256:97eb8db96090b74ef5532ffff5fa3af44ab2ff1bdf5406dca74940b499860af6", size = 143543, upload-time = "2026-12-17T10:11:13.707Z" },
+]
+
+[[package]]
+name = "opentelemetry-semantic-conventions"
+version = "0.67b2"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "opentelemetry-api" },
+    { name = "typing-extensions" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/c7/23/48b8eaade2d11e6e72631fa1c6fec657fb9599a31336e6e6b7585d08a7b7/opentelemetry_semantic_conventions-0.67b2.tar.gz", hash = "sha256:cdde2abfd9599c97a4bcf297a1554806e5b006f86e5213897ec6c14505bc4f90", size = 163098, upload-time = "2026-12-17T10:11:29.694Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/2b/49/509e73f2c0836283e7b10257b5d1bc700e932b0ed6cf260db4586509bc1d/opentelemetry_semantic_conventions-0.67b2-py3-none-any.whl", hash = "sha256:aae493a3c8c5947a905bc4ed4983b2a38d149f312e5cf43098bb697abcb3d8c5", size = 223063, upload-time = "2026-12-17T10:11:14.784Z" },
 ]
 
 [[package]]

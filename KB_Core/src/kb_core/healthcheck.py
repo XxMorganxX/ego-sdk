@@ -41,7 +41,9 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
+from kb_core import logs
 from kb_core.claude_auth import claude_auth_status, claude_cli_in_use
+from kb_core.ingest.claude_cli_client import SHORT_EXPIRY_DAYS
 
 # Launchd label prefix — must match kb-dev.sh's label()/kb-svc.sh's AGENT so this
 # probe checks the same services those scripts actually installed.
@@ -87,11 +89,21 @@ def _dsn(env: "dict | None" = None) -> str:
     """KB_DATABASE_URL, else the same chain kb-svc.sh builds: the app role
     (KB_APP_USER/KB_APP_PASSWORD, falling back to POSTGRES_*), never a literal. This used
     to end in the bootstrap superuser `kb` with the password `kb`; an unset credential
-    now fails loudly instead of trying a guessable default."""
+    now fails loudly instead of trying a guessable default.
+
+    A process pointed at a kb.toml whose `[database] url` names a variable of the host's
+    own probes the database in that variable, and fails loudly when it is not set: the
+    chain is never tried behind such a file's back."""
     env = os.environ if env is None else env
-    url = env.get("KB_DATABASE_URL")
+    # KB_DATABASE_URL; or, pointed at a kb.toml that names a variable of the host's own,
+    # the URL in that variable: the database the services of this install open.
+    from kb_core.config import database_url
+    url, variable = database_url(env)
     if url:
         return url
+    if variable != "KB_DATABASE_URL":
+        raise RuntimeError(f"no database URL: the kb.toml reads it from {variable}, "
+                           "which is not set")
     user = env.get("KB_APP_USER") or env.get("POSTGRES_USER")
     password = env.get("KB_APP_PASSWORD") or env.get("POSTGRES_PASSWORD")
     if not user or not password:
@@ -127,6 +139,10 @@ def _db_signals(problems: list, warnings: list, info: dict,
         schema = target_schema if schema is None else schema
         mode = target_mode if mode is None else mode
     with connect(dsn or _dsn(), schema=schema, mode=mode, connect_timeout=5) as c:
+        # First, because a schema that lacks a migration may fail a query further down,
+        # and the operator should be told why.
+        _pending_migrations_signal(c, problems, schema)
+
         def one(q: str):
             with c.cursor() as cur:
                 cur.execute(q)
@@ -267,6 +283,27 @@ def _db_signals(problems: list, warnings: list, info: dict,
                     # stable "knn_slow" identity rather than the rendered text — otherwise
                     # the diff sees a "new" warning on every run and re-notifies forever.
                     warnings.append(("knn_slow", msg))
+
+
+def _pending_migrations_signal(c, problems: list, schema: str) -> None:
+    """One problem when this install applies its migrations by hand (`[database] migrate =
+    "manual"`) and the owner's schema lacks one: the missing versions and the command that
+    applies them. Under that setting no service applies them, so every service is refusing
+    to start until somebody runs it.
+
+    The setting is known only from a `kb.toml` this process was told to read. With none
+    named (and in a tenant process, which never reads the owner's) nothing is read here,
+    the file included, and the probe runs the statements it always ran."""
+    from kb_core.config import config_path, load_config
+    if config_path(os.environ) is None:
+        return
+    if load_config(env=os.environ).config.database.migrate != "manual":
+        return
+    from kb_core.db import MigrationsPending, pending_migrations
+    pending = pending_migrations(c, schema=schema)
+    if pending:
+        # The line each service stops with, so the alert and the logs read the same.
+        problems.append(f"the services refuse to start: {MigrationsPending(pending, schema)}")
 
 
 def _bad_reply_signals(c, problems: list, warnings: list, info: dict) -> None:
@@ -458,6 +495,13 @@ def _claude_auth_signal(problems: list, warnings: list, info: dict) -> None:
     stay `claude_auth_expiring` with NO day count in it. A key like
     `claude_auth_expiring_6d` would be a fresh key every day and re-notify forever;
     see the kNN warning comment in main() for the same bug.
+
+    An end the CLI gives less than a day ahead, or past, while it says it is signed in,
+    is a WARNING under the same key and never a problem (`claude_auth` says why: the date
+    has not been observed to be the login's end). So a login's last day notifies once,
+    on the run where the level steps down from `critical`, and not on every run. And a
+    CLI whose date is always that close leaves this warning standing: the verdict stays
+    `warnings`, with one notification, on the run where the key first appeared.
     """
     if not claude_cli_in_use():
         info["claude_auth"] = {"level": "unused", "days_left": None}
@@ -470,6 +514,10 @@ def _claude_auth_signal(problems: list, warnings: list, info: dict) -> None:
     elif st["level"] == "critical":
         problems.append(f"claude auth expires in {st['days_left']:.1f} days "
                         f"({st['expires_at']}) — run `claude auth login`")
+    elif st["level"] == "warn" and st["days_left"] < SHORT_EXPIRY_DAYS:
+        warnings.append(("claude_auth_expiring",
+                         "claude auth status gives an end of sign-in less than a day "
+                         f"ahead, or past ({st['expires_at']}) — run `claude auth login`"))
     elif st["level"] == "warn":
         warnings.append(("claude_auth_expiring",
                          f"claude auth expires in {st['days_left']:.1f} days "
@@ -611,6 +659,7 @@ def _notify(title: str, message: str) -> None:
 
 
 def main() -> None:
+    logs.configure_entry_point()
     ap = argparse.ArgumentParser(description="KB health probe + alerting")
     ap.add_argument("--rotate", action="store_true",
                     help="rotate logs over 50MB (restarts the owning daemon)")

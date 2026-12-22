@@ -12,6 +12,7 @@ OUTAGE (ProviderUnavailable) is not fail-open: it aborts the pass before any con
 written, pauses the provider and propagates (see run_once)."""
 from __future__ import annotations
 
+import os
 import time
 from contextlib import contextmanager
 
@@ -46,6 +47,19 @@ CONCEPT_HOLD_DAYS = 30
 CONCEPT_STRIKES = 2
 
 
+class _NoEmbedder:
+    """What stands where the embedder would be in an install that has none (embedding
+    off). Not None: `run_once` reads a missing `embedding_client` as "embed with the
+    labelling client", which is the fallback for a client that does both. This says
+    "embed nothing"."""
+
+    def __repr__(self) -> str:
+        return "NO_EMBEDDER"
+
+
+NO_EMBEDDER = _NoEmbedder()
+
+
 def build_consolidation_clients(env, *, pool=None, kb=None,
                                 writes: bool = True) -> tuple[object, object]:
     """Concept-label completion + the install's embedder, resolved through inference.toml
@@ -62,13 +76,22 @@ def build_consolidation_clients(env, *, pool=None, kb=None,
     `writes` is False for a pass that stores nothing (the CLI's preview). A preview still
     embeds its labels, to show the lobes it would form, but those vectors are thrown away,
     so its embedder only compares itself with the database's record and never writes or
-    adopts it. A pass that persists keeps the default."""
+    adopts it. A pass that persists keeps the default.
+
+    With embedding off in `env` (`KB_EMBED_ENABLED`, which is how `[embedding] enabled`
+    reaches this code through the engine's view of the environment) the install has no
+    embedder: none is built, so the key variable of a remote one is never read, and the
+    second item is `NO_EMBEDDER`. A pass given that embeds no label and counts no failure
+    for it."""
+    from kb_core.config.legacy import embedding_enabled
     from kb_core.embedder import build_embedder
     from kb_core.inference_routing import InferenceRouter
 
     router = InferenceRouter(env, pool=pool)
-    return (router.client_for("concept_label"),
-            build_embedder(env, kb, writes=writes, router=router))
+    label_client = router.client_for("concept_label")
+    if not embedding_enabled(os.environ if env is None else env):
+        return label_client, NO_EMBEDDER
+    return label_client, build_embedder(env, kb, writes=writes, router=router)
 
 
 def env_flag(raw: "str | None", default: bool) -> bool:
@@ -625,8 +648,11 @@ def _embed_labels(client, upserts: "list[dict]", errors: "list | None" = None, *
     honour it: while its pause is in force the embedder is not called at all (the concepts
     count as unembedded and the reason is appended), and a ProviderUnavailable from it
     records the pause for every daemon on this database. The run still commits either
-    way. The local embedder, and a client that names no provider, take neither branch."""
-    if client is None or not upserts:
+    way. The local embedder, and a client that names no provider, take neither branch.
+
+    `NO_EMBEDDER` is an install with embedding off: nothing is embedded, the vectors stay
+    NULL, and that is not a failure, so nothing is counted and nothing appended."""
+    if client is None or client is NO_EMBEDDER or not upserts:
         return 0
     provider = getattr(client, "provider", None)
     gated = kb is not None and provider not in (None, "local")

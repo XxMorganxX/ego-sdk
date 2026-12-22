@@ -5,16 +5,30 @@ license = "Apache-2.0"
 authors = [{ name = "The ego-OS Authors" }]
 description = "Thin MCP transport exposing agent-driven CRUD over the ego-OS engine (kb_core)"
 requires-python = ">=3.11"
+# The Python versions a CI pass runs the suites on (scripts/ci/python.sh and
+# scripts/ci/python-compat.sh). A test holds this list to those passes.
+classifiers = [
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+]
 dependencies = [
     "mcp>=1.28.1,<2",
-    "anyio>=4.14.2",
-    "pyjwt[crypto]>=2.15",
+    "anyio>=4.14.2,<5",
+    "pyjwt[crypto]>=2.15,<3",
+    # No upper bound: the lowest pass of scripts/ci/python-compat.sh runs 50 and the
+    # highest runs 51, and a cap would hold back the security releases it gets as majors.
     "cryptography>=50",
-    "pydantic-settings>=2.14.2",
-    "uvicorn>=0.23",
-    "ego-os-core",
-    "ego-os-retrieval",
-    "ego-os-connectors",
+    "pydantic-settings>=2.14.2,<3",
+    "uvicorn>=0.23,<1",
+    # The five packages (ego-os, ego-os-core, ego-os-connectors, ego-os-retrieval,
+    # ego-os-mcp) are released together at one version and pin each other exactly; in a
+    # checkout the path sources below are used instead.
+    "ego-os-core==0.1.0",
+    "ego-os-retrieval==0.1.0",
+    "ego-os-connectors==0.1.0",
 ]
 
 [project.urls]
@@ -45,6 +59,12 @@ ego-os-connectors = { path = "../KB_Connectors", editable = true }
 dev = [
     "pytest>=8.0",
     "httpx>=0.27",
+    # The engine's extras: this suite drives the agent gateway, the evals that run in
+    # this environment cluster concepts, and the telemetry test records the spans of a
+    # tool call. The server itself needs none of them.
+    "ego-os-core[graph,server,telemetry]",
+    # That test records spans and metrics in memory with the SDK, which a host brings.
+    "opentelemetry-sdk>=1.45,<2",
 ]
 
 [tool.pytest.ini_options]

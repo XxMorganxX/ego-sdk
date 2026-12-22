@@ -57,13 +57,26 @@ includes every install without a `kb.toml` and every tenant engine, takes none o
 path: it reads no enrichment or prompt file to build its `KnowledgeBase` and passes the
 keywords it always passed.
 
-`open_pool`, `migrate_pool`, `KnowledgeBase`, `default_registry`, `build_sources`,
-`build_embedder` and `load_config` are imported here by name and looked up through this
-module at call time: they are the points a test replaces. `apply_preferences` is reached
-through its module, `kb_core.preferences`, for the same reason.
+`migrate_at_start` is what an entry point calls in place of `engine.migrate()`, and it is
+where `[database] migrate` is read. With `auto`, and for every engine that has no config
+in hand (an install that named no `kb.toml`), it is `engine.migrate()` and nothing else:
+no extra query, and the config is not resolved to find out. With `manual` it applies
+nothing: `require_migrated` reads which migrations the schema lacks and, when there are
+any, closes the engine and raises `kb_core.db.MigrationsPending`. `require_migrated` by
+itself is for the commands that never migrate and must not run on a stale schema either;
+`start_schema` is the daemons' wrapper, which prints the refusal as one line and exits 1.
+`Engine.migrate` itself is unchanged and applies whatever the setting says: it is what
+`kb migrate`, and a host that embeds the engine, call.
+
+`open_pool`, `migrate_pool`, `pending_migrations`, `KnowledgeBase`, `default_registry`,
+`build_sources`, `build_embedder` and `load_config` are imported here by name and looked
+up through this module at call time: they are the points a test replaces.
+`apply_preferences` is reached through its module, `kb_core.preferences`, for the same
+reason.
 """
 from __future__ import annotations
 
+import logging
 import os
 import sys
 import threading
@@ -75,6 +88,7 @@ from pathlib import Path
 from psycopg_pool import ConnectionPool
 
 from kb_core import preferences as engine_preferences
+from kb_core import telemetry
 from kb_core.config import (
     ConfigError,
     EngineConfig,
@@ -85,7 +99,14 @@ from kb_core.config import (
     with_origin,
 )
 from kb_core.config.legacy import embedding_enabled
-from kb_core.db import PUBLIC_SCHEMA, migrate_pool, open_pool, require_engine_connection
+from kb_core.db import (
+    PUBLIC_SCHEMA,
+    MigrationsPending,
+    migrate_pool,
+    open_pool,
+    pending_migrations,
+    require_engine_connection,
+)
 from kb_core.embedder import Embedder, build_embedder
 from kb_core.ingest.config import SourceConfig
 from kb_core.ingest.inbox import Inbox
@@ -96,6 +117,8 @@ from kb_core.prompts import prompts_base_dir
 from kb_core.registry import default_registry
 from kb_core.sync import SyncResult, SyncService
 
+_log = logging.getLogger(__name__)
+
 # The variable an install with no `kb.toml` takes its database URL from.
 _DSN_ENV = "KB_DATABASE_URL"
 # The variables the existing loaders read, and which `[files]` key stands in for each.
@@ -105,20 +128,21 @@ _FILE_VARIABLES = ((_POLICY_ENV, "policy"), ("KB_INFERENCE_ROUTING", "inference"
                    (_ENRICHMENT_ENV, "enrichment"))
 _EMBED_ENV = "KB_EMBED_ENABLED"
 
-# Config notices already printed by this process. Several engines are opened from one
+# Config notices already logged by this process. Several engines are opened from one
 # config in a shared process, and each restart of a job would otherwise repeat them.
 _REPORTED: set[str] = set()
 _REPORTED_LOCK = threading.Lock()
 
 
 def _report(notices: tuple[str, ...]) -> None:
-    """Print each notice to stderr, once per process per distinct text."""
+    """Log each notice, once per process per distinct text. A command writes the record
+    to stderr, where the line was printed before it was logged."""
     for text in notices:
         with _REPORTED_LOCK:
             if text in _REPORTED:
                 continue
             _REPORTED.add(text)
-        print(f"[kb] config: {text}", file=sys.stderr, flush=True)
+        _log.info(f"[kb] config: {text}")
 
 
 def _differences(config: EngineConfig, env: Mapping[str, str]) -> dict[str, str]:
@@ -195,12 +219,24 @@ def policy_error_for(exc: PolicyError, config: EngineConfig, env: Mapping[str, s
     return files_policy_error(exc, config_file)
 
 
+def open_or_exit(label: str, *args, **kwargs) -> Engine:
+    """`Engine.open` for a daemon's `main`: a config no engine can be opened with (a
+    reserved schema, telemetry switched on where the OpenTelemetry API cannot be imported)
+    ends the process with status 1 and one line on stderr, `[label] config: ...`, as the
+    daemons already end for a source they cannot build, and no traceback."""
+    try:
+        return Engine.open(*args, **kwargs)
+    except ConfigError as exc:
+        raise SystemExit(f"[{label}] config: {exc}") from None
+
+
 def require_llm_passes(engine: Engine, label: str) -> None:
     """Stop a daemon that exists only to make model calls when its engine's config has
     `[enrichment] llm_passes = false`: close the engine, print one line on stderr under
     `label` naming the setting, and exit with status 1. Called right after `Engine.open`,
-    so nothing has been migrated or written. Returns when the passes are on, which is
-    every install that does not write the key and every install with no `kb.toml`."""
+    so nothing has been migrated or written. Returns when the passes are on: an install
+    whose `kb.toml` or in-code config says `llm_passes = true`, and every install with no
+    `kb.toml`."""
     if engine.llm_passes:
         return
     where = engine.config_file or "the engine config"
@@ -208,6 +244,76 @@ def require_llm_passes(engine: Engine, label: str) -> None:
     print(f"[{label}] config: enrichment.llm_passes: is false in {where}, and this daemon "
           "only makes model calls, so it does not start", file=sys.stderr, flush=True)
     raise SystemExit(1)
+
+
+def _migrates_by_hand(engine: Engine) -> bool:
+    """Whether this engine's config says `[database] migrate = "manual"`. False for an
+    engine with no config in hand, which is every install that named no `kb.toml`: no
+    variable sets the key, so the answer is known without resolving a config (and so
+    without reading a sources file this process may never look at)."""
+    config = engine._config
+    return config is not None and config.database.migrate == "manual"
+
+
+def require_migrated(engine: Engine) -> None:
+    """Refuse to go on when this install applies its migrations by hand and the schema
+    lacks one: close the engine and raise `kb_core.db.MigrationsPending`, which names
+    every missing version. Nothing is applied.
+
+    Does nothing, and runs no query, unless the engine's config says `[database] migrate =
+    "manual"`. So under `auto`, and for an install that named no `kb.toml`, a command that
+    calls this runs exactly the statements it ran before the setting existed.
+
+    Under `manual` it is one read of the catalog and the version table on a pooled
+    connection. It creates nothing, which is why a missing extension is not found here:
+    `kb migrate` finds it. A database that holds the engine in another schema is refused
+    as `migrate` refuses it (`SchemaRefusal("install-elsewhere")`). When the read fails, a
+    pool the engine opened is closed before the error is re-raised, as `Engine.migrate`
+    does for a migration that fails."""
+    if not _migrates_by_hand(engine):
+        return
+    try:
+        with engine.pool.connection() as conn:
+            pending = pending_migrations(conn, schema=engine.schema)
+    except BaseException:
+        with suppress(Exception):           # the error of the read stays the primary one
+            engine.close()
+        raise
+    if pending:
+        engine.close()
+        raise MigrationsPending(pending, engine.schema)
+
+
+def migrate_at_start(engine: Engine) -> list[str]:
+    """What an entry point does about migrations as it starts; returns the versions it
+    applied.
+
+    With `[database] migrate = "auto"`, the default, and for an engine with no config in
+    hand: `engine.migrate()`, the call every entry point made before the setting existed.
+    With `manual`: `require_migrated`, which applies nothing and raises
+    `kb_core.db.MigrationsPending` when the schema lacks a migration; the result is then
+    the empty list."""
+    if not _migrates_by_hand(engine):
+        return engine.migrate()
+    require_migrated(engine)
+    return []
+
+
+def start_schema(engine: Engine, label: str, *, migrate: bool = True) -> None:
+    """`migrate_at_start` for a daemon: a schema that lacks a migration under `[database]
+    migrate = "manual"` is one line on stderr under `label`, naming the missing versions
+    and `kb migrate`, and exit status 1. The engine is closed by then.
+
+    `migrate=False` is for a process that never applies a migration: it only makes the
+    check (`require_migrated`). Every other error is raised as it was."""
+    try:
+        if migrate:
+            migrate_at_start(engine)
+        else:
+            require_migrated(engine)
+    except MigrationsPending as exc:
+        print(f"[{label}] {exc}", file=sys.stderr, flush=True)
+        raise SystemExit(1) from None
 
 
 class Engine:
@@ -271,6 +377,10 @@ class Engine:
         which describe a pool the engine opens. `policy` is passed to the `KnowledgeBase`
         as it is. `env` is the environment to read instead of the process's own.
 
+        A config that says `[telemetry] enabled = true` switches telemetry on for the
+        whole process (`kb_core.telemetry.enable`), reporting to the providers the
+        process set up. An engine opened with no config never resolves one to find out.
+
         Raises `ConfigError` for a config that is invalid or that no engine can be
         opened with, before anything connects, and `KeyError` naming the variable when no
         database URL is to be had. Raises `SchemaRefusal` (from `kb_core.db`) when the
@@ -293,6 +403,10 @@ class Engine:
             config = config.config
         if config is not None:
             require_supported(config)
+            if config.telemetry.enabled:
+                # Process-wide, and only for a config in hand that asks: an engine with no
+                # config resolves none to find out.
+                telemetry.enable()
 
         sizing = {name: size for name, size in (("max_size", max_size), ("min_size", min_size))
                   if size is not None}
@@ -335,6 +449,10 @@ class Engine:
         Never implied by `open`: the caller decides whether this process migrates. When it
         fails, a pool the engine opened is closed before the error is re-raised, so a
         failed start does not leak connections; an adopted pool is left to its owner.
+
+        It applies them whatever `[database] migrate` says. The setting is honoured by
+        `migrate_at_start`, which the shipped entry points call instead; this method is
+        the operator's own step (`kb migrate`) and an embedding host's.
 
         The migration is told the schema and the mode only where they differ from an
         install in `public` that manages its own database, which is called with the pool
@@ -382,7 +500,7 @@ class Engine:
         `apply_preferences`, which adds the categories and refuses a preference with
         nowhere to render; the prompt directory is the one beside the enrichment file of
         that same view, so the check and the `KnowledgeBase` read the same files; and the
-        `KnowledgeBase` gets the preferences. The line saying what is set is printed once
+        `KnowledgeBase` gets the preferences. The line saying what is set is logged once
         per process. A refusal raises `PreferenceError` (a `PolicyError`) and caches
         nothing, so asking again raises again.
 
@@ -429,8 +547,10 @@ class Engine:
     @property
     def llm_passes(self) -> bool:
         """`[enrichment] llm_passes`: whether this install runs LLM passes, and so makes
-        completion calls at all. True for an install that named no `kb.toml`, which is
-        known without resolving its config: no variable sets the switch."""
+        completion calls at all. For an engine opened with a config it is what the config
+        says, which is off unless the config turns it on. True for an install that named
+        no `kb.toml`, whose passes were on before the switch existed; that is known
+        without resolving its config, because no variable sets the switch."""
         return True if self._config is None else self._config.enrichment.llm_passes
 
     @property
@@ -470,7 +590,7 @@ class Engine:
     @property
     def config(self) -> EngineConfig:
         """The resolved config. For an install that named no `kb.toml` it is translated
-        from the environment on first access, and any notice is printed then."""
+        from the environment on first access, and any notice is logged then."""
         if self._config is None:
             with self._lock:
                 if self._config is None:
@@ -530,7 +650,14 @@ class Engine:
         width refusal.
 
         The first call reads the routing file and raises `RoutingError` when it is one no
-        process would start with. Nothing is contacted until something is embedded."""
+        process would start with. Nothing is contacted until something is embedded.
+
+        The embed switch is not read here. With `[embedding] enabled = false` (or
+        `KB_EMBED_ENABLED=0` in an install with no `kb.toml`) the install has no embedder
+        at all, and the caller is the one that checks: it reads
+        `kb_core.config.legacy.embedding_enabled(engine.env)` and does not call this when
+        the answer is no, as the daemons do. Called anyway, this builds the routed
+        embedder, which is what the operator's own `kb-embed-backfill` wants."""
         key = (timeout, writes)
         with self._lock:
             if key not in self._embedders:

@@ -78,9 +78,10 @@ import sys
 
 import psycopg
 
-from kb_core.config import config_path, load_config
-from kb_core.db import applied_versions
-from kb_core.engine import Engine, engine_env
+from kb_core import logs
+from kb_core.config import config_path, database_url, load_config
+from kb_core.db import MigrationsPending, applied_versions
+from kb_core.engine import engine_env, require_migrated, open_or_exit
 from kb_core.inference_routing import InferenceRouter, RoutingError
 from kb_core.ingest.embedding import EmbeddingEnricher
 
@@ -153,7 +154,22 @@ def revival_applied(engine) -> bool:
         return REVIVAL_MIGRATION in applied_versions(conn, engine.schema)
 
 
+def _stale_under_manual(engine) -> bool:
+    """Whether this install applies its migrations by hand (`[database] migrate =
+    "manual"`) and its schema lacks one; then the one line naming what is missing has been
+    printed and the engine is closed. Under `auto`, and with no `kb.toml` named, nothing
+    is read and the answer is False: the command goes on exactly as before, and still
+    never migrates."""
+    try:
+        require_migrated(engine)
+    except MigrationsPending as exc:
+        print(f"kb-embed-backfill: {exc}", file=sys.stderr, flush=True)
+        return True
+    return False
+
+
 def main(argv: "list[str] | None" = None) -> int:
+    logs.configure_entry_point()
     p = argparse.ArgumentParser(
         prog="kb-embed-backfill",
         description="Embed every node that has no vector yet (one-shot). With no flag "
@@ -204,15 +220,21 @@ def main(argv: "list[str] | None" = None) -> int:
               "run them one after the other", file=sys.stderr)
         return 2
     if not args.database_url:
-        p.error("provide --database-url or set KB_DATABASE_URL")
+        # No URL on the command line and no KB_DATABASE_URL: the kb.toml this process
+        # reads, when KB_CONFIG names one, says which variable holds it.
+        args.database_url, variable = database_url()
+        if not args.database_url:
+            p.error(f"provide --database-url or set {variable}")
 
     env = os.environ
     loaded = load_config(env=env) if config_path(env) is not None else None
     if args.queue_agent_notes:
         # Nothing is embedded here, so no router is built and no routing file or embed
         # key is read: the ingest daemon, which embeds the queued notes, checks its own.
-        engine = Engine.open(loaded, dsn=args.database_url)  # no migrate, as below
+        engine = open_or_exit("kb-embed-backfill", loaded, dsn=args.database_url)  # no migrate, as below
         try:
+            if _stale_under_manual(engine):
+                return 1
             if not revival_applied(engine):
                 print(f"kb-embed-backfill: this database has not applied migration "
                       f"{REVIVAL_MIGRATION}, which revives the agent notes the triage gate "
@@ -244,8 +266,10 @@ def main(argv: "list[str] | None" = None) -> int:
             f"[provider.openai-compatible] api_key: the environment variable "
             f"{key.env_name} is not set (it holds the key for the embedding endpoint; set "
             "it, or remove api_key if the endpoint needs none)")
-    engine = Engine.open(loaded, dsn=args.database_url)      # no migrate: an already-migrated DB
+    engine = open_or_exit("kb-embed-backfill", loaded, dsn=args.database_url)      # no migrate: an already-migrated DB
     try:
+        if _stale_under_manual(engine):
+            return 1
         kb = engine.kb
         # strict: a refused embedder ends the run instead of being skipped (see above).
         enricher = EmbeddingEnricher(engine.embedder(), strict=True)

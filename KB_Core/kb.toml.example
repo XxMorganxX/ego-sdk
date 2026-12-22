@@ -16,6 +16,9 @@
 #   mode = "managed"     the engine may create a missing extension and its schema.
 #   mode = "integrated"  a database someone else administers. The engine creates only its
 #                        schema, and stops with the SQL to run for anything else.
+#   migrate = "manual"   a start refuses on a schema that lacks a migration, naming what
+#                        is missing, and `kb migrate` applies them. Left out, it is "auto":
+#                        every start applies the pending migrations itself.
 # The role, the schema and the extensions for a shared database are set up in
 # docs/setup/recipes/shared-database.md.
 [database]
@@ -49,12 +52,13 @@ transport = "http"                     # stdio | http | streamable-http | sse
 host      = "127.0.0.1"
 port      = 3000
 
-# false stops note embedding: notes are still ingested and enriched and get no vector, so
-# a database filled that way is searched by keyword. The switch covers note vectors only:
-# entities, concepts and search queries are embedded whatever it says, and with a remote
-# embedder their text is still sent to the provider. Which embedder is used is not set
-# here: the inference file's [task.embed] chooses it, the local server by default. A
-# remote embedder sends text to its provider and is chosen once per database:
+# false means the install has no embedder: notes are still ingested and enriched, no
+# vector is made for a note, an entity, a concept or a search query, and no embedding
+# provider is asked anything, so the database is searched by keyword. Left out, it is
+# false: nothing is embedded until an embedder is configured, and kb init turns it on
+# when you name one. Which embedder is used when it is true is not set here: the
+# inference file's [task.embed] chooses it, the local server by default. A remote
+# embedder sends text to its provider and is chosen once per database:
 # docs/setup/recipes/remote-embedder.md.
 [embedding]
 enabled = true
@@ -63,9 +67,20 @@ enabled = true
 # a model that completes text. No enrichment file or prompt is read (a [files] enrichment
 # path is then allowed and ignored), the re-analysis, entity-resolution and consolidation
 # daemons refuse to start, and a [preferences] value is refused, having nowhere to render.
-# Left out, it is true. No variable sets it.
+# Left out, it is false; kb init turns it on when you name what powers it. On, each pass
+# is served by the provider the inference routing names for it, and the routing shipped
+# with the engine sends every pass to the `claude` command-line tool. No variable sets it.
 [enrichment]
 llm_passes = true
+
+# true reports OpenTelemetry spans and metrics for ingest, enrichment, search and MCP
+# calls to the tracer and meter providers this process set up; the engine sets none and
+# exports nothing itself. It needs the telemetry extra (ego-os[telemetry]). Left out, it is
+# false and the engine imports no OpenTelemetry module. It is process-wide: once one engine
+# in the process enables it, it stays on. No variable sets it. The names and
+# attributes are listed under "Telemetry" in the ego-os README.
+# [telemetry]
+# enabled = true
 
 # Each path is optional and resolves beside this file. Left out, the engine looks in the
 # working directory and then uses the defaults shipped with it.

@@ -1,0 +1,9 @@
+policy: shipped defaults (no policy.toml)
+WARNING: KB_INFERENCE_PROVIDER is set but no longer read; routing lives in inference.toml
+[ingestd] inference routing (enrich): classify_memory→claude-cli:example-model [≤2], concept_label→claude-cli:example-model [≤2], curate_parse→claude-cli:example-model [≤2], describe_entity→claude-cli:example-model [≤2], discover_classes→claude-cli:example-model [≤2], doc_kind→local, embed→local, entity_gate→claude-cli:example-model [≤2], extract_entities→claude-cli:example-model [≤2], meaning_gate→claude-cli:example-model [≤2], merge_judge→claude-cli:example-model [≤2]
+[ingestd] KB_Inference OK: model example-model available
+WARNING: KB_INFERENCE_PROVIDER is set but no longer read; routing lives in inference.toml
+[ingestd] embedding enrichment (enrich): enabled
+WARNING: KB_INFERENCE_PROVIDER is set but no longer read; routing lives in inference.toml
+[ingestd] scheduler up — 4 jobs across lanes ['enrich', 'fast', 'slow'], heartbeat every 20s
+denied POST /ingest/webhook: missing or bad timestamp

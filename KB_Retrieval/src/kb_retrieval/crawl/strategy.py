@@ -39,6 +39,7 @@ trace.undated_count disclose that instead.
 import time
 from dataclasses import replace
 
+from kb_core import telemetry
 from kb_core.knowledge_base import search_confidence
 
 from kb_retrieval.contract import (CRAWL_CAPS, CRAWL_DETERMINISTIC_CAPS,
@@ -126,6 +127,9 @@ class ClusterCrawlStrategy:
         """
         return CRAWL_CAPS if self._judge.uses_llm else CRAWL_DETERMINISTIC_CAPS
 
+    # The name it is registered under below, not its module's: the telemetry contract
+    # holds the value to the registry.
+    @telemetry.retrieval("cluster-crawl")
     def search(self, q: Query) -> RetrievalResult:
         t0 = time.perf_counter()
         degraded: dict = {}

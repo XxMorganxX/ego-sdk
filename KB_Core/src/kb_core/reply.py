@@ -35,6 +35,7 @@ from contextlib import contextmanager
 from datetime import timedelta
 from typing import Any
 
+from kb_core import llm_usage
 from kb_core.ingest.inference import InferenceError, client_identity
 from kb_core.policy import PolicyError
 
@@ -407,6 +408,10 @@ def watch(client: object, call: str, *, checked: bool = True, brake: bool = True
     and could stamp the reply with an unknown model. A route whose model is still unknown
     counts on the streak of its provider's route (`same_route`), so it never splits one.
     """
+    # For the length of the block, the call's name and its `brake` flag are where the
+    # client's usage report finds them (kb_core.llm_usage): which task the tokens are
+    # recorded under, and whether this call may write a pause.
+    token = llm_usage.CURRENT_CALL.set((call, brake))
     try:
         yield
     except MalformedReply as exc:
@@ -423,6 +428,8 @@ def watch(client: object, call: str, *, checked: bool = True, brake: bool = True
                     # Kept under the route whose model is known, when one side knows it.
                     _streaks[route if _is_unknown(key) else key] = (count, now)
         raise
+    finally:
+        llm_usage.CURRENT_CALL.reset(token)
     if checked and brake:
         route = client_identity(client)
         if route is not None:

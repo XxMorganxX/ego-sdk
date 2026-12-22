@@ -1,9 +1,12 @@
 import asyncio
+import re
+from pathlib import Path
 
 import pytest
 
 from kb_core.domain import NodeRecord
 from kb_mcp.server import build_server, unframe
+from tests.conftest import TEST_DATABASE_URL
 
 
 def _rec_server():
@@ -24,6 +27,20 @@ def test_tools_registered(kb):
         "search_agents", "get_agent", "upsert_agent", "delete_agent",
         "review_skill", "review_agent", "list_pending_reviews",
     }
+    # The tool names are public: the stability statement lists them, and the list is the
+    # server's. A tree that carries this package without the SDK's README has no
+    # statement to hold. The SDK's contract test (KB_SDK/tests/test_public_surface.py)
+    # pins the same names and requires a changelog entry when one is added, removed or
+    # renamed, so a change here is a change there in the same commit.
+    readme = Path(__file__).resolve().parents[2] / "KB_SDK" / "README.md"
+    if readme.is_file():
+        listed = re.findall(r"^<!-- mcp-tools:start -->\n(.*?)^<!-- mcp-tools:end -->$",
+                            readme.read_text(encoding="utf-8"), flags=re.DOTALL | re.MULTILINE)
+        assert len(listed) == 1, "KB_SDK/README.md: expected one mcp-tools list"
+        stated = re.findall(r"`([^`]+)`", listed[0])
+        assert sorted(stated) == sorted(names), (
+            "the MCP tool names in KB_SDK/README.md ('Public API and stability') are not "
+            "the ones the server registers")
 
 
 def test_find_entity_and_get_entity_answer_who_is_x(kb):
@@ -686,6 +703,182 @@ def test_main_builds_no_adapter_of_its_own(monkeypatch, tmp_path, capsys):
     assert "except by" not in notice and "sync_source" not in notice
 
 
+# Two versions no engine ships: what the database is said to lack in the tests below.
+_LACKING = ["0098_example_one", "0099_example_two"]
+
+
+def test_main_under_manual_refuses_a_stale_schema_on_stderr_and_serves_nothing(
+        monkeypatch, tmp_path, capsys, pool):
+    """`[database] migrate = "manual"` and a schema that lacks two migrations: one line on
+    stderr that names them and the command to run, exit status 1, nothing applied, no
+    server built. Stdout carries the protocol under stdio and gets nothing.
+
+    The pool is a real one on the test database, which is current; what it lacks is
+    answered in place of the engine's one query."""
+    from kb_core import db
+    from kb_core import engine as E
+    from kb_core.db import MigrationsPending
+
+    seen = {}
+    server_mod = _wire_main(monkeypatch, seen)
+    opened = []
+
+    def open_real(dsn, **kwargs):
+        opened.append(db.open_pool(dsn, **kwargs))
+        return opened[-1]
+
+    monkeypatch.setattr(E, "open_pool", open_real)
+    monkeypatch.setenv("KB_DATABASE_URL", TEST_DATABASE_URL)
+    monkeypatch.setattr(E, "pending_migrations", lambda conn, *, schema: list(_LACKING))
+    monkeypatch.setattr(E, "migrate_pool", lambda *a, **k: pytest.fail("migrated"))
+    monkeypatch.setattr(server_mod, "build_server",
+                        lambda *a, **k: pytest.fail("built the server"))
+    p = tmp_path / "kb.toml"
+    p.write_text('[database]\nschema = "public"\nmigrate = "manual"\n')
+    monkeypatch.setenv("KB_CONFIG", str(p))
+
+    with pytest.raises(SystemExit) as stop:
+        server_mod.main()
+
+    assert stop.value.code == 1
+    out, err = capsys.readouterr()
+    assert out == ""
+    assert err.splitlines() == ["[kb-mcp] " + str(MigrationsPending(_LACKING, "public"))]
+    assert "run kb migrate" in err and "postgresql://" not in err
+    assert len(opened) == 1 and opened[0].closed        # the engine closed what it opened
+
+
+# The variable a host's own kb.toml reads the database URL from, as `kb init
+# --database-url-env` writes it. Not the engine's.
+_HOST_URL_VARIABLE = "ORCHARD_KB_DATABASE_URL"
+_HOST_KB_TOML = (f'[database]\nurl = {{ env = "{_HOST_URL_VARIABLE}" }}\n'
+                 'schema = "public"\nmigrate = "manual"\n')
+
+
+def test_main_opens_the_database_the_kb_toml_names_when_the_engines_variable_is_unset(
+        monkeypatch, tmp_path, capsys, pool):
+    """`kb-mcp` started with KB_CONFIG alone, by a process manager and not by `kb serve`
+    or `kb mcp`, which hand the URL over in the engine's variable. The kb.toml names a
+    variable of the host's own, and that is the database opened and checked: the stale
+    schema is refused under `manual`. The owner's database is not looked for at the
+    address the tenant registry builds from other variables, which is the local machine."""
+    from kb_core import db
+    from kb_core import engine as E
+    from kb_core.db import MigrationsPending
+
+    seen = {}
+    server_mod = _wire_main(monkeypatch, seen)
+    opened = []
+
+    def open_real(dsn, **kwargs):
+        opened.append((dsn, db.open_pool(dsn, **kwargs)))
+        return opened[-1][1]
+
+    monkeypatch.setattr(E, "open_pool", open_real)
+    monkeypatch.delenv("KB_DATABASE_URL")
+    monkeypatch.setenv(_HOST_URL_VARIABLE, TEST_DATABASE_URL)
+    # The address built without a URL is on this port of the local machine: a fallback
+    # to it would fail here instead of reaching whatever server a developer runs.
+    monkeypatch.setenv("DB_HOST_PORT", "1")
+    monkeypatch.setattr(E, "pending_migrations", lambda conn, *, schema: list(_LACKING))
+    monkeypatch.setattr(E, "migrate_pool", lambda *a, **k: pytest.fail("migrated"))
+    monkeypatch.setattr(server_mod, "build_server",
+                        lambda *a, **k: pytest.fail("built the server"))
+    p = tmp_path / "kb.toml"
+    p.write_text(_HOST_KB_TOML)
+    monkeypatch.setenv("KB_CONFIG", str(p))
+
+    with pytest.raises(SystemExit) as stop:
+        server_mod.main()
+
+    assert stop.value.code == 1
+    out, err = capsys.readouterr()
+    assert out == ""
+    assert err.splitlines() == ["[kb-mcp] " + str(MigrationsPending(_LACKING, "public"))]
+    assert [dsn for dsn, _ in opened] == [TEST_DATABASE_URL] and opened[0][1].closed
+
+
+def test_main_refuses_when_the_variable_the_kb_toml_names_is_not_set(
+        monkeypatch, tmp_path, capsys):
+    """Neither the engine's variable nor the one the kb.toml names is set. One line on
+    stderr that names the variable to set, exit status 1, and no pool opened: the server
+    does not go looking for a database on the local machine."""
+    from kb_core import engine as E
+
+    seen = {}
+    server_mod = _wire_main(monkeypatch, seen)
+    monkeypatch.setattr(E, "open_pool", lambda *a, **k: pytest.fail("opened a pool"))
+    monkeypatch.delenv("KB_DATABASE_URL")
+    monkeypatch.delenv(_HOST_URL_VARIABLE, raising=False)
+    monkeypatch.setenv("DB_HOST_PORT", "1")
+    p = tmp_path / "kb.toml"
+    p.write_text(_HOST_KB_TOML)
+    monkeypatch.setenv("KB_CONFIG", str(p))
+
+    with pytest.raises(SystemExit) as stop:
+        server_mod.main()
+
+    assert stop.value.code == 1
+    out, err = capsys.readouterr()
+    assert out == ""
+    assert err.splitlines() == [
+        f"[kb-mcp] the kb.toml this process reads takes the database URL from "
+        f"{_HOST_URL_VARIABLE}, which is not set; set it (the owner's database is never "
+        "looked for at an address built from other variables)"]
+
+
+def test_main_under_manual_serves_a_current_schema(monkeypatch, tmp_path, pool):
+    from kb_core import db
+    from kb_core import engine as E
+
+    seen = {}
+    server_mod = _wire_main(monkeypatch, seen)
+    opened = []
+
+    def open_real(dsn, **kwargs):
+        opened.append(db.open_pool(dsn, **kwargs))
+        return opened[-1]
+
+    monkeypatch.setattr(E, "open_pool", open_real)
+    monkeypatch.setenv("KB_DATABASE_URL", TEST_DATABASE_URL)
+    monkeypatch.setattr(E, "migrate_pool", lambda *a, **k: pytest.fail("migrated"))
+    p = tmp_path / "kb.toml"
+    p.write_text('[database]\nschema = "public"\nmigrate = "manual"\n')
+    monkeypatch.setenv("KB_CONFIG", str(p))
+    try:
+        server_mod.main()
+        assert seen["ran_transport"] == "stdio"
+    finally:
+        for one in opened:
+            one.close()
+
+
+@pytest.mark.parametrize("config", [None, '[database]\nschema = "public"\n',
+                                    '[database]\nschema = "public"\nmigrate = "auto"\n'],
+                         ids=["no-kb-toml", "left-out", "auto"])
+def test_main_without_manual_migrates_as_it_always_did(monkeypatch, tmp_path, config):
+    """With no kb.toml, a kb.toml that leaves the key out, or `auto`: the migrate step is
+    the call it was, with the pool alone, and nothing asks what is pending."""
+    from kb_core import engine as E
+
+    seen = {}
+    server_mod = _wire_main(monkeypatch, seen)
+    migrated = []
+    monkeypatch.setattr(E, "migrate_pool", lambda *a, **k: migrated.append((a, k)))
+    monkeypatch.setattr(E, "pending_migrations",
+                        lambda *a, **k: pytest.fail("looked for pending migrations"))
+    monkeypatch.delenv("KB_CONFIG", raising=False)
+    if config is not None:
+        p = tmp_path / "kb.toml"
+        p.write_text(config)
+        monkeypatch.setenv("KB_CONFIG", str(p))
+
+    server_mod.main()
+
+    assert seen["open_pool_calls"] == 1 and seen["ran_transport"] == "stdio"
+    assert len(migrated) == 1 and len(migrated[0][0]) == 1 and migrated[0][1] == {}
+
+
 def test_main_without_a_kb_toml_builds_no_adapter_either(monkeypatch, tmp_path):
     seen = {}
     server_mod = _wire_main(monkeypatch, seen)
@@ -795,3 +988,17 @@ def test_readme_tool_count_matches_the_registry(kb):
     assert claimed, "README.md must state the tool count as 'registers N tools'"
     server = build_server(kb)
     assert int(claimed.group(1)) == len(server._tool_manager.list_tools())
+
+
+def test_the_real_claude_cannot_be_run_from_a_test(claude_tripwire):
+    """The suite's tripwire (tests/conftest.py) is what the bare name `claude` resolves to
+    in every test, ahead of whatever is installed on the machine. Asked with `which`, never
+    by running it: running it is what the tripwire fails a test for."""
+    import os
+    import shutil
+
+    assert os.environ["PATH"].split(os.pathsep)[0] == str(claude_tripwire.parent)
+    assert shutil.which("claude") == str(claude_tripwire)
+    # Nor by another name: the variable that names the command is not inherited from
+    # the shell that started the suite, so the bare name above is what is looked for.
+    assert "KB_CLAUDE_CLI_BIN" not in os.environ

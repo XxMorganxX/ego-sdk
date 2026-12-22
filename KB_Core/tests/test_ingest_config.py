@@ -202,3 +202,25 @@ def test_pull_tick_log_reports_seen_and_changed(kb, pool, tmp_path):
         "[ingestd] pull obsidian: seen=2 changed=2 deleted=0 errors=0",
         "[ingestd] pull obsidian: seen=2 changed=0 deleted=0 errors=0",
     ]
+
+
+def test_a_sources_errors_are_warning_records_when_the_log_is_the_default(
+        kb, pool, tmp_path, monkeypatch, caplog):
+    """A host that filters at WARNING must see a source's errors; the text is unchanged."""
+    import logging
+    res = types.SimpleNamespace(source="obsidian", upserted=0, changed=0, deleted=0,
+                                errors=["boom: file x"], prune_skipped=None)
+    monkeypatch.setattr(daemon_module.SyncService, "sync", lambda self, *a, **k: res)
+    cfg = SourceConfig(source="obsidian", mode="pull", period=timedelta(seconds=20),
+                       adapter=object())
+    jobs = {j.name: j for j in build_jobs(kb, pool, [cfg])}
+    with caplog.at_level(logging.DEBUG, logger="kb_core.ingest.daemon"):
+        jobs["obsidian"].run()
+    levels = {r.getMessage(): r.levelname for r in caplog.records}
+    assert levels["[ingestd] pull obsidian: seen=0 changed=0 deleted=0 errors=1"] == "INFO"
+    assert levels["[ingestd]   obsidian ERROR: boom: file x"] == "WARNING"
+    # A caller that chose its own `log` gets every line there, as before.
+    lines: list[str] = []
+    jobs = {j.name: j for j in build_jobs(kb, pool, [cfg], log=lines.append)}
+    jobs["obsidian"].run()
+    assert "[ingestd]   obsidian ERROR: boom: file x" in lines

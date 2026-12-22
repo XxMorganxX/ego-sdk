@@ -235,10 +235,11 @@ def test_legacy_values_parse_each_variable_as_its_old_reader_did():
 
 def test_legacy_values_with_nothing_set_are_today_s_defaults():
     """The legacy defaults are the old readers' defaults, not the models': the receiver is
-    on and the schema is `public`."""
+    on, the schema is `public` and the LLM passes are on."""
     data, prov = legacy_values({})
     assert data == {
         "database": {"url": Secret.env("KB_DATABASE_URL"), "schema": "public", "mode": "managed"},
+        "enrichment": {"llm_passes": True},
         "ingest": {"tick": 20.0, "receiver": {
             "enabled": True, "host": "127.0.0.1", "port": 8030,
             "secret": Secret.env("KB_INGEST_SECRET")}},

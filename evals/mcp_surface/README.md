@@ -53,12 +53,30 @@ Rules for a real set:
 
 ## Grading contract
 
-No session harness ships yet. A harness for this set should run each item as a headless
-agent session with kb-mcp over stdio and `KB_MCP_CALLER=mcp-surface:<item-id>` in the
-server's environment, so every `mcp_trace` row joins to its item. Grade from
-`mcp_trace.results` unioned across the session's calls: **must-recall** (fraction of
-must-gold surfaced anywhere), **negative-avoidance** (negatives that appeared) and rank
-diagnostics (`results[].rank` is position, not score). Run sessions one at a time and
-keep background writers (ingest, enrichment, consolidation) stopped during a run.
+Grade what a session collected, from the union of its calls' results: **must-recall**
+(fraction of must-gold surfaced anywhere) and **negative-avoidance** (negatives that
+appeared). Report the cost beside them: calls, bytes returned, time.
+
+## Session runs
+
+`sessions/run.py` runs each item as a headless Claude Code session against a running
+kb-mcp and prints those numbers per arm. An arm can replace the server instructions, so a
+wording change to the [`searching-the-kb`](../../KB_MCP/src/kb_mcp/skills/searching-the-kb/SKILL.md)
+skill is compared with the server as it runs:
+
+```bash
+python evals/mcp_surface/sessions/run.py "$KB_EVAL_DATA_DIR/mcp_surface/golden.jsonl" \
+  --arm control --arm new=instructions.txt --reps 2 --out /somewhere/outside/the/repo
+```
+
+- It needs the `claude` command, signed in, and a Python with `mcp` installed (the
+  `KB_MCP` environment has it). Every session uses your Claude plan.
+- `sessions/relay.py` sits between the session and the server. It forwards read calls only,
+  refuses every write tool, and logs each call's arguments, size and result ids.
+- The server records these calls in `mcp_trace` like any other client's, so they count in
+  the dashboard's retrieval pages. To keep them out, run against a separate kb-mcp
+  started with `KB_MCP_CALLER` set.
+- Sessions vary a lot. Compare arms over the whole set, repeat small sets, and read some of
+  the answers: a cheaper session that answers worse is not an improvement.
 
 This set and the retrieval sets answer different questions and are never pooled.

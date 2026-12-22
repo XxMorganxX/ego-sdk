@@ -14,10 +14,14 @@ import argparse
 import os
 import sys
 
-from kb_core.engine import Engine
+from kb_core import logs
+from kb_core.config import database_url
+from kb_core.db import MigrationsPending
+from kb_core.engine import require_migrated, open_or_exit
 
 
 def main(argv: "list[str] | None" = None) -> int:
+    logs.configure_entry_point()
     p = argparse.ArgumentParser(
         prog="kb-prune-instances",
         description="List (default) or delete entity instances with junk names.")
@@ -29,10 +33,21 @@ def main(argv: "list[str] | None" = None) -> int:
     args = p.parse_args(argv)
 
     if not args.database_url:
-        p.error("provide --database-url or set KB_DATABASE_URL")
+        # No URL on the command line and no KB_DATABASE_URL: the kb.toml this process
+        # reads, when KB_CONFIG names one, says which variable holds it.
+        args.database_url, variable = database_url()
+        if not args.database_url:
+            p.error(f"provide --database-url or set {variable}")
 
-    engine = Engine.open(dsn=args.database_url)      # no migrate: data-only, see above
+    engine = open_or_exit("kb-prune-instances", dsn=args.database_url)      # no migrate: data-only, see above
     try:
+        # Still no migrate. Under `[database] migrate = "manual"` a schema that lacks a
+        # migration is refused before anything is read; otherwise this does nothing.
+        try:
+            require_migrated(engine)
+        except MigrationsPending as exc:
+            print(f"kb-prune-instances: {exc}", file=sys.stderr, flush=True)
+            return 1
         kb = engine.kb
         noisy = kb.noisy_instances()
         if not noisy:

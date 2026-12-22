@@ -321,6 +321,85 @@ def test_ok_is_silent(monkeypatch):
     assert info["claude_auth"]["level"] == "ok"
 
 
+def _signal_from_the_cli(monkeypatch, stub_claude):
+    """The signal with nothing replaced but the `claude` it asks: the stand-in, named the
+    way an operator names the provider's command. The routing is the shipped one, which
+    sends the completion tasks to claude-cli."""
+    from kb_core import healthcheck
+    monkeypatch.delenv("KB_INFERENCE_ROUTING", raising=False)
+    monkeypatch.setenv("KB_CLAUDE_CLI_BIN", str(stub_claude.path))
+    problems, warnings, info = [], [], {}
+    healthcheck._claude_auth_signal(problems, warnings, info)
+    return problems, warnings, info
+
+
+def _in(days: float) -> str:
+    from datetime import datetime, timedelta, timezone
+    return (datetime.now(timezone.utc) + timedelta(days=days)).isoformat()
+
+
+def test_the_signal_reads_the_end_of_the_sign_in_from_the_cli(monkeypatch, stub_claude):
+    """End to end over `claude auth status`: the key and the wording are the ones the
+    notification has always had, and the date is the one the CLI reported."""
+    stub_claude.signed_in(loginExpiresAt=_in(5.04))
+    problems, warnings, info = _signal_from_the_cli(monkeypatch, stub_claude)
+    assert not problems and len(warnings) == 1
+    key, message = warnings[0]
+    assert key == "claude_auth_expiring"
+    assert message.startswith("claude auth expires in 5.0 days (")
+    assert message.endswith(") — run `claude auth login`")
+    assert _in(5.04)[:10] in message
+    assert info["claude_auth"]["level"] == "warn"
+
+    stub_claude.signed_in(loginExpiresAt=_in(1.5))
+    problems, warnings, info = _signal_from_the_cli(monkeypatch, stub_claude)
+    assert not warnings and len(problems) == 1
+    assert problems[0].startswith("claude auth expires in 1.5 days (")
+    assert info["claude_auth"]["level"] == "critical"
+
+    stub_claude.signed_out()
+    problems, warnings, info = _signal_from_the_cli(monkeypatch, stub_claude)
+    assert problems == ["claude auth is signed out — enrichment will strand until "
+                        "`claude auth login`"] and not warnings
+    assert info["claude_auth"] == {"level": "out", "days_left": None}
+    assert [call["mode"] for call in stub_claude.calls()] == ["auth status"] * 3
+
+
+@pytest.mark.parametrize("report", [
+    {"loginExpiresAt": None}, {}, {"method": "oauth_token"},
+], ids=["null", "absent", "a-token"])
+def test_the_signal_is_silent_for_an_unknown_end_of_sign_in(
+        monkeypatch, stub_claude, report):
+    """A signed-in CLI that gives no end of sign-in (a token install has none): no
+    problem and no warning, on every run."""
+    stub_claude.signed_in(**report)
+    problems, warnings, info = _signal_from_the_cli(monkeypatch, stub_claude)
+    assert not problems and not warnings
+    assert info["claude_auth"] == {"level": "ok", "days_left": None}
+
+
+@pytest.mark.parametrize("days", [0.5, -0.1], ids=["twelve-hours-ahead", "past"])
+def test_an_end_within_a_day_is_a_warning_under_the_same_key_and_never_a_problem(
+        monkeypatch, stub_claude, days):
+    """A signed-in CLI whose date is hours ahead, or past. That is a login in its last
+    day, or what the field would always say if it were the access token's. So it is
+    never a problem, which notifies on every run and would repeat for ever under the
+    second reading; and it is not silence, which under the first would call a login
+    about to end healthy. It is the warning, under the key the seven-day notice has, so
+    it notifies on the run where it first appears."""
+    stub_claude.signed_in(loginExpiresAt=_in(days))
+    problems, warnings, info = _signal_from_the_cli(monkeypatch, stub_claude)
+    assert not problems and len(warnings) == 1
+    key, message = warnings[0]
+    assert key == "claude_auth_expiring"
+    assert message.startswith(
+        "claude auth status gives an end of sign-in less than a day ahead, or past (")
+    assert message.endswith(") — run `claude auth login`")
+    assert _in(days)[:10] in message
+    assert info["claude_auth"]["level"] == "warn"
+    assert info["claude_auth"]["days_left"] == pytest.approx(days, abs=0.01)
+
+
 def test_provider_pause_is_a_warning_not_a_problem(kb):
     from datetime import datetime, timedelta, timezone
     kb.pause_provider("claude-cli",
@@ -673,3 +752,109 @@ def test_db_signals_default_to_a_public_install(kb, monkeypatch):
     monkeypatch.setattr(db, "connect", recording)
     healthcheck._db_signals([], [], {}, dsn=_test_dsn())
     assert seen == {"schema": "public", "mode": "managed", "connect_timeout": 5}
+
+
+# ---- [database] migrate = "manual" ------------------------------------------------------
+
+def _manual_install(monkeypatch, tmp_path, setting):
+    """Point this process at a kb.toml that says `[database] migrate = <setting>` ("" for
+    a file without the key), or at none for None."""
+    monkeypatch.delenv("KB_TENANT", raising=False)
+    monkeypatch.delenv("KB_CONFIG", raising=False)
+    monkeypatch.chdir(tmp_path)
+    if setting is not None:
+        line = f'migrate = "{setting}"\n' if setting else ""
+        config = tmp_path / "kb.toml"
+        config.write_text(f'[database]\nschema = "public"\n{line}')
+        monkeypatch.setenv("KB_CONFIG", str(config))
+
+
+def test_under_manual_a_stale_schema_is_one_problem_that_names_the_migrations(
+        stale_db, tmp_path, monkeypatch):
+    """No service starts on this schema, so the health check says so in the words the
+    services use: the missing versions and the command that applies them. It is the first
+    thing the probe reports, whatever a later statement makes of the older tables, and
+    the probe applies nothing."""
+    from kb_core.db import MigrationsPending, applied_versions, connect
+    _manual_install(monkeypatch, tmp_path, "manual")
+    problems, warnings, info = [], [], {}
+    try:
+        healthcheck._db_signals(problems, warnings, info, dsn=stale_db.url)
+    except psycopg.Error:
+        pass            # a statement written for the current schema; main reports it too
+    assert problems[0] == ("the services refuse to start: "
+                           + str(MigrationsPending(stale_db.missing, "public")))
+    assert all(version in problems[0] for version in stale_db.missing)
+    assert "run kb migrate" in problems[0] and stale_db.url not in problems[0]
+    assert sum("refuse to start" in p for p in problems) == 1
+    with connect(stale_db.url) as conn:
+        assert not applied_versions(conn, "public") & set(stale_db.missing)
+
+
+def test_the_probe_takes_the_database_from_the_variable_the_kb_toml_names(tmp_path):
+    """Pointed at a kb.toml whose `[database] url` names a variable of the host's own,
+    with the engine's variable not set: the database probed is the one the services of
+    that install open. With that variable unset the probe fails naming it, and never
+    falls back to the address built from the other variables, which are set here."""
+    config = tmp_path / "kb.toml"
+    config.write_text('[database]\nurl = { env = "ORCHARD_KB_DATABASE_URL" }\n')
+    built = {"KB_APP_USER": "kb_app", "KB_APP_PASSWORD": "pw", "DB_HOST_PORT": "1"}
+    env = {**built, "KB_CONFIG": str(config)}
+    url = "postgresql://orchard:secret@db.example.com:6543/orchard_kb"
+    assert healthcheck._dsn({**env, "ORCHARD_KB_DATABASE_URL": url}) == url
+    with pytest.raises(RuntimeError) as failed:
+        healthcheck._dsn(env)
+    assert "ORCHARD_KB_DATABASE_URL" in str(failed.value) and "pw" not in str(failed.value)
+    # The engine's variable still wins, and an install with no kb.toml is as it was.
+    assert healthcheck._dsn({**env, "KB_DATABASE_URL": "postgresql://u:p@h:1/d"}) == (
+        "postgresql://u:p@h:1/d")
+    assert "port=1" in healthcheck._dsn(built) and "user=kb_app" in healthcheck._dsn(built)
+
+
+def test_under_manual_a_current_schema_adds_no_problem(kb, tmp_path, monkeypatch):
+    _manual_install(monkeypatch, tmp_path, "manual")
+    problems, warnings, info = [], [], {}
+    healthcheck._db_signals(problems, warnings, info, dsn=_test_dsn())
+    assert not any("refuse to start" in p for p in problems)
+
+
+@pytest.mark.parametrize("setting", [None, "", "auto"], ids=["no-kb-toml", "left-out", "auto"])
+def test_without_manual_the_probe_reads_nothing_about_migrations(stale_db, tmp_path,
+                                                                 monkeypatch, setting):
+    """An install on `auto`, and one with no kb.toml, is probed with the statements it was
+    always probed with: nothing asks what is pending, and a stale schema is not a problem
+    of this kind (the next start applies the migrations)."""
+    import kb_core.db as db
+    _manual_install(monkeypatch, tmp_path, setting)
+    monkeypatch.setattr(db, "pending_migrations",
+                        lambda *a, **k: pytest.fail("looked for pending migrations"))
+    if setting is None:
+        import kb_core.config as config
+        monkeypatch.setattr(config, "load_config",
+                            lambda *a, **k: pytest.fail("read a config"))
+    problems, warnings, info = [], [], {}
+    try:
+        healthcheck._db_signals(problems, warnings, info, dsn=stale_db.url, schema="public",
+                                mode="managed")
+    except psycopg.Error:
+        pass
+    assert not any("refuse to start" in p or "migrat" in p for p in problems)
+
+
+def test_main_reports_the_pending_migrations_without_the_sign_in_probe(
+        stale_db, tmp_path, monkeypatch, capsys):
+    """Through `main`, with every probe of the machine stubbed: the run fails with the
+    one line, and never asks `claude` whether it is signed in."""
+    from kb_core.db import MigrationsPending
+    notes: list = []
+    _isolate_main(monkeypatch, tmp_path, notes)
+    _manual_install(monkeypatch, tmp_path, "manual")
+    monkeypatch.setenv("KB_DATABASE_URL", stale_db.url)
+    monkeypatch.setattr(sys, "argv", ["kb-healthcheck"])
+    with pytest.raises(SystemExit) as stop:
+        healthcheck.main()
+    assert stop.value.code == 1
+    status = json.loads((tmp_path / "status.json").read_text())
+    line = "the services refuse to start: " + str(MigrationsPending(stale_db.missing, "public"))
+    assert line in status["problems"]
+    assert line in capsys.readouterr().out

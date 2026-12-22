@@ -20,6 +20,8 @@ import time
 from collections.abc import Callable
 from pathlib import Path
 
+from kb_core import logs
+
 DEFAULT_SERVICES = (
     "backend", "frontend", "inference", "ingest",
     "reanalyze", "resolve", "consolidate", "mcp",
@@ -352,6 +354,7 @@ def main_with(argv: list[str] | None) -> int:
 
 
 def main() -> int:
+    logs.configure_entry_point()
     return main_with(None)
 
 

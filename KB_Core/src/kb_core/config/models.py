@@ -334,6 +334,10 @@ class Database(_Section):
     # managed: the engine may create extensions and its schema. integrated: it lives in a
     # database someone else owns and creates only its own schema.
     mode: Literal["managed", "integrated"] = "managed"
+    # auto: every entry point that migrates applies the pending migrations as it starts.
+    # manual: each of them refuses to start on a schema that lacks one, naming what is
+    # missing, and `kb migrate` is what applies them.
+    migrate: Literal["auto", "manual"] = "auto"
 
 
 class Source(_Section):
@@ -393,21 +397,57 @@ class Mcp(_Section):
 
 
 class Embedding(_Section):
-    """Whether nodes are embedded for semantic search."""
+    """Whether the install has an embedder, and so search by meaning.
 
-    enabled: StrictBool = True
+    Off is the default, for a `kb.toml` that leaves the key out and for a config built in
+    code: nothing is embedded until an embedder is configured. Off, the install has no
+    embedder at all: no vector is made for a note, an entity, a concept or a search query,
+    no embedding provider is asked anything (a key included), and search is by words. The
+    LLM passes are decided by `[enrichment]` alone, and run without an embedder.
+
+    On, everything above is embedded by whatever the inference routing names for `embed`.
+    `enabled = true` goes with a routing whose embedder the install can reach: the routing
+    shipped with the engine sends `embed` to a local inference server, a separate program
+    this package does not install, and an OpenAI-compatible endpoint is the other choice.
+
+    An install with no `kb.toml` is not read through this default: there `KB_EMBED_ENABLED`
+    decides, and embedding is on unless it says otherwise, as it was before the default
+    changed (`kb_core.config.legacy.embedding_enabled`)."""
+
+    enabled: StrictBool = False
 
 
 class Enrichment(_Section):
     """Whether the engine runs LLM passes over what it stores.
 
-    Off, an install embeds and searches and makes no completion call: no enrichment file
-    and no prompt is read, the daemons that exist only to call a model do not start, and a
+    Off is the default, for a `kb.toml` that leaves the key out and for a config built in
+    code: an install makes no completion call until it says what answers one. Off, no
+    enrichment file and no prompt is read, the daemons that exist only to call a model do
+    not start, no completion provider is asked for anything (a key included), and a
     `[files] enrichment` path is carried without being opened. Embedding is decided by
-    `[embedding]` alone. On, a note an agent writes is analysed like any other note,
-    with every pass but the triage gate. No variable sets the key."""
+    `[embedding]` alone.
 
-    llm_passes: StrictBool = True
+    On, the passes are served by whatever the inference routing names for each task, and
+    a note an agent writes is analysed like any other note, with every pass but the triage
+    gate. `llm_passes = true` goes with a routing the install can reach: the routing
+    shipped with the engine sends every pass to the `claude` command-line tool.
+
+    No variable sets the key. An install with no `kb.toml` is not read through this
+    default: its passes stay on, as they were before the key existed
+    (`kb_core.config.legacy.legacy_values`)."""
+
+    llm_passes: StrictBool = False
+
+
+class Telemetry(_Section):
+    """Whether the engine reports OpenTelemetry spans and metrics (`kb_core.telemetry`).
+
+    Off is the default, and no variable sets the key, so an install with no `kb.toml` is
+    always off. Off, no OpenTelemetry module is imported. On, the engine reports to the
+    tracer and meter providers the process set up and sets none itself; it needs the
+    `telemetry` extra, and an engine is not opened without it."""
+
+    enabled: StrictBool = False
 
 
 class Files(_Section):
@@ -428,6 +468,7 @@ class EngineConfig(_Section):
     mcp: Mcp = Field(default_factory=Mcp)
     embedding: Embedding = Field(default_factory=Embedding)
     enrichment: Enrichment = Field(default_factory=Enrichment)
+    telemetry: Telemetry = Field(default_factory=Telemetry)
     files: Files = Field(default_factory=Files)
     # Values the engine renders into its own prompt sentences; see `config.preferences`.
     preferences: Preferences = Field(default_factory=Preferences)

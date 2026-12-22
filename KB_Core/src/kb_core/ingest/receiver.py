@@ -21,19 +21,31 @@ neutral 401.
 """
 from __future__ import annotations
 
-import hashlib
 import hmac
 import json
 import logging
 import time
 
-from fastapi import FastAPI, HTTPException, Request
-from starlette.concurrency import run_in_threadpool
+from kb_core import extras
 
-from kb_core.gateway.auth import HDR_SIG, HDR_TS, MAX_SKEW_S, ReplayCache
+# FastAPI and Starlette come with the server extra. Without them this module still
+# imports, because a sender needs only `sign` and `signed_headers` from it, and
+# `build_receiver` raises the one-line MissingExtra.
+try:
+    from fastapi import FastAPI, HTTPException, Request
+    from starlette.concurrency import run_in_threadpool
+except ModuleNotFoundError as error:
+    FastAPI = HTTPException = Request = run_in_threadpool = extras.stand_in(
+        "server", "the push receiver", error)
+
 from kb_core.ingest.inbox import Inbox
+from kb_core.ingest.signing import HDR_SIG, HDR_TS, MAX_SKEW_S, ReplayCache
+# The signing itself lives in kb_core.ingest.signing, which imports only the standard
+# library. `sign` and `signed_headers` stay importable from here, where senders and the
+# guides have always found them.
+from kb_core.ingest.signing import sign as sign, signed_headers as signed_headers
 
-log = logging.getLogger("kb-ingest-receiver")
+log = logging.getLogger(__name__)
 
 _VALID_EVENTS = {"upsert", "delete"}
 MAX_BODY = 8 * 1024 * 1024
@@ -66,20 +78,6 @@ def require_secret(value: str | None) -> str:
     return value
 
 
-def sign(secret: str, ts: str, method: str, path: str, body: bytes) -> str:
-    """The webhook signature (see the module docstring)."""
-    canonical = f"{ts}\n{method.upper()}\n{path}\n{hashlib.sha256(body).hexdigest()}".encode()
-    return hmac.new(secret.encode(), canonical, hashlib.sha256).hexdigest()
-
-
-def signed_headers(secret: str, path: str, body: bytes, *, ts: int | None = None,
-                   method: str = "POST") -> dict[str, str]:
-    """Headers a sender attaches to `body` posted to `path` (e.g. "/ingest/webhook")."""
-    ts_s = str(int(time.time()) if ts is None else int(ts))
-    return {"X-KB-Timestamp": ts_s, "X-KB-Signature": sign(secret, ts_s, method, path, body),
-            "Content-Type": "application/json"}
-
-
 def _too_large() -> HTTPException:
     return HTTPException(status_code=413, detail="body too large")
 
@@ -101,6 +99,7 @@ async def _read_capped(request: Request, max_body: int) -> bytes:
 
 
 def build_receiver(inbox: Inbox, *, secret: str, max_body: int = MAX_BODY) -> FastAPI:
+    extras.require("server", "the push receiver", "fastapi", "starlette")
     key = require_secret(secret)
     replay = ReplayCache()
     app = FastAPI(title="kb-mcp-ingest", docs_url=None, redoc_url=None, openapi_url=None)

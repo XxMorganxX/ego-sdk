@@ -4,6 +4,7 @@ from datetime import datetime, timezone
 
 from psycopg_pool import ConnectionPool
 
+from kb_core import telemetry
 from kb_core.connectors import DEFAULT_INGESTOR, Adapter, SyncResult, write_counter
 from kb_core.domain import NodeRecord
 from kb_core.ingest.pipeline import IngestContext, Pipeline
@@ -39,6 +40,7 @@ class SyncService:
         except Exception as exc:
             result.errors.append(f"{label}: log failed: {exc}")
 
+    @telemetry.ingest("pull")
     def sync(self, adapter: Adapter, *, prune: bool = True, dry_run: bool = False,
              pipeline: Pipeline | None = None) -> SyncResult:
         # Each record flows through the (per-source) transform pipeline before persist;

@@ -5,6 +5,7 @@ from pathlib import Path
 import pytest
 
 from kb_core.gateway import auth as A
+from kb_core.ingest import signing
 from kb_core.tenants import Registry, Tenant
 from tests.conftest import tenant_login
 
@@ -197,6 +198,28 @@ def test_fixture_vectors_match_sign():
     for v in VECTORS:
         assert A.sign(v["secret"], v["ts"], v["nonce"], v["method"], v["path"], v["query"],
                       v["body"].encode()) == v["signature"], v
+
+
+def test_the_names_shared_with_the_push_receiver_are_the_signing_modules_own():
+    """The replay cache, the skew window and the two header names moved to
+    kb_core.ingest.signing so that the push receiver does not import this module. They
+    stay importable from here, as the same objects: one class, not a copy."""
+    assert A.ReplayCache is signing.ReplayCache
+    assert A.MAX_SKEW_S == signing.MAX_SKEW_S == 300
+    assert A.HDR_TS == signing.HDR_TS == "x-kb-timestamp"
+    assert A.HDR_SIG == signing.HDR_SIG == "x-kb-signature"
+    assert A.REPLAY_CACHE_MAX == signing.REPLAY_CACHE_MAX == 100_000
+    from kb_core.gateway import app as gateway_app
+    assert gateway_app.ReplayCache is signing.ReplayCache
+
+
+def test_the_gateway_keeps_its_own_signature_scheme():
+    """The receiver's `sign` and `signed_headers` have the same names as the gateway's and
+    a different canonical string. Importing them into this module would replace the
+    gateway's, so the gateway's must still be defined here."""
+    assert A.sign is not signing.sign and A.signed_headers is not signing.signed_headers
+    assert A.sign.__module__ == A.signed_headers.__module__ == "kb_core.gateway.auth"
+    assert A.canonical.__module__ == A.new_nonce.__module__ == "kb_core.gateway.auth"
 
 
 def test_the_agent_pins_the_same_vectors():

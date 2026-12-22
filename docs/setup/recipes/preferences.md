@@ -34,6 +34,11 @@ never next to a value of yours, and every value is checked when the config is re
 The example below is an invented payments-support product. Every key is optional; a key
 you leave out keeps the shipped behaviour.
 
+A preference steers an LLM pass, so the `kb.toml` that sets one also has the passes on:
+`[enrichment] llm_passes = true`. A `kb.toml` that leaves that line out runs no LLM pass,
+and a preference in it is refused at start
+([Refusals and what to change](#refusals-and-what-to-change)).
+
 ```toml
 [preferences]
 domain = "Support tickets, call notes and runbooks for a payments product."
@@ -76,6 +81,7 @@ from ego_os import (
     DescriptionPreferences,
     DocumentPreferences,
     EngineConfig,
+    Enrichment,
     EntityPreferences,
     ExampleNames,
     Preferences,
@@ -109,6 +115,7 @@ preferences = Preferences(
 
 config = EngineConfig(
     database=Database(url=Secret.env("ORCHARD_KB_DATABASE_URL"), schema="kb"),
+    enrichment=Enrichment(llm_passes=True),
     preferences=preferences,
 )
 ```
@@ -264,6 +271,10 @@ file). Each refusal names the setting, the
   copy dropped the line. Put the line back where the shipped prompt has it, use the
   shipped prompt, or unset the preference. A setting rendered in two prompts
   (`entities.prioritize`, `domain`) needs both.
+- **`has nowhere to render: [enrichment] llm_passes = false sends no prompt`.** The LLM
+  passes are off, which is also what a `kb.toml` that leaves `llm_passes` out gets, and a
+  config built in Python that does not set it. Write `[enrichment] llm_passes = true`
+  (`Enrichment(llm_passes=True)` in Python), or unset the preference.
 - **`has nowhere to render: <file> defines no extract_entities pass`** (or `doc_kind`).
   The enrichment file in use has no pass for the setting to reach. Add the pass back or
   unset the preference.

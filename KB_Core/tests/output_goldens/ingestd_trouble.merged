@@ -1,0 +1,17 @@
+policy: shipped defaults (no policy.toml)
+[ingestd] requeued 1 node(s) stranded at 'processing'
+WARNING: KB_INFERENCE_PROVIDER is set but no longer read; routing lives in inference.toml
+[ingestd] inference routing (enrich): classify_memory→claude-cli:example-model [≤2], concept_label→claude-cli:example-model [≤2], curate_parse→claude-cli:example-model [≤2], describe_entity→claude-cli:example-model [≤2], discover_classes→claude-cli:example-model [≤2], doc_kind→local, embed→local, entity_gate→claude-cli:example-model [≤2], extract_entities→claude-cli:example-model [≤2], meaning_gate→claude-cli:example-model [≤2], merge_judge→claude-cli:example-model [≤2]
+[ingestd] WARNING: KB_Inference not ready ({'ollama': 'up', 'model': 'example-model', 'model_available': False}) — enrichment will fail until the model is available
+WARNING: KB_INFERENCE_PROVIDER is set but no longer read; routing lives in inference.toml
+[ingestd] embedding enrichment (enrich): enabled
+WARNING: KB_INFERENCE_PROVIDER is set but no longer read; routing lives in inference.toml
+[ingestd] scheduler up — 4 jobs across lanes ['enrich', 'fast', 'slow'], heartbeat every 20s
+[ingestd] push receiver disabled (KB_INGEST_RECEIVER=0); scheduler lanes only
+[ingestd] pull obsidian: seen=2 changed=2 deleted=0 errors=0
+[ingestd] drain webhook: seen=0 changed=0 deleted=0 errors=0
+[ingestd] tick[fast] <time>Z | RAN obsidian, webhook | obsidian: due in <n>s (every 20s), webhook: due in <n>s (every 60s)
+[ingestd] enrichment paused: claude-cli until <date>
+[ingestd] tick[enrich] <time>Z | RAN enrichment | enrichment: due in <n>s (every 120s)
+[ingestd] job promotion failed: the candidate table is locked
+[ingestd] tick[slow] <time>Z | RAN promotion | promotion: due in <n>s (every 300s)

@@ -1,0 +1,19 @@
+usage: kb [-h] [--version] COMMAND ...
+
+ego-OS: check a config, sync a source, serve the engine to an agent.
+
+positional arguments:
+  COMMAND
+    init      write the kb.toml, and the inference routing, of a new install
+    config    check or print the config a command would run with
+    sync      run one pull of a configured source
+    migrate   apply the migrations the database lacks, or list them
+    usage     print the token counts recorded for the engine's model calls
+    mcp       run the MCP server over stdio, or attach a stdio client to a
+              running listener
+    serve     run the engine's services and a local MCP listener in the
+              foreground
+
+options:
+  -h, --help  show this help message and exit
+  --version   print the installed version and exit

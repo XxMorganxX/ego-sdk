@@ -1,6 +1,6 @@
 # Operating ego-OS
 
-How the services fit together once the [Quickstart](../README.md#quickstart-your-own-notes)
+How the services fit together once the Quickstart of the [README](../README.md)
 works: what runs where, how to keep it running, how to run a second isolated instance,
 and the knobs that change behaviour. Commands run from the repository root unless a
 step says otherwise.
@@ -15,6 +15,7 @@ step says otherwise.
 - [When enrichment fails](#when-enrichment-fails)
 - [Adding your own sources](#adding-your-own-sources)
 - [Per-install policy](#per-install-policy)
+- [Migrations](#migrations)
 - [Embedder](#embedder)
 - [Health checks and backups](#health-checks-and-backups)
 - [Tests and CI](#tests-and-ci)
@@ -94,7 +95,8 @@ are not started, and neither are `frontend`, `mcp-public`, `agent-gateway`, `hea
 or `backup`. An install whose routing uses a local inference server runs that server
 itself and names it in `KB_INFERENCE_URL`.
 
-**With `[enrichment] llm_passes = false`** (see [Configuration](#configuration-kbtoml))
+**With `[enrichment] llm_passes = false`** (see [Configuration](#configuration-kbtoml)),
+which is also what a `kb.toml` that leaves the key out has,
 `reanalyze`, `resolve` and `consolidate` do not run: they only make model calls. Plain
 `kb serve` starts `ingest` and `mcp`, `--except` may still name the three, and `--only`
 naming one of them is refused in one line with exit status 1.
@@ -109,24 +111,30 @@ at and `KB_CONFIG` set to the file in use.
 ever, so the command first checks what would stop one and refuses with one line on stderr
 and exit status 1:
 
-1. the config and every enabled source, as `kb config check` judges them;
-2. the variable the config reads the database URL from is set;
-3. the receiver's key is set and not guessable, when `ingest` runs and the receiver is
+1. the optional packages the selection needs are installed: the `graph` extra when
+   `consolidate` runs, the `server` extra when `mcp` runs or when `ingest` runs with the
+   receiver enabled. A service is never left out because its packages are missing: the
+   line names the extra and how to run without the service
+   ([Installing](../KB_SDK/README.md#installing));
+2. the config and every enabled source, as `kb config check` judges them;
+3. the variable the config reads the database URL from is set;
+4. the receiver's key is set and not guessable, when `ingest` runs and the receiver is
    enabled;
-4. `[mcp] host` is `127.0.0.1`, `localhost` or `::1`, when `mcp` runs. The listener is
+5. `[mcp] host` is `127.0.0.1`, `localhost` or `::1`, when `mcp` runs. The listener is
    unauthenticated, and for those three names it turns away a request whose `Host` header
    does not name this machine. The settings of the authenticated listener (`KB_MCP_AUTH`,
    `KB_MCP_PUBLIC_HOSTNAME`) are not passed on to it;
-5. nothing already listens on the listener's port or the receiver's;
-6. the inference routing file validates, and the key variable of a remote embedder is
-   set;
-7. the policy file loads, and so does what a selected service reads from the enrichment
+6. nothing already listens on the listener's port or the receiver's;
+7. the inference routing file validates, and the key variable of its OpenAI-compatible
+   endpoint is set, when, with embedding on, the embedder is that endpoint or, with the
+   LLM passes on, a completion task routes to it. Off means nothing is asked for;
+8. the policy file loads, and so does what a selected service reads from the enrichment
    file and the prompt directory as it starts (the passes, the meaning judge's prompt,
    the concept and area labellers' prompts). A prompt or schema that is not beside the
    enrichment file in use is read from the ones shipped with the package. With the LLM
    passes off, `ingest` reads neither its passes nor the meaning judge's prompt, and
    neither is checked;
-8. the config's `[preferences]`, when any is set: each must have a place to render in the
+9. the config's `[preferences]`, when any is set: each must have a place to render in the
    prompts the install sends (see
    [`setup/recipes/preferences.md`](setup/recipes/preferences.md)).
 
@@ -140,12 +148,31 @@ the first real embed refuses it. An endpoint that does not answer stays a warnin
 
 Then it opens the database and applies the pending migrations itself, once. A database
 that does not answer, or one the engine must not install itself in, is a refusal too.
+With `[database] migrate = "manual"` it applies nothing, and neither does any service it
+starts: a schema that lacks a migration is a refusal that names the missing versions and
+`kb migrate` ([Migrations](#migrations)).
 
 **A warning, not a refusal.** An inference provider that the routing sends a task to and
 that does not answer is reported on stderr as `kb serve: warning: ...`, with the tasks
-that fail until it does, and the services start anyway. An install that embeds nothing
-(every source with `enrich = false`) sees this warning for `embed` on every start with
-the shipped routing, and can ignore it.
+that fail until it does, and the services start anyway. The providers asked are the local
+inference server and an OpenAI-compatible endpoint, each with one request that carries no
+text. With the LLM passes off the completion tasks are not in use: a provider that only
+they route to is not asked, and no warning names them. With `[embedding] enabled = false`
+the same holds for `embed`: the install has no embedder, so the local inference server
+the shipped routing names for it is not asked and not warned about.
+
+The `claude` command-line tool has no address to ask, so it is asked another way. With
+the LLM passes on and a completion task routed to `claude-cli`, `kb serve` runs `claude
+auth status` (which sends nothing to a model) with the environment the services get, and
+prints one `kb serve: warning: the claude-cli inference provider is not ready (...)` line
+when the command is not found, its sign-in cannot be read, or it is signed out. The line
+names the tasks that fail until then and the two ways to sign in (`claude auth login`, or
+`CLAUDE_CODE_OAUTH_TOKEN` from `claude setup-token`). When the command is signed in and
+gives an end of its sign-in within seven days, the tasks run, and the line reads `kb
+serve: warning: the claude-cli inference provider is signed in, with an end in sight
+(...)`: it names the tasks that run until the sign-in ends and the same two ways to sign
+in again. Neither line holds a token or an address. The services start anyway, and
+signing in needs no restart. With the LLM passes off the command is never run.
 
 **While it runs.** A service that fails is restarted, after a delay that doubles up to
 thirty seconds, and so is one that could not be started at all (`cannot start <name>:
@@ -231,10 +258,55 @@ then `systemctl enable --now kb@backend kb@frontend kb@inference kb@ingest kb@re
 kb@resolve kb@consolidate kb@mcp`. For `healthcheck` and `backup`, use a systemd timer
 that runs `kb-svc.sh healthcheck` / `kb-svc.sh backup` on an interval.
 
+## Running from an installed engine
+
+`kb-svc.sh` normally runs each Python service from the checkout it lives in: `KB_Core/.venv`
+and `KB_MCP/.venv` are editable installs, so the code that runs is the source beside the
+script. To run the same services from an installed engine instead (a release, or the
+engine's repository at a pinned commit), build an environment that holds it and name it in
+`KB_Core/.env`:
+
+```bash
+uv venv /path/to/engine/.venv
+uv pip install --python /path/to/engine/.venv/bin/python \
+  "ego-os[graph,server] @ git+<the engine repository>@<tag or commit>#subdirectory=KB_SDK"
+```
+
+Both extras are named because these services need them: `graph` for consolidation, and
+`server` for the dashboard API, the agent gateway, the push receiver and `kb-mcp`.
+Without them the install is the headless engine, and each of those services stops at
+start with one line that names the extra it needs.
+
+```
+KB_VENV=/path/to/engine/.venv
+```
+
+Then restart the services. What changes and what does not:
+
+- The dashboard API, the daemons, both MCP listeners, the agent gateway, the backup and
+  the health check run `$KB_VENV/bin/python $KB_VENV/bin/<command>`. The inference server
+  and the frontend keep their own directories. A relative `KB_VENV` resolves against
+  `KB_Core`.
+- `kb-svc.sh` never installs into `KB_VENV`. A service whose command the environment does
+  not hold logs `refusing to start` and exits; it does not fall back to the checkout.
+  `KB_SVC_DRY_RUN=1 kb-svc.sh <service>` prints the command a service would run.
+- The services still run from `KB_Core` (the MCP listeners from `KB_MCP`), so `.env`,
+  `policy.toml`, `sources.toml` and `tenants.toml` are read where they always were.
+- An installed engine carries its own `inference.toml`, `enrichment.toml`, `prompts/` and
+  `schemas/`, but a copy in the working directory is found first, and `KB_Core` holds one.
+  When the code and those files must come from the same install, name the installed ones:
+  `KB_INFERENCE_ROUTING` and `KB_ENRICHMENT_CONFIG`, each an absolute path under
+  `$KB_VENV/lib/python3.*/site-packages/kb_core/_defaults/`. The prompts and schemas are
+  read from beside the enrichment file that was named.
+- A relative `KB_HEALTHCHECK_EXTENSIONS` entry resolves against the checkout root only for
+  an editable install. With `KB_VENV`, write it as an absolute path.
+
+Unset `KB_VENV` and restart to go back to the checkout's environments.
+
 ## Running a second instance
 
 To run another ego-OS next to an existing one on the same machine (for example, the
-[demo](../README.md#try-it-in-5-minutes-demo-data-no-models) beside your real notes),
+demo of the [README](../README.md) beside your real notes),
 give the second checkout its own `KB_Core/.env` with:
 
 - `KB_COMPOSE_PROJECT`: the Docker Compose project name (default `kb_mcp`). A different
@@ -254,16 +326,18 @@ that `.env` names.
 ## Running without models
 
 ego-OS ingests notes and answers keyword search with no Ollama and no Claude login. This
-is what the [demo](../README.md#try-it-in-5-minutes-demo-data-no-models) uses:
+is what the demo of the [README](../README.md) uses:
 
 - In `sources.toml` (`KB_SOURCES_CONFIG` points at another copy), `is_enrichable = false`
   for a source means its notes are never queued for enrichment: no LLM passes and no
   embeddings. [`examples/demo-sources.toml`](../examples/demo-sources.toml) does this.
-- `KB_EMBED_ENABLED=0` turns off only the embedding step of enrichment and keeps the LLM
-  passes: notes get no vector. In a `kb.toml` the same switch is `[embedding] enabled =
-  false` (see [Configuration](#configuration-kbtoml)). It covers note vectors only:
-  entities, concepts and search queries are still embedded by whichever
-  [embedder](#embedder) the install routes to.
+- `KB_EMBED_ENABLED=0` means the install has no embedder, and keeps the LLM passes: no
+  vector is made for a note, an entity, a concept or a search query, and no embedding
+  provider is asked anything, whichever [embedder](#embedder) the routing names. Entities
+  are still described and judged for merging, by name, and concepts are still formed
+  from the entities notes share. In a `kb.toml` the same switch is `[embedding] enabled =
+  false` (see [Configuration](#configuration-kbtoml)). `kb-embed-backfill` is the one
+  command that embeds all the same: it is run to do exactly that.
 - `[enrichment] llm_passes = false` in a `kb.toml` is the other way round: notes are
   embedded and searched by meaning, and no LLM pass runs (see
   [Configuration](#configuration-kbtoml)). With `[embedding] enabled = false` as well, the
@@ -470,8 +544,9 @@ curl -X POST http://127.0.0.1:8000/api/ingest/retry-failed
 ```
 
 A provider that is not ready is a pause, not a failure: `inference` still starting,
-Ollama stopped behind a running `inference` (it answers 503), a quota window or a
-signed-out CLI. Enrichment resumes by itself (`/api/ingest/status` lists active pauses).
+Ollama stopped behind a running `inference` (it answers 503), a quota window, a
+signed-out CLI, or a daily token ceiling that was reached ([LLM spend](#llm-spend)).
+Enrichment resumes by itself (`/api/ingest/status` lists active pauses).
 
 A note whose title or text changes while the lane is working on it, from any source, is
 left queued and processed again on the new text. The run on the old text is recorded as
@@ -596,6 +671,130 @@ information (see [Health checks and backups](#health-checks-and-backups)), the d
 API's `GET /api/ingest/status` carries the same summary under `bad_replies`, and the
 Ingestion page lists each `reply_malformed` event in the ingest log.
 
+## LLM spend
+
+The engine counts the tokens of every model and embedding call it makes, as the provider
+reports them, and can stop its daemons for the day once a provider has used more than you
+allow. Counting is always on and costs one small write per call. No ceiling is set unless
+you set one.
+
+### What is counted
+
+Each reply the engine receives adds to one row of the `llm_usage` table (migration
+`0065_llm_usage`), keyed by UTC day, provider, task and model: the calls, the calls whose
+tokens are unknown, and four token counts (input, output, cache read, cache write). The
+task is the routing task of `inference.toml` (`extract_entities`, `doc_kind`, `embed` and
+so on); a completion made under a name that is no routing task is counted as `other`.
+
+The counts are the provider's own. Nothing is estimated: a reply that carries no usable
+count is a call with unknown tokens, and it adds none.
+
+| Provider | What is recorded |
+|---|---|
+| `anthropic` | the `usage` of each Messages API response: input, output, cache read and cache write |
+| `openai-compatible` | the `usage` object of each response: `prompt_tokens` as input and `completion_tokens` as output; for an embedding, `prompt_tokens` alone. An endpoint that sends no `usage` is recorded as unknown |
+| `claude-cli` and `claude-p` | unknown, until counting is switched on (below): as the engine runs it by default, `claude -p` prints the reply and no count |
+| `local` | unknown: the local inference server reports no count. The calls are still counted |
+| `agent` | unknown: the tokens are spent on the tenant's own login, by the tenant's agent |
+
+A call that got no reply (a refusal, an outage, a timeout) is not counted. A reply that
+was cut off, or that the engine then rejects as malformed, is: it was answered.
+
+**Counting the claude CLI.** `claude -p` reports its tokens only when it is run with
+`--output-format json`. The engine runs it that way when the routing file says so:
+
+```toml
+[provider.claude-cli]
+count_tokens = true
+```
+
+Without the key the command line is what it always was, and each call is recorded as
+unknown. A ceiling for `claude-cli` (below) switches counting on by itself.
+
+Not counted at all: the one-text embed that `kb serve` and `kb init` send to prove a
+remote embedder, and whatever a script outside the engine's services sends to a model
+directly.
+
+### Reading it
+
+```bash
+kb usage              # the last 7 UTC days
+kb usage --days 30
+kb usage --json
+```
+
+```text
+2031-03-10 anthropic extract_entities claude-example calls=412 unknown=0 input=618000 output=40200 cache_read=0 cache_write=0
+2031-03-10 local embed - calls=950 unknown=950 input=0 output=0 cache_read=0 cache_write=0
+today 2031-03-10 UTC: anthropic 658200 of 2000000 tokens (calls=412 unknown=0)
+today 2031-03-10 UTC: local 0 tokens, no ceiling (calls=950 unknown=950)
+```
+
+One line per day, provider, task and model, newest day first; then one line per provider
+with today's total against its ceiling; then a `paused:` line for every provider pause in
+force, with its reason. A model shown as `-` is one the engine did not know when it
+recorded the call. An `unknown` above zero means the token columns undercount: those
+calls were made, and what they used is not known.
+
+The command only reads, and it applies no migration. On a database that has no
+`llm_usage` table yet it exits with status 1 and names the migration; `kb migrate`
+creates the table, and so does the next start of a service under `migrate = "auto"`.
+
+### A daily ceiling
+
+```toml
+[provider.anthropic]
+daily_tokens = 2000000
+```
+
+`daily_tokens` in a `[provider.<name>]` block of the routing file is a ceiling on the
+tokens that provider reports in one UTC calendar day: input, output, cache read and cache
+write added together, over every task and model, in this database. It takes a whole
+number, one or more. `[provider.local]` and `[provider.agent]` refuse the key, because
+neither reports a count. `claude-cli` and `claude-p` are one provider with one ceiling,
+set in either block.
+
+When a call a daemon made brings the day's total to the ceiling or past it, the provider
+is paused until the next 00:00 UTC. It is the pause a quota window or a signed-out CLI
+causes ([When enrichment fails](#when-enrichment-fails)), so everything that honours or
+shows that pause does so for this one:
+
+- Enrichment, re-analysis, entity resolution, promotion and consolidation stop asking
+  the provider and resume by themselves when the day turns. Notes wait in the queue;
+  none is marked failed.
+- The ingest daemon says so each time it would have enriched:
+  `[ingestd] enrichment paused: anthropic until 2031-03-11 00:00+0000`.
+- The process that crossed the ceiling logs one WARNING:
+  `[kb] token budget: anthropic paused until 2031-03-11 00:00+0000: 2000310 of 2000000 tokens on 2031-03-10 UTC`.
+- `kb-healthcheck` (the warning `provider_paused_anthropic`), `/api/ingest/status` and
+  `kb usage` show the pause with its reason,
+  `token budget: 2000310 of 2000000 tokens on 2031-03-10 UTC`.
+
+Things to know:
+
+- **The ceiling is checked after a call, not before.** The call that crosses it has been
+  made, and calls already under way in other threads and processes finish. A day ends a
+  little over its ceiling.
+- **Unknown calls add nothing**, so a ceiling only ever sees the tokens a provider
+  reports. For `openai-compatible`, look at `kb usage` once: where `unknown` equals
+  `calls`, the endpoint sends no `usage` and the ceiling is never reached.
+- **A call somebody is waiting for never writes the pause.** The dashboard's curation
+  box, a consolidation preview and the embedding of a search query are counted like any
+  other call; the next call a daemon makes is the one that pauses the provider.
+- **The total is per database.** Every service that works on one database adds to one
+  total, whichever process made the call.
+- **A change to the routing file takes a restart**, a new ceiling included.
+- **To lift a pause before the day turns**, raise or remove `daily_tokens`, restart the
+  services, and delete the pause in the engine's schema:
+  `DELETE FROM provider_pause WHERE provider = 'anthropic';`. With the ceiling left as it
+  was, the next daemon call writes the pause again.
+- **Counting never fails a call.** A record that cannot be written (the database busy or
+  down) is dropped: the reply is used as it was, and the loss is logged at WARNING, the
+  first time and then at most once an hour with the number lost, so `kb usage`
+  undercounts and the log says so. A database with no `llm_usage` table gets one WARNING
+  that names the migration, and that process records nothing for it until it is
+  restarted.
+
 ## Adding your own sources
 
 ego-OS ships the ingest **contract**, not a connector for every service. Three ways in,
@@ -707,6 +906,27 @@ is named.
 A tenant's process (`KB_TENANT=<slug>`) never reads it, even when `KB_CONFIG` is set: the
 file describes the owner's install.
 
+An install of the package can have the file written for it. `kb init`, run in the
+directory the `kb` commands will run in, writes a `kb.toml` with the `[database]`,
+`[embedding]` and `[enrichment]` tables, and with `--llm` or `--embed` also the
+`inference.toml` that routes every task, beside it, with `[files] inference` naming it:
+
+```bash
+kb init                                   # no model: both switches off, no routing file
+kb init --llm openai-compatible --embed openai-compatible \
+  --url https://example.com/v1 --key-env KB_LLM_API_KEY \
+  --llm-model example-chat --embed-model example-embed
+```
+
+It names the database URL and a key by the variable that holds each (`--database-url-env`,
+`--key-env`) and never asks for, writes or prints one. It refuses to replace a file that
+is there unless `--force` is given, validates both files before it puts either in place,
+and connects to no database. When it writes an embedding endpoint whose key variable is
+set, it embeds one fixed text there to check that the model's vectors are 1024 wide, and
+refuses when they are not; when it could not check, it says so, and `kb serve` checks at
+start. Sources and the `[mcp]` table are added by hand. The options are listed under
+"The `kb` command" in [`KB_SDK/README.md`](../KB_SDK/README.md).
+
 - **Nine variables still override the file**, so each service can keep its own values
   while sharing one file: `KB_DATABASE_URL`, `KB_TICK_SECONDS`, `KB_INGEST_RECEIVER`,
   `KB_INGEST_HOST`, `KB_INGEST_PORT`, `KB_INGEST_SECRET`, `KB_MCP_TRANSPORT`,
@@ -737,14 +957,18 @@ file describes the owner's install.
   names the fix: the SQL to run or the setting to change. The role and schema to create,
   and what each refusal means, are in
   [`setup/recipes/shared-database.md`](setup/recipes/shared-database.md).
+  `[database] migrate` says who applies the migrations: `auto`, the default, is every
+  start, and `manual` is the operator, with `kb migrate`
+  ([Migrations](#migrations)).
 
-  The daemons connect with `[database] url`. The one-shot commands (`kb-mcp-sync`,
-  `kb-embed-backfill`, `kb-turns-rebuild`, `kb-prune-instances`, `kb-reset-entities`,
-  `kb-denoise-instances`, `kb-consolidate`, `kb-entity-hygiene`) take the schema and the
-  mode from the `kb.toml` that `KB_CONFIG` names, but not the URL: each takes the URL
-  from `KB_DATABASE_URL` (or its `--database-url` flag, where it has one) and stops when
-  that is missing. An install whose `url` names another variable keeps `KB_DATABASE_URL`
-  set for them.
+  The daemons connect with `[database] url`, and so do the one-shot commands
+  (`kb-mcp-sync`, `kb-embed-backfill`, `kb-turns-rebuild`, `kb-prune-instances`,
+  `kb-reset-entities`, `kb-denoise-instances`, `kb-consolidate`, `kb-entity-hygiene`):
+  each takes the schema, the mode and the URL from the `kb.toml` that `KB_CONFIG` names.
+  A `--database-url` flag, where a command has one, comes first; then `KB_DATABASE_URL`
+  when it is set; then the variable `url` names. A command stops and names that variable
+  when nothing gives it a URL. `kb-mcp` and the dashboard API follow the same order for
+  the owner's database ([Migrations](#migrations), "Things to know").
 
   So an engine in a schema of its own needs `KB_CONFIG` in the environment of every
   process, a command run from a shell and `kb-mcp` launched by an MCP client included: one
@@ -763,8 +987,20 @@ file describes the owner's install.
   still shown there.
 - **Embedding.** `[embedding] enabled` takes the place of `KB_EMBED_ENABLED` when a
   `kb.toml` is named. If the variable is also set and disagrees, the file applies and the
-  process says so at start.
-- **LLM passes.** `[enrichment] llm_passes = false` keeps ingest, embedding and search and
+  process says so at start. It is `false` when a `kb.toml` leaves it out: nothing is
+  embedded until an embedder is configured, so write `enabled = true` once the inference
+  routing names an embedder the install can reach (the local inference server as
+  shipped, or an OpenAI-compatible endpoint: see the [embedder](#embedder) section).
+  `false` means the install has no embedder at all: no vector for a note, an entity, a
+  concept or a search query, no embedding provider asked anything, and search by words.
+  An install with no `kb.toml` embeds unless `KB_EMBED_ENABLED` turns it off, as it
+  always did.
+- **LLM passes.** `[enrichment] llm_passes` is `false` when a `kb.toml` leaves it out:
+  write `llm_passes = true` to run the passes, once the inference routing names what
+  answers them (the `claude` command-line tool as shipped, the Anthropic API, or any
+  OpenAI-compatible endpoint: see the [embedder](#embedder) section for the endpoint's
+  block, which serves both). An install with no `kb.toml` has the passes on, as it always
+  had. `[enrichment] llm_passes = false` keeps ingest, embedding and search and
   turns off every LLM pass. No enrichment file and no prompt is read; a `[files]
   enrichment` path is allowed and not read, and `check` says so in one line. The ingest
   daemon builds no completion client, the meaning judge included. The re-analysis,
@@ -772,8 +1008,9 @@ file describes the owner's install.
   start in one line naming the setting, before anything is migrated, and
   [`kb serve`](#kb-serve) leaves them out. A set `[preferences]` value has nowhere to
   render, because no prompt is sent, and is refused at start like any preference with
-  nowhere to render. The key is `true` when left out, `show` prints it only when it is
-  `false`, and no variable sets it: an install with no `kb.toml` always runs the passes.
+  nowhere to render. `show` prints the key only when it is `false` (so a `kb.toml` that
+  leaves it out shows `enrichment.llm_passes = false  [default]`), and no variable sets
+  it: an install with no `kb.toml` always runs the passes.
   The switch is read by the services and `kb serve`; the checkout's one-shot
   `kb-consolidate` and `kb-denoise-instances` and the dashboard's curation box do not
   consult it. A checkout that starts its services with `kb-run` or `kb-dev` must leave
@@ -785,7 +1022,7 @@ Two commands read the config without opening a database connection. Run them fro
 
 ```bash
 uv run python -m kb_core.config check kb.toml   # validate; exit 1 on the first error
-uv run python -m kb_core.config show kb.toml    # every resolved value and where it came from
+uv run python -m kb_core.config show kb.toml    # the resolved values and where each came from
 ```
 
 `check` also imports each enabled source's connector and validates its options. `show`
@@ -822,6 +1059,114 @@ claude-cli), `kb-policy`, and the judges' shipped system prompts when a script r
 without an engine. An install that relocates a file in `[files]` and wants those to agree
 sets the file's variable to the same path.
 
+## Migrations
+
+The engine's tables are built and changed by migrations: SQL files shipped inside the
+`ego-os-core` package (`kb_core/migrations/`), applied in name order, each recorded by
+name in the engine's own `schema_migrations` table, in the schema the engine lives in.
+
+**The policy.**
+
+- **Forward only.** There are no down files and no command that undoes a migration.
+  Rolling back to an earlier version means restoring a backup taken before the upgrade:
+  `kb-backup run` writes one, `kb-backup restore` puts it back
+  ([Health checks and backups](#health-checks-and-backups),
+  [`ops/backup-restore.md`](ops/backup-restore.md)), and the engine that is started
+  afterwards is the version that made the backup.
+- **A version is the file's name without `.sql`** (`0001_init`), not its number. Two
+  files may share a number, because both names are recorded. A file that has shipped is
+  never renamed and never removed: every database that applied it has recorded that name.
+- **A new migration takes the next free number.** It is applied once per database, in a
+  transaction of its own together with the row that records it.
+- **What an older engine does with a newer database.** This is what happens today, and no
+  part of it is a compatibility promise. An engine that is older than the database it is
+  pointed at does not know the newer versions in `schema_migrations`. It ignores them,
+  finds nothing to apply and starts. Its queries may then fail against whatever a newer
+  migration changed. `kb-backup restore` of a dump made by a newer engine fails its
+  verification, which compares the newest recorded version with the newest one the code
+  carries. Downgrade by restoring a backup, not by starting older code on a newer schema.
+
+**`[database] migrate`: who applies them.** The key has two values.
+
+- `migrate = "auto"`, the default and what an install with no `kb.toml` always does:
+  every command in the first row of the table below applies whatever is pending as it
+  starts, under a lock, so several starting at once apply each migration once. An upgrade
+  needs no step of its own.
+- `migrate = "manual"`: none of them applies anything. Each refuses to start on a schema
+  that lacks a migration, with one line that names every missing version, and the
+  operator applies them with `kb migrate`:
+
+  ```text
+  [ingestd] [database] migrate is "manual" and the engine's tables in schema "kb" lack 2 migrations: 0098_example_one, 0099_example_two; nothing was applied; run kb migrate
+  ```
+
+  A daemon prints the line under its own label and exits with status 1; `kb serve`
+  prints it as `kb serve: ...`, exits 1 and starts no service; `kb sync` and the one-shot
+  commands print it under their own name and exit 1; `kb-mcp` prints it on stderr only,
+  never on the stream a client reads. A schema that is current starts as usual.
+
+```bash
+kb migrate --list     # the versions this database lacks, one per line, or "none pending"
+kb migrate            # apply them; prints each version applied, or "nothing to apply"
+```
+
+`kb migrate` applies the pending migrations whatever the setting says, so under `auto`
+it does what the next start would have done. `--list` applies nothing and exits 0
+whether or not anything is pending. Exit status 1, with one `kb migrate: ...` line, is a
+database that cannot be reached, one the engine must not install itself in, or a
+migration that failed; 2 is a usage error (a config that cannot be read, a database URL
+variable that is not set). No message shows the database URL. The command belongs to the
+`ego-os` package ([`KB_SDK/`](../KB_SDK/README.md#the-kb-command)).
+
+An upgrade under `manual` is therefore: stop the services, take a backup, install the new
+version, `kb migrate --list`, `kb migrate`, start the services.
+
+**What each command does under `migrate = "manual"`.**
+
+| Under `manual` | Commands |
+|---|---|
+| Applies nothing, and refuses to start on a schema that lacks a migration. Under `auto` these are the commands that apply them. | `kb serve` and every service it starts; `kb sync` and `kb-mcp-sync`; `kb mcp` and `kb-mcp`; `kb-mcp-ingestd`, `kb-mcp-reanalyzed`, `kb-mcp-entity-resolved`, `kb-mcp-consolidated`; `kb-consolidate`, `kb-denoise-instances`, `kb-entity-hygiene`; `kb-dashboard-api`, for the owner's database |
+| Refuses to run on a schema that lacks a migration. These never apply a migration under either setting, and under `auto` they run as they always did, with no check. | `kb-embed-backfill`, `kb-prune-instances`, `kb-reset-entities`, `kb-turns-rebuild`; `kb usage`, which only reads |
+| Reports it: a problem that names the missing versions and `kb migrate`, beside whatever else it found. | `kb-healthcheck` |
+| Keeps working, so that a backup can be taken before the migrations are applied. | `kb migrate`, which applies them; `kb-backup run`; `kb-backup restore`, which applies the pending migrations to the database it restored, as part of the restore, whatever the setting; `kb-tenant` |
+| Never opens the owner's database, so nothing changes. | `kb init`, `kb config`, `kb mcp --attach`, `kb-run` (the services it starts are in the first row), `kb-policy`, `kb-library`, `kb-agent`, `kb-agent-gateway` |
+
+`kb-dashboard-api` makes the check once, as it starts: it does not start while the
+owner's schema lacks a migration. `kb-agent-gateway` opens only tenants' databases.
+
+**Things to know.**
+
+- **A command knows the setting only when it reads the `kb.toml`.** The `kb` command
+  reads `kb.toml` in its working directory; every other command reads the file only when
+  `KB_CONFIG` names it ([Configuration](#configuration-kbtoml)). A daemon or a one-shot
+  command started without `KB_CONFIG` is an install with no `kb.toml`, which is `auto`:
+  it applies the pending migrations. No variable sets the key. So a team on `manual`
+  sets `KB_CONFIG` for every process, which an engine in a schema of its own needs anyway.
+- **With `KB_CONFIG` set, every command opens the database the file names.** `[database]
+  url` names the variable that holds the URL: `KB_DATABASE_URL` unless the file says
+  otherwise, and `KB_DATABASE_URL` is used whenever it is set. Every command in the table
+  takes the URL from there, so the schema that is checked is the schema the services
+  use, and a file written by `kb init --database-url-env ORCHARD_KB_DATABASE_URL` needs
+  that one variable and nothing else. A command stops and names the variable when it is
+  not set. `kb-mcp`, `kb-dashboard-api`, `kb-healthcheck` and `kb-backup` find the
+  owner's database through the tenant registry, which follows the same rule; the
+  registry builds an address on the local machine (`DB_HOST_PORT`, `KB_APP_USER`) only
+  for an install with no `kb.toml`, or one whose `kb.toml` keeps the URL in
+  `KB_DATABASE_URL`. `kb-dashboard-api` stops at start like the others, whatever
+  `migrate` says, unless the registry has an enabled tenant: then it starts for the
+  tenants and answers every owner request with the line that names the variable.
+- **A missing extension is found by `kb migrate`, not by the refusal.** The check that
+  refuses a stale schema creates nothing. With `mode = "managed"`, where the engine may
+  create a missing extension, it is `kb migrate` that creates it, or says that it may not.
+- **A new database is "stale" too.** Under `manual` the first start on an empty database
+  is refused with every migration named; `kb migrate` builds the schema.
+- **An application that opens the engine in Python decides for itself.** `Engine.open`
+  never migrates under either setting, and `engine.migrate()` applies the pending
+  migrations whenever the application calls it. The setting governs the commands above.
+- **Tenant databases are not governed by it.** The owner's `kb.toml` describes the
+  owner's install: a tenant's database is migrated when a service first opens it, and by
+  `kb-tenant create`, whatever the setting says.
+
 ## Embedder
 
 The `nodes.embedding` column is `vector(1024)`, the native width of
@@ -832,6 +1177,12 @@ any other width is refused before it is stored.
 and note text never leaves the machine for an embedding. It can instead route to
 `openai-compatible`, a remote `/embeddings` endpoint, which sends every note's text,
 every entity and concept description and every search query to that provider.
+
+The same `[provider.openai-compatible]` block also serves completion tasks, through the
+endpoint's `/chat/completions`: add `completion_model` and route the tasks there, and one
+`url` and one key power the LLM passes and the embedder. A block that only completes
+needs no `model` and no `dimensions`. The recipe has the whole file and what is sent:
+[the same endpoint for the LLM passes](setup/recipes/remote-embedder.md#the-same-endpoint-for-the-llm-passes).
 
 The embedder is chosen once per database. The database records the embedder that made
 its vectors, and any other is refused: each process says so once, notes are still
@@ -878,7 +1229,10 @@ level, outages and the MCP server's part are in
   `signals(problems, info)`; a problem it appends alerts like a built-in one.
   It looks for the engine's tables in the schema that the `kb.toml` named by `KB_CONFIG`
   gives (`public` when no file is named), and reports a database the engine would refuse
-  to start in as a probe error.
+  to start in as a probe error. When that file says `[database] migrate = "manual"` and
+  the schema lacks a migration, it reports a problem that names the missing versions and
+  `kb migrate` ([Migrations](#migrations)); with no file named it looks for nothing of
+  the kind.
   The local inference server is checked only when the routing sends a task to it. The
   shipped routing does (`embed` routes to `local`), so that install is checked as before.
   An install that routes every task elsewhere runs without the server, and the check
@@ -937,12 +1291,19 @@ PGPASSWORD=kb_test createdb -h localhost -p 5433 -U kb_test kb_mcp_test_retrieva
 
 `.github/workflows/ci.yml` runs one `scripts/ci/<job>.sh` per job: `lint` (ruff),
 `python` (the KB_Core, KB_Connectors, KB_Retrieval, KB_MCP, KB_Agent and KB_SDK suites
-plus a structure-only check of the golden eval sets), `kb-inference`, `evals-tests`, `frontend`
-and `gitleaks`. Run a job locally the same way, for example
-`KB_TEST_DATABASE_URL=<a disposable test DB> scripts/ci/python.sh`; it creates that
-database and a second `_b` one for the tenant-isolation tests. Run by hand, those tests
-skip themselves when `KB_TEST_DATABASE_URL_B` is unreachable, so a local pass is not the
-full CI run.
+plus a structure-only check of the golden eval sets), `python-compat` (the same suites
+in three passes: Python 3.11 with each package's dependencies at the lowest versions
+their declared bounds resolve to, Python 3.12 at the locked versions, and Python 3.14 at
+the newest versions the bounds allow), `typecheck` (mypy on the example host and the
+guides' first example in `KB_SDK/examples/typed_host`, against the built wheels), `kb-inference`,
+`evals-tests`, `frontend` and `gitleaks`. Every job runs on each push and each pull
+request except `python-compat`, whose three passes take most of an hour: it runs for a
+pull request and on `main`, and a push to any other branch reports it as skipped, so a
+branch has that result only once its pull request is open. Run a job locally the same
+way, for example `KB_TEST_DATABASE_URL=<a disposable test DB> scripts/ci/python.sh`; it
+creates that database and a second `_b` one for the tenant-isolation tests. Run by hand,
+those tests skip themselves when `KB_TEST_DATABASE_URL_B` is unreachable, so a local pass
+is not the full CI run.
 
 The tests of an engine in a schema of its own, sharing a database with another
 application (`KB_Core/tests/test_schema_*.py` and `test_shared_database*.py`), build their
@@ -961,6 +1322,13 @@ install them into new virtualenvs, install `ego-os` from a git URL and `uv add` 
 project; they need `uv`, `git` and the package index or uv's cache, and install the
 third-party versions `KB_SDK/uv.lock` names. The `python` job runs them.
 Locally, leave them out with `(cd KB_SDK && uv run pytest -m "not install")`.
+That command sets no `KB_TEST_DATABASE_URL`, and the suite does not refuse without it: it
+uses the default address, the docker-compose test database on port 5433 as `kb_test`, and
+creates and drops its `kb_sdk_test_*` databases on whatever server answers there,
+whichever tests the run selects. With that role its database tests skip, because
+`kb_test` may create a database but not `vector`. On any other server, or to run those
+tests, set the variable to a role that may create both
+([`KB_SDK/README.md`](../KB_SDK/README.md#tests)).
 
 pytest reads only `KB_TEST_DATABASE_URL` (and `_B`); it ignores `KB_TEST_PASSWORD`. If you
 changed the test password or the Postgres port, set the URL explicitly. `02-roles.sh` creates

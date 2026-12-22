@@ -1,0 +1,2 @@
+policy: shipped defaults (no policy.toml)
+[kb] merge judge: skipped 1 pair(s) on a failed call (TimeoutError); each counts as one of the pair's tries

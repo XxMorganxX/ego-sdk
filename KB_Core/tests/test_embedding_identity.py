@@ -25,6 +25,8 @@ B = dataclasses.replace(A, model="example-embed-b")
 L = EmbeddingIdentity("local", "example-local-embed", 1024, QUERY_INSTRUCTION)
 
 UNSUPPORTED = "is not supported: restore the previous setting or start a new database"
+# The engine logs the notice and the refusal; a command writes them to stderr.
+LOGGER = "kb_core.knowledge_base"
 VECTOR = [0.0] * 1024
 
 
@@ -60,12 +62,14 @@ def test_a_reader_never_writes(kb):
     assert kb.embedding_identity() is None
 
 
-def test_a_writer_records_a_fresh_database_once(kb, capsys):
+def test_a_writer_records_a_fresh_database_once(kb, engine_log):
     kb.check_embedding_identity(A, record=True)
     kb.check_embedding_identity(A, record=True)
     assert kb.embedding_identity() == A
-    err = capsys.readouterr().err
-    assert err.count("[kb] embedding:") == 1 and "recorded" in err and "adopted" not in err
+    [(level, message)] = engine_log(LOGGER)
+    assert level == "INFO"
+    assert message.startswith("[kb] embedding: recorded this database's embedder as ")
+    assert "adopted" not in message
 
 
 def test_an_empty_database_records_a_remote_embedder_as_not_adopted(kb, pool):
@@ -74,7 +78,8 @@ def test_an_empty_database_records_a_remote_embedder_as_not_adopted(kb, pool):
         assert conn.execute("SELECT adopted FROM embedding_identity").fetchone()["adopted"] is False
 
 
-def test_a_populated_database_is_adopted_by_the_local_embedder_with_one_line(kb, pool, capsys):
+def test_a_populated_database_is_adopted_by_the_local_embedder_with_one_line(
+        kb, pool, engine_log):
     _vectors_from_before_the_record(kb)
     kb.check_embedding_identity(L, record=False)       # a reader passes and writes nothing
     assert kb.embedding_identity() is None
@@ -83,10 +88,13 @@ def test_a_populated_database_is_adopted_by_the_local_embedder_with_one_line(kb,
     assert kb.embedding_identity() == L
     with pool.connection() as conn:
         assert conn.execute("SELECT adopted FROM embedding_identity").fetchone()["adopted"] is True
-    assert capsys.readouterr().err.count("adopted") == 1
+    [(level, message)] = engine_log(LOGGER)
+    assert level == "INFO"
+    assert message.startswith("[kb] embedding: this database already held vectors and no "
+                              "embedder record; adopted them as ")
 
 
-def test_a_populated_unrecorded_database_refuses_a_remote_embedder(kb, capsys):
+def test_a_populated_unrecorded_database_refuses_a_remote_embedder(kb, engine_log):
     _vectors_from_before_the_record(kb)
     for record in (True, False, True):                 # writer and reader alike
         with pytest.raises(EmbeddingIdentityMismatch) as caught:
@@ -95,7 +103,7 @@ def test_a_populated_unrecorded_database_refuses_a_remote_embedder(kb, capsys):
     assert "local embedder" in text and "example-embed" in text
     assert UNSUPPORTED in text
     assert kb.embedding_identity() is None             # the old vectors were not relabelled
-    assert capsys.readouterr().err.count("is not supported") == 1
+    assert engine_log(LOGGER) == [("ERROR", f"[kb] embedding: {text}")]
     kb.check_embedding_identity(L, record=True)        # the previous setting still adopts
     assert kb.embedding_identity() == L
 
@@ -111,9 +119,9 @@ def test_entity_and_concept_vectors_count_as_populated(kb, store):
     assert kb.embedding_identity() == L
 
 
-def test_a_mismatch_raises_every_time_and_is_reported_once(kb, capsys):
+def test_a_mismatch_raises_every_time_and_is_reported_once(kb, caplog, engine_log):
     kb.check_embedding_identity(A, record=True)
-    capsys.readouterr()
+    caplog.clear()
     for record in (True, False, True):
         with pytest.raises(EmbeddingIdentityMismatch) as caught:
             kb.check_embedding_identity(B, record=record)
@@ -121,7 +129,7 @@ def test_a_mismatch_raises_every_time_and_is_reported_once(kb, capsys):
     assert "example-embed" in text and "example-embed-b" in text
     assert UNSUPPORTED in text
     assert kb.embedding_identity() == A                # the stored row is never replaced
-    assert capsys.readouterr().err.count("is not supported") == 1
+    assert engine_log(LOGGER) == [("ERROR", f"[kb] embedding: {text}")]
 
 
 def test_a_mismatch_is_a_setting_error_not_a_bad_document(kb):

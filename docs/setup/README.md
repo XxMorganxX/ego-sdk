@@ -8,10 +8,9 @@ things, listed next, and nothing else unless a check fails and the fix needs
 their input.
 
 Human reading this? Point your agent at it, or in Claude Code run `/setup-kb`.
-The hand-driven version of the same setup is the README's
-[Quickstart](../../README.md#quickstart-your-own-notes). To try ego-OS on
-invented demo notes first, see the README's
-[Try it in 5 minutes](../../README.md#try-it-in-5-minutes-demo-data-no-models).
+The hand-driven version of the same setup is the Quickstart of the
+[README](../../README.md). To try ego-OS on invented demo notes first, see "Try it in
+5 minutes" in the same README.
 This guide sets up a checkout with a dashboard; for the engine as an installed package
 inside another program, see
 [Embedding the engine in your own application](sdk-quickstart.md).
@@ -50,7 +49,12 @@ unless a check fails and the fix needs the user.
    shipped default, spends quota on every note — or entirely **`local`** on
    Ollama — free and private, but needs ≥32 GB unified memory on Apple
    Silicon or a comparable discrete GPU, and is slower. Embeddings are
-   local either way.
+   local either way. When you offer `claude-cli`, tell the user what it is
+   for: "Your Claude Code login is for your own KB (your data, on a machine or
+   container you run, for your own agents); a product or service that serves
+   other people uses an API key." For that second case the enrichment tasks
+   are routed to the `anthropic` provider or an OpenAI-compatible endpoint in
+   `inference.toml` instead, and this guide does not set that up.
 3. **MCP client.** Which agent should be able to query the knowledge base:
    Claude Code (one command), or another MCP client (the user will need to
    know where that client declares MCP servers)?

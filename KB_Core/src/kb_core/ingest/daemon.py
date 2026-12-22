@@ -5,15 +5,26 @@ source -> SyncService.sync, a push source -> InboxDrainService.drain, plus the e
 worker — each a ScheduledJob with its own period, carrying its own transform pipeline.
 """
 
+import logging
 import os
 import sys
 import threading
 from collections.abc import Callable, Mapping
 from datetime import datetime, timedelta
 
-import uvicorn
-from fastapi import FastAPI
 from psycopg_pool import ConnectionPool
+
+from kb_core import extras
+from kb_core import logs
+
+# The push receiver's packages come with the server extra. With the receiver off this
+# daemon runs its scheduler lanes without them; with it on, `main` refuses to start
+# without them before anything is opened.
+try:
+    import uvicorn
+    from fastapi import FastAPI
+except ModuleNotFoundError as error:
+    uvicorn = FastAPI = extras.stand_in("server", "the push receiver", error)
 
 # The receiver switch has one parser, kept with the rest of today's environment parsing.
 # Both names stay importable from this module: the service-script parity test reads them
@@ -21,7 +32,7 @@ from psycopg_pool import ConnectionPool
 from kb_core.config import ConfigError, LoadedConfig, load_config
 from kb_core.config.legacy import RECEIVER_OFF_VALUES, receiver_enabled  # noqa: F401
 from kb_core.config.legacy import embedding_enabled
-from kb_core.engine import Engine
+from kb_core.engine import open_or_exit, start_schema
 from kb_core.ingest.config import SourceConfig
 from kb_core.ingest.drain import InboxDrainService
 from kb_core.ingest.enrichment import Enricher, EnrichmentWorker, enricher_routes
@@ -37,6 +48,8 @@ from kb_core.knowledge_base import DEFAULT_MAX_ACTIVE_CLASSES, KnowledgeBase
 from kb_core.policy import Policy
 from kb_core.tenancy import daemon_policy
 from kb_core.sync import SyncService
+
+_log = logging.getLogger("kb_core.ingest.daemon")
 
 
 def enrich_gate_providers(env, policy, *, llm_passes: bool = True) -> "tuple[str, ...]":
@@ -64,7 +77,8 @@ def enrich_gate_providers(env, policy, *, llm_passes: bool = True) -> "tuple[str
 def build_jobs(kb: KnowledgeBase, pool: ConnectionPool, sources: "list[SourceConfig]", *,
                enrichers: "list[Enricher] | None" = None,
                kick_enrich: "Callable[[], None] | None" = None,
-               log: "Callable[[str], None]" = print,
+               log: "Callable[[str], None]" = _log.info,
+               warn: "Callable[[str], None] | None" = None,
                gate_providers: "tuple[str, ...]" = ("claude-cli",),
                env: "Mapping[str, str] | None" = None,
                llm_passes: bool = True) -> "list[ScheduledJob]":
@@ -78,8 +92,15 @@ def build_jobs(kb: KnowledgeBase, pool: ConnectionPool, sources: "list[SourceCon
 
     `llm_passes` is the config's `[enrichment] llm_passes`. False, the meaning gate (a
     completion call) is not built and its prompt is not read, whatever
-    `KB_INSTANCE_MEANING_GATE` says; promotion runs as it does with the gate off."""
+    `KB_INSTANCE_MEANING_GATE` says; promotion runs as it does with the gate off.
+
+    `log` takes the status lines and `warn` the failures (a record a source returned as an
+    error, an auto-retry sweep that failed), so a host that filters its logs at WARNING
+    sees them. `warn` defaults to the engine's own WARNING logger when `log` is the
+    default, and to `log` when the caller chose its own `log`: its lines stay together."""
     env = os.environ if env is None else env
+    if warn is None:
+        warn = _log.warning if log == _log.info else log
     sync_svc = SyncService(kb, pool)
     drain_svc = InboxDrainService(kb, pool)
     jobs: list[ScheduledJob] = []
@@ -108,7 +129,7 @@ def build_jobs(kb: KnowledgeBase, pool: ConnectionPool, sources: "list[SourceCon
                     + (f" | PRUNE SKIPPED: {res.prune_skipped}"
                        if res.prune_skipped else ""))
                 for err in res.errors:
-                    log(f"[ingestd]   {res.source} ERROR: {err}")
+                    warn(f"[ingestd]   {res.source} ERROR: {err}")
                 _kick_if_pending(c)
                 return res
             jobs.append(ScheduledJob(cfg.source, cfg.period, run_pull))
@@ -140,7 +161,7 @@ def build_jobs(kb: KnowledgeBase, pool: ConnectionPool, sources: "list[SourceCon
             if requeued:
                 log(f"[ingestd] enrichment: auto-retrying {requeued} transient failure(s)")
         except Exception as exc:
-            log(f"[ingestd] enrichment: auto-retry sweep failed: {type(exc).__name__}: {exc}")
+            warn(f"[ingestd] enrichment: auto-retry sweep failed: {type(exc).__name__}: {exc}")
         # Outage gate: while a provider the enrichment chains ride is paused
         # (ProviderUnavailable → defer_enrichment → provider_pause), claiming a batch
         # would only burn it through a dead provider. All-or-nothing per tick is
@@ -210,13 +231,13 @@ def build_app(inbox: Inbox, *, secret: str) -> FastAPI:
 
 def _heartbeat(lane: str, now: datetime, ran: "list[str]",
                statuses: "list[JobStatus]") -> None:
-    """Print one tick line: which lane ticked, which of its jobs ran, and when each of
+    """Log one tick line: which lane ticked, which of its jobs ran, and when each of
     that lane's jobs is next due. Lanes tick on their own threads, so the label is what
     keeps interleaved lines readable."""
     scan = ", ".join(f"{s.name}: due in {max(0, round(s.due_in_seconds))}s "
                      f"(every {round(s.period_seconds)}s)" for s in statuses)
     ran_note = f"RAN {', '.join(ran)} | " if ran else ""
-    print(f"[ingestd] tick[{lane}] {now:%H:%M:%S}Z | {ran_note}{scan}", flush=True)
+    _log.info(f"[ingestd] tick[{lane}] {now:%H:%M:%S}Z | {ran_note}{scan}")
 
 
 def _build_enrichers(env: dict, *, phase: str = "enrich",
@@ -246,7 +267,7 @@ def _build_enrichers(env: dict, *, phase: str = "enrich",
     if passes:
         router = InferenceRouter(env, pool=pool)
         clients_by_pass = clients_for_passes(router, passes)
-        print(f"[ingestd] inference routing ({phase}): {router.describe()}", flush=True)
+        _log.info(f"[ingestd] inference routing ({phase}): {router.describe()}")
         # Preflight each distinct local client once (remote tiers have no /health).
         url = env.get("KB_INFERENCE_URL", LOCAL_INFERENCE_URL)
         seen: "set[int]" = set()
@@ -259,7 +280,7 @@ def _build_enrichers(env: dict, *, phase: str = "enrich",
                                      clients_by_pass=clients_by_pass))
     embedder = build_embedding_enricher(env, kb)
     if embedder is not None:
-        print(f"[ingestd] embedding enrichment ({phase}): enabled", flush=True)
+        _log.info(f"[ingestd] embedding enrichment ({phase}): enabled")
         enrichers.append(embedder)
     return enrichers
 
@@ -273,14 +294,14 @@ def _preflight_inference(client: HTTPInferenceClient, url: str) -> None:
     try:
         h = client.health()
     except Exception as exc:
-        print(f"[ingestd] WARNING: KB_Inference unreachable at {url}: {exc} — "
-              "enrichment will fail until it is up", flush=True)
+        _log.warning(f"[ingestd] WARNING: KB_Inference unreachable at {url}: {exc} — "
+                     "enrichment will fail until it is up")
         return
     if h.get("ollama") == "up" and h.get("model_available"):
-        print(f"[ingestd] KB_Inference OK: model {h.get('model')} available", flush=True)
+        _log.info(f"[ingestd] KB_Inference OK: model {h.get('model')} available")
     else:
-        print(f"[ingestd] WARNING: KB_Inference not ready ({h}) — "
-              "enrichment will fail until the model is available", flush=True)
+        _log.warning(f"[ingestd] WARNING: KB_Inference not ready ({h}) — "
+                     "enrichment will fail until the model is available")
 
 
 def _last_run(pool: ConnectionPool):
@@ -307,7 +328,35 @@ def _receiver_off_reason(loaded: LoadedConfig) -> str:
     return "off by default in a kb.toml; set [ingest.receiver] enabled = true"
 
 
+def receiver_switch(loaded: LoadedConfig) -> tuple[str, str]:
+    """For a push receiver that is on: what switched it on and what switches it off, from
+    where the loader says the setting came.
+
+    An install with no kb.toml has the receiver on unless KB_INGEST_RECEIVER says
+    otherwise, so there the answer is the variable and never a kb.toml setting nobody
+    wrote. A variable that is set decides in a kb.toml boot too, because it outranks the
+    file."""
+    origin = loaded.provenance.get("ingest.receiver.enabled", "default")
+    if origin.startswith("env:"):
+        name = origin.removeprefix("env:")
+        return f"switched on by {name}", f"{name}=0"
+    if origin == "default" and loaded.legacy:
+        return "on by default without a kb.toml", "KB_INGEST_RECEIVER=0"
+    return "[ingest.receiver] enabled = true", "[ingest.receiver] enabled = false in the config"
+
+
+def _receiver_needing_packages(loaded: LoadedConfig) -> str:
+    """What the missing-extra line names as needing the server packages: the receiver,
+    with what switched it on. Where that is not a line of the operator's own config, the
+    switch that turns it off is named too."""
+    on, off = receiver_switch(loaded)
+    if on.startswith("["):
+        return f"the push receiver ({on})"
+    return f"the push receiver ({on}; {off} switches it off)"
+
+
 def main() -> None:
+    logs.configure_entry_point()
     env = os.environ
     # The pool is the real ceiling on enrichment concurrency, not KB_ENRICH_CONCURRENCY:
     # open_pool defaults to max_size=4 and `pool.connection()` BLOCKS ~30s before raising
@@ -323,12 +372,18 @@ def main() -> None:
     # port, the sources file) stops the daemon here, naming the setting.
     loaded = load_config(env=env)
     ingest = loaded.config.ingest
+    if ingest.receiver.enabled:
+        # A receiver that is switched on is never left out quietly: without its packages
+        # the daemon stops here, before the secret is read or a database is opened.
+        extras.require_or_exit("server", _receiver_needing_packages(loaded),
+                               "fastapi", "starlette", "uvicorn")
     # Refuse a missing, short or placeholder HMAC key before anything starts, not after
     # the scheduler lanes are already running.
     secret = (require_secret(ingest.receiver.secret.resolve(env))
               if ingest.receiver.enabled else None)
     policy = daemon_policy(env)          # tenant mode: the registry's, never ./policy.toml
-    engine = Engine.open(loaded, policy=policy, max_size=max(4, _conc + 5), env=env)
+    engine = open_or_exit("ingestd", loaded, policy=policy, max_size=max(4, _conc + 5),
+                          env=env)
     # The sources are built before anything is migrated: a connector that does not import
     # (ego-os-connectors not installed) or options it refuses are one line naming the
     # setting, with the database left as it was, not a traceback after the migration.
@@ -338,13 +393,13 @@ def main() -> None:
         engine.close()
         print(f"[ingestd] config: {exc}", file=sys.stderr, flush=True)
         raise SystemExit(1) from None
-    engine.migrate()
+    start_schema(engine, "ingestd")
     kb, pool = engine.kb, engine.pool
     # Recover claims stranded by a mid-batch shutdown. Safe exactly here: this daemon is
     # the only claimer and its scheduler hasn't started, so no batch can be in flight.
     stuck = kb.requeue_stuck_processing()
     if stuck:
-        print(f"[ingestd] requeued {stuck} node(s) stranded at 'processing'", flush=True)
+        _log.info(f"[ingestd] requeued {stuck} node(s) stranded at 'processing'")
     # Late-bound: `lanes` fills in right after run_lanes below. A pull finishing in the
     # gap misses one kick, which the enrichment job's boot seed (due immediately) covers.
     lanes: "dict[str, IngestScheduler]" = {}
@@ -370,12 +425,12 @@ def main() -> None:
     # lane, each for minutes — none can delay another's next run. See run_lanes.
     lanes.update(run_lanes(
         jobs, heartbeat=tick_seconds, last_run=_last_run(pool), on_tick=_heartbeat,
-        on_error=lambda n, e: print(f"[ingestd] job {n} failed: {e}", flush=True)))
-    print(f"[ingestd] scheduler up — {len(jobs)} jobs across lanes "
-          f"{sorted(lanes)}, heartbeat every {tick_seconds:g}s", flush=True)
+        on_error=lambda n, e: _log.warning(f"[ingestd] job {n} failed: {e}")))
+    _log.info(f"[ingestd] scheduler up — {len(jobs)} jobs across lanes "
+              f"{sorted(lanes)}, heartbeat every {tick_seconds:g}s")
     if not ingest.receiver.enabled:
-        print(f"[ingestd] push receiver disabled ({_receiver_off_reason(loaded)}); "
-              "scheduler lanes only", flush=True)
+        _log.info(f"[ingestd] push receiver disabled ({_receiver_off_reason(loaded)}); "
+                  "scheduler lanes only")
         threading.Event().wait()         # lanes run on their own threads; park the main thread
         return
     app = build_app(Inbox(pool), secret=secret)

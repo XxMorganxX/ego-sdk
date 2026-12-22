@@ -23,7 +23,7 @@ import sys
 import threading
 import time
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from pathlib import Path
 
 import anyio
@@ -132,7 +132,8 @@ def _client(argv: list[str], *, env: dict[str, str], cwd: Path) -> Iterator[_Cli
         if proc.poll() is None:
             proc.kill()
         proc.wait(timeout=15)
-        proc.stdin.close()
+        with suppress(BrokenPipeError):  # a message the process never read
+            proc.stdin.close()
         proc.stdout.close()
 
 
@@ -397,7 +398,10 @@ def test_attach_leaves_when_the_listener_goes_away(database, tmp_path):
             assert client.start_session()["id"] == 1
 
             stop(run)
-            client.send({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
+            # It may notice the loss and leave before this is written; either way it has to
+            # exit 1 and say why.
+            with suppress(BrokenPipeError):
+                client.send({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
 
             assert client.proc.wait(timeout=20) == 1, client.errors()
             assert f"kb mcp --attach: lost the MCP listener at {url}" in client.errors()

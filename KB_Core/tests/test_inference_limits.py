@@ -111,13 +111,14 @@ def test_two_limiters_in_one_process_share_one_budget():
     assert len(sems) == 1
 
 
-def test_conflicting_limit_warns_and_keeps_the_first(capsys):
+def test_conflicting_limit_warns_and_keeps_the_first(engine_log):
     ProviderLimiter({"claude-cli": 2})
     first_sem = _registry["claude-cli"]
     ProviderLimiter({"claude-cli": 8})
-    out = capsys.readouterr().out
-    assert "already set to 2" in out
-    assert "ignoring new limit 8" in out
+    assert engine_log("kb_core.inference_limits") == [
+        ("WARNING", "WARNING: inference concurrency for 'claude-cli' already set to 2; "
+                    "ignoring new limit 8 (first registration wins for the life of the "
+                    "process)")]
     assert _registry_limits["claude-cli"] == 2
     # The hazard the code comment names: a second registration must not rebind the
     # Semaphore object either, or threads already holding permits from the first one

@@ -1,0 +1,2 @@
+usage: kb-prune-instances [-h] [--database-url DATABASE_URL] [--apply] [-y]
+kb-prune-instances: error: provide --database-url or set KB_DATABASE_URL

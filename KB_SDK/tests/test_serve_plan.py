@@ -29,17 +29,28 @@ from ego_os.serve import (
     ServeRefusal,
     child_command,
     child_env,
+    claude_cli_warnings,
     drop_model_services,
     inference_warnings,
     main,
     migrate_database,
+    remote_embedder_check,
     select_services,
     start_up_checks,
 )
 from kb_core.config import LoadedConfig, load_config
+from kb_core.inference_routing import COMPLETION, TASKS, render_routing
+from tests.fake_completions import fake_endpoint
 from tests.fake_embeddings import fake_embeddings, remote_routing
-from tests.hosts import SECRET
+from tests.hosts import SECRET, applied_versions, every_version, migrate_as_an_older_engine
 from tests.processes import free_port
+from tests.stub_claude import (
+    FAKE_API_KEY,
+    FAKE_TOKEN,
+    STUB_EMAIL,
+    in_days,
+    write_stub_claude,
+)
 
 # A database URL nothing answers on. It is handed over and never connected to, except by
 # the one test that shows what a database that does not answer is reported as.
@@ -51,11 +62,22 @@ KEY = "not-a-real-key"
 _CONFIG = '[database]\nurl = { env = "HOST_DATABASE_URL" }\nschema = "kb"\n'
 
 
+# The hosts of this file run the LLM passes and embed unless a test says otherwise, and a
+# `kb.toml` has to say so: left out, each switch is off.
+_LLM_PASSES_ON = "\n[enrichment]\nllm_passes = true\n"
+_EMBEDDING_ON = "\n[embedding]\nenabled = true\n"
+
+
 def _write(tmp_path: Path, body: str = "") -> Path:
     """A host's `kb.toml`: the database URL read from the host's own variable, the engine
     in a schema of its own, then `body`. A body that sets no `[mcp]` table gets one on a
-    free port."""
+    free port, one with no `[enrichment]` table gets the LLM passes switched on, and one
+    with no `[embedding]` table gets embedding switched on."""
     text = _CONFIG + body
+    if "[enrichment]" not in body:
+        text += _LLM_PASSES_ON
+    if "[embedding]" not in body:
+        text += _EMBEDDING_ON
     if "[mcp]" not in body:
         text += f"\n[mcp]\nport = {free_port()}\n"
     path = tmp_path / "kb.toml"
@@ -207,6 +229,101 @@ def test_a_boot_from_the_environment_names_no_config():
 
 # ---- the starts that are refused --------------------------------------------------------
 
+def test_a_service_whose_extra_is_not_installed_is_refused_and_never_left_out(
+        tmp_path, monkeypatch):
+    """The first check of all: the optional packages the selection needs. A service is
+    never dropped because its packages are missing. The start is refused with the line
+    every missing extra gives, before the config is judged or a variable read, and the
+    line says how to run without the service."""
+    from kb_core import extras
+
+    port = free_port()
+    env = {"HOST_DATABASE_URL": DSN, "KB_INGEST_SECRET": SECRET}
+    plain = _loaded(tmp_path, **env)
+    assert start_up_checks(plain, list(SERVICES), env) == DSN      # everything installed
+
+    def refusal(loaded: LoadedConfig, services: list[str]) -> str:
+        with pytest.raises(ServeRefusal) as refused:
+            # No variable is set: a later check would refuse for the database URL.
+            start_up_checks(loaded, services, {})
+        line = str(refused.value)
+        assert "\n" not in line and "pip install" not in line
+        return line
+
+    # The clustering packages: only `consolidate` needs them.
+    monkeypatch.setitem(sys.modules, "leidenalg", None)
+    line = refusal(plain, list(SERVICES))
+    assert line.startswith(extras.message("graph", "the consolidate service of kb serve"))
+    assert line.endswith(" To run without: kb serve --except consolidate.")
+    assert "as well" not in line
+    assert start_up_checks(plain, ["ingest", "reanalyze", "resolve", "mcp"], env) == DSN
+
+    # The MCP server too: the first service short is named, and the line says the
+    # selection needs the other extra as well.
+    monkeypatch.setitem(sys.modules, "mcp", None)
+    line = refusal(plain, list(SERVICES))
+    assert line.startswith(extras.message("graph", "the consolidate service of kb serve"))
+    assert "needs [server] as well: 'ego-os[graph,server]' holds both." in line
+    assert line.endswith(" To run without: kb serve --except consolidate,mcp.")
+    line = refusal(plain, ["ingest", "mcp"])
+    assert line.startswith(extras.message("server", "the mcp service of kb serve"))
+    assert line.endswith(" To run without: kb serve --except mcp.")
+    monkeypatch.delitem(sys.modules, "leidenalg")
+    monkeypatch.delitem(sys.modules, "mcp")
+
+    # The receiver, only when the config switches it on and `ingest` runs.
+    monkeypatch.setitem(sys.modules, "uvicorn", None)
+    assert start_up_checks(plain, ["ingest"], env) == DSN
+    receiving = _loaded(tmp_path, _receiver(port), **env)
+    line = refusal(receiving, ["ingest"])
+    assert line.startswith(extras.message(
+        "server", "the push receiver of kb serve ([ingest.receiver] enabled = true)"))
+    assert line.endswith(" To run without: [ingest.receiver] enabled = false in the config.")
+    assert start_up_checks(receiving, ["resolve"], env) == DSN
+
+    # With no kb.toml the receiver is on unless a variable switches it off. Nobody wrote
+    # a config setting there, so the line names the variable: as the default when it is
+    # unset, and as what switched the receiver on when it is set, which holds for a
+    # kb.toml too, because a variable that is set outranks the file.
+    line = refusal(load_config(env={"KB_DATABASE_URL": DSN}), ["ingest"])
+    assert line.startswith(extras.message(
+        "server", "the push receiver of kb serve (on by default without a kb.toml)"))
+    assert line.endswith(" To run without: KB_INGEST_RECEIVER=0.")
+    assert "[ingest.receiver]" not in line
+    for by_variable in (load_config(env={"KB_DATABASE_URL": DSN, "KB_INGEST_RECEIVER": "on"}),
+                        _loaded(tmp_path, _receiver(port), KB_INGEST_RECEIVER="1", **env)):
+        line = refusal(by_variable, ["ingest"])
+        assert line.startswith(extras.message(
+            "server", "the push receiver of kb serve (switched on by KB_INGEST_RECEIVER)"))
+        assert line.endswith(" To run without: KB_INGEST_RECEIVER=0.")
+    # Switched off that way, the check passes without the packages.
+    switched_off = load_config(env={"KB_DATABASE_URL": DSN, "KB_INGEST_RECEIVER": "0"})
+    assert serve._check_extras(["ingest"], switched_off) is None
+
+
+def test_kb_mcp_says_which_extra_it_needs_before_it_reads_anything(monkeypatch, capsys,
+                                                                   tmp_path):
+    """`kb mcp` and `kb mcp --attach` in an install without the MCP packages: status 1 and
+    the one line, with no config read (the working directory holds none, and no file is
+    named) and no traceback from an import."""
+    from kb_core import extras
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setitem(sys.modules, "mcp", None)
+    for argv, command in ((["mcp"], "kb mcp"), (["mcp", "--attach"], "kb mcp --attach")):
+        assert ego_os.cli.main(argv) == 1
+        said = capsys.readouterr()
+        assert said.out == ""
+        # The line opens with the command's name once, not twice.
+        assert said.err == extras.message("server", command) + "\n"
+        assert said.err.startswith(f"{command} needs ") and said.err.count(command) == 1
+    # The relay needs the mcp library and not the server package; the server needs both.
+    monkeypatch.delitem(sys.modules, "mcp")
+    monkeypatch.setitem(sys.modules, "kb_mcp", None)
+    assert ego_os.cli.main(["mcp"]) == 1
+    assert capsys.readouterr().err == extras.message("server", "kb mcp") + "\n"
+
+
 def test_a_start_that_would_loop_is_refused_first(tmp_path):
     """Each of these would otherwise be a child that exits at start-up and is started
     again for ever. Every case sets all that an earlier check needs, so it is refused by
@@ -270,7 +387,8 @@ def test_an_enrichment_file_of_the_hosts_own_needs_no_prompt_beside_it(tmp_path)
     assert start_up_checks(loaded, list(SERVICES), env) == DSN
 
 
-def test_a_policy_or_prompt_no_daemon_would_start_with_is_refused(tmp_path, capsys):
+def test_a_policy_or_prompt_no_daemon_would_start_with_is_refused(tmp_path, capsys,
+                                                                 entry_point_logging):
     """Each daemon resolves its policy, its passes and the prompts it reads from code
     before it does any work, and exits when one does not load. Refused here, each by the
     services that would have looped and by no other."""
@@ -663,6 +781,179 @@ def test_an_unreachable_provider_is_a_warning_never_a_refusal(tmp_path):
         assert start_up_checks(loaded, list(SERVICES), env) == DSN
 
 
+# ---- the claude command-line tool ---------------------------------------------------------
+#
+# The packaged routing sends the ten completion tasks to claude-cli. Every environment
+# here is a dict the test builds, with the stub's directory as the PATH it searches (or no
+# `claude` on it at all); the suite's tripwire is never reached.
+
+_CLAUDE_TASKS = ", ".join(sorted(name for name, spec in TASKS.items()
+                                 if spec.kind == COMPLETION))
+
+
+def _claude_env(stub=None, **more: str) -> dict:
+    path = "/usr/bin:/bin" if stub is None else f"{stub.directory}:/usr/bin:/bin"
+    return {"HOST_DATABASE_URL": DSN, "PATH": path, **more}
+
+
+def _not_ready(detail: str) -> str:
+    return (f"the claude-cli inference provider is not ready ({detail}); tasks that need "
+            f"it: {_CLAUDE_TASKS}; they fail until it is; sign in with claude auth login, "
+            "or set CLAUDE_CODE_OAUTH_TOKEN from claude setup-token")
+
+
+def _ending(detail: str) -> str:
+    return (f"the claude-cli inference provider is signed in, with an end in sight "
+            f"({detail}); tasks that run through it: {_CLAUDE_TASKS}; they run until the "
+            "sign-in ends; sign in again before then with claude auth login, or set "
+            "CLAUDE_CODE_OAUTH_TOKEN from claude setup-token")
+
+
+def test_a_claude_cli_that_is_missing_signed_out_or_expiring_is_one_line_naming_its_tasks(
+        tmp_path):
+    """One line each, naming all ten tasks and the two ways to sign in. A warning: the
+    start-up checks pass with the same config and environment.
+
+    A command that cannot run the tasks is "not ready" and its tasks "fail until it is".
+    A command that is signed in and gives an end within days runs them, and its line
+    says neither: the words "not ready" and "fail" are for a provider that does not
+    work."""
+    assert _CLAUDE_TASKS.count(",") == 9
+
+    env = _claude_env()
+    loaded = _loaded(tmp_path, **env)
+    assert claude_cli_warnings(loaded, env) == [_not_ready("claude was not found on PATH")]
+    assert start_up_checks(loaded, list(SERVICES), env) == DSN
+
+    stub = write_stub_claude(tmp_path / "stub", replies=False)
+    env = _claude_env(stub)
+    loaded = _loaded(tmp_path, **env)
+    stub.signed_out()
+    assert claude_cli_warnings(loaded, env) == [_not_ready("claude is signed out")]
+
+    stub.auth("Error: the configuration could not be read\n", exit_status=1)
+    assert claude_cli_warnings(loaded, env) == [_not_ready("its sign-in could not be read")]
+
+    stub.signed_in(expires=in_days(3.04))
+    (line,) = claude_cli_warnings(loaded, env)
+    day = in_days(3.04)[:10]
+    assert line == _ending(f"its sign-in ends in 3.0 days ({day})")
+    assert "not ready" not in line and "fail" not in line
+    assert start_up_checks(loaded, list(SERVICES), env) == DSN
+
+    # The last day of a sign-in is said too. The date is given as the command's own,
+    # because a date that close has not been observed to be the sign-in's end.
+    stub.signed_in(expires=in_days(0.4))
+    (line,) = claude_cli_warnings(loaded, env)
+    assert line == _ending("claude gives an end of sign-in less than a day ahead, or "
+                           f"past ({in_days(0.4)[:10]})")
+    assert "not ready" not in line and "fail" not in line
+
+    # So is a date already past while the command says it is signed in: the passes run.
+    stub.signed_in(expires=in_days(-3))
+    (line,) = claude_cli_warnings(loaded, env)
+    assert line == _ending("claude gives an end of sign-in less than a day ahead, or "
+                           f"past ({in_days(-3)[:10]})")
+    assert [call["mode"] for call in stub.calls()] == ["auth status"] * 5
+
+
+def test_a_signed_in_claude_cli_is_no_warning_by_login_or_by_token(tmp_path):
+    stub = write_stub_claude(tmp_path / "stub", replies=False)
+    env = _claude_env(stub)
+    loaded = _loaded(tmp_path, **env)
+    assert claude_cli_warnings(loaded, env) == []
+    stub.signed_in(expires=in_days(25))
+    assert claude_cli_warnings(loaded, env) == []
+
+    # A token install: the token reaches the command, an API key left in the shell does
+    # not, and neither is in anything said.
+    stub.signed_in(method="oauth_token")
+    env = _claude_env(stub, CLAUDE_CODE_OAUTH_TOKEN=FAKE_TOKEN, ANTHROPIC_API_KEY=FAKE_API_KEY)
+    assert claude_cli_warnings(_loaded(tmp_path, **env), env) == []
+    assert stub.calls()[-1] == {"mode": "auth status", "token": "expected", "bare": False,
+                                "anthropic": []}
+
+    # The command is found through KB_CLAUDE_CLI_BIN as the provider finds it.
+    env = {"HOST_DATABASE_URL": DSN, "KB_CLAUDE_CLI_BIN": str(stub.path)}
+    assert claude_cli_warnings(_loaded(tmp_path, **env), env) == []
+    assert len(stub.calls()) == 4
+
+
+@pytest.mark.parametrize("switch", ["\n[enrichment]\nllm_passes = false\n", None],
+                         ids=["written-false", "left-out"])
+def test_with_the_llm_passes_off_the_claude_cli_is_never_run(tmp_path, switch):
+    """Off means nothing is asked: the command is signed out here, and it is neither
+    warned about nor run."""
+    stub = write_stub_claude(tmp_path / "stub", replies=False)
+    stub.signed_out()
+    env = _claude_env(stub)
+    if switch is None:
+        path = tmp_path / "kb.toml"
+        path.write_text(_CONFIG + f"\n[mcp]\nport = {free_port()}\n", encoding="utf-8")
+        off = load_config(path, env=env)
+    else:
+        off = _loaded(tmp_path, switch, **env)
+    assert off.config.enrichment.llm_passes is False
+    assert claude_cli_warnings(off, env) == []
+    assert stub.calls() == []
+    # The same host with the passes on is told.
+    assert claude_cli_warnings(_loaded(tmp_path, **env), env) == [
+        _not_ready("claude is signed out")]
+
+
+def test_a_routing_that_sends_nothing_to_the_claude_cli_never_runs_it(tmp_path):
+    stub = write_stub_claude(tmp_path / "stub", replies=False)
+    stub.signed_out()
+    routing = tmp_path / "inference.toml"
+    routing.write_text(render_routing(
+        completion="openai-compatible", embed="local", url="https://example.com/v1",
+        completion_model="example-chat"), encoding="utf-8")
+    env = _claude_env(stub)
+    loaded = _loaded(tmp_path, '\n[files]\ninference = "inference.toml"\n', **env)
+    assert claude_cli_warnings(loaded, env) == []
+    assert stub.calls() == []
+
+
+def test_the_claude_cli_warning_holds_no_credential_and_no_address(tmp_path):
+    stub = write_stub_claude(tmp_path / "stub", replies=False)
+    stub.auth('{"loggedIn": false, "email": "%s", "note": "{env:CLAUDE_CODE_OAUTH_TOKEN}"}'
+              % STUB_EMAIL, exit_status=1)
+    env = _claude_env(stub, CLAUDE_CODE_OAUTH_TOKEN=FAKE_TOKEN, ANTHROPIC_API_KEY=FAKE_API_KEY)
+    (line,) = claude_cli_warnings(_loaded(tmp_path, **env), env)
+    assert line == _not_ready("claude is signed out")
+    assert not any(secret in line for secret in (FAKE_TOKEN, FAKE_API_KEY, STUB_EMAIL))
+
+
+def test_serve_prints_the_claude_cli_warning_and_starts_all_the_same(
+        tmp_path, database, monkeypatch, capsys):
+    """Through the command: one `kb serve: warning:` line for the signed-out command, and
+    the supervisor is still handed every service. Signed in, no line at all."""
+    started = []
+
+    class Recorder:
+        def __init__(self, services, **kwargs):
+            started.append(list(services))
+
+        def run(self) -> int:
+            return 0
+
+    monkeypatch.setattr(serve, "Supervisor", Recorder)
+    monkeypatch.setattr(serve, "inference_warnings", lambda *a, **k: [])
+    stub = write_stub_claude(tmp_path / "stub", replies=False)
+    stub.signed_out()
+    path = _write(tmp_path)
+    env = _claude_env(stub, HOST_DATABASE_URL=database)
+
+    assert main(str(path), only="ingest,mcp", env=env) == 0
+    err = capsys.readouterr().err
+    assert err == "kb serve: warning: " + _not_ready("claude is signed out") + "\n"
+
+    stub.signed_in()
+    assert main(str(path), only="ingest,mcp", env=env) == 0
+    assert capsys.readouterr().err == ""
+    assert started == [["ingest", "mcp"], ["ingest", "mcp"]]
+
+
 # ---- the command as a whole -------------------------------------------------------------
 
 class _NeverStarted:
@@ -753,8 +1044,77 @@ def test_main_migrates_then_hands_the_selected_children_to_the_supervisor(
     ]
     warnings = [line for line in captured.err.splitlines()
                 if line.startswith("kb serve: warning: ")]
-    assert len(warnings) == 1 and "local" in warnings[0]
+    # Two things this host's routing needs and this environment does not have: the local
+    # inference server, and a `claude` command (the environment has no PATH at all).
+    assert len(warnings) == 2
+    assert "the local inference provider is unreachable" in warnings[0]
+    assert warnings[1].startswith(
+        "kb serve: warning: the claude-cli inference provider is not ready "
+        "(claude was not found on PATH); tasks that need it: ")
     assert database not in captured.err + captured.out
+
+
+def test_under_manual_serve_refuses_a_stale_schema_and_starts_nothing(
+        tmp_path, database, monkeypatch, capsys):
+    """`[database] migrate = "manual"` and a schema an earlier engine migrated: the
+    command's own migrate step applies nothing and is refused with the one line that
+    names what is missing. Exit status 1, nothing on stdout, no supervisor, no child.
+    Once the migrations are applied the same start goes on, and still applies nothing."""
+    monkeypatch.setattr(serve, "Supervisor", _NeverStarted)
+    path = _write(tmp_path, 'migrate = "manual"\n')
+    missing = migrate_as_an_older_engine(database, tmp_path / "older", schema="kb")
+    older = set(every_version()) - set(missing)
+    env = {"HOST_DATABASE_URL": database, "KB_INFERENCE_URL": f"http://127.0.0.1:{free_port()}"}
+
+    assert main(str(path), only="mcp,ingest", env=env) == 1
+
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err == (
+        'kb serve: [database] migrate is "manual" and the engine\'s tables in schema "kb" '
+        f'lack 2 migrations: {", ".join(missing)}; nothing was applied; run kb migrate\n')
+    assert database not in captured.err
+    assert applied_versions(database, "kb") == older
+
+    # What `kb migrate` does, then the same start.
+    assert migrate_database(load_config(path, env=env), database, env,
+                            action=serve.apply_migrations) == missing
+    seen = {}
+
+    class Recorder:
+        def __init__(self, services, **rest):
+            seen["services"] = services
+
+        def run(self) -> int:
+            return 0
+
+    monkeypatch.setattr(serve, "Supervisor", Recorder)
+    monkeypatch.setattr(serve, "apply_migrations",
+                        lambda engine: pytest.fail("serve applied the migrations"))
+    assert main(str(path), only="mcp,ingest", env=env) == 0
+    assert seen["services"] == ["ingest", "mcp"]
+    assert applied_versions(database, "kb") == set(every_version())
+
+
+def test_without_manual_serve_applies_what_is_pending(tmp_path, database, monkeypatch):
+    """The same stale schema under a config that leaves the key out: the start applies
+    the two migrations before any child, as it always did."""
+    seen = {}
+
+    class Recorder:
+        def __init__(self, services, **rest):
+            seen["applied"] = applied_versions(database, "kb")
+
+        def run(self) -> int:
+            return 0
+
+    monkeypatch.setattr(serve, "Supervisor", Recorder)
+    path = _write(tmp_path)
+    migrate_as_an_older_engine(database, tmp_path / "older", schema="kb")
+    env = {"HOST_DATABASE_URL": database, "KB_INFERENCE_URL": f"http://127.0.0.1:{free_port()}"}
+
+    assert main(str(path), only="mcp,ingest", env=env) == 0
+    assert seen["applied"] == set(every_version())
 
 
 def test_an_install_with_no_config_file_is_served_from_the_environment(
@@ -844,6 +1204,99 @@ def test_with_the_llm_passes_off_no_enrichment_file_or_prompt_is_checked(tmp_pat
         start_up_checks(on, ["ingest", "mcp"], env)
     off = _loaded(tmp_path, files + _LLM_PASSES_OFF, **env)
     assert start_up_checks(off, ["ingest", "mcp"], env) == DSN
+
+
+def _completions_routed_to(tmp_path: Path, url: str) -> str:
+    """The `[files]` table of a host whose routing file sends every completion task to the
+    OpenAI-compatible endpoint at `url`, its key read from `HOST_LLM_API_KEY`, and embeds
+    with the local server. The routing is written by the engine's own renderer."""
+    (tmp_path / "inference.toml").write_text(render_routing(
+        completion="openai-compatible", embed="local", url=url,
+        api_key_env="HOST_LLM_API_KEY", completion_model="example-chat"), encoding="utf-8")
+    return '\n[files]\ninference = "inference.toml"\n'
+
+
+@pytest.mark.parametrize("switch", [_LLM_PASSES_OFF, None], ids=["written-false", "left-out"])
+def test_with_the_llm_passes_off_nothing_is_asked_of_a_completion_provider(tmp_path, switch):
+    """Every completion task is routed to an endpoint whose key variable is not set. With
+    the passes off no service ever asks that endpoint anything, so the start is not
+    refused for the key, no warning names the endpoint, and nothing is sent to it: the
+    same for a config that writes `false` and for one that leaves the switch out."""
+    with fake_endpoint() as endpoint, fake_embeddings() as local:
+        env = {"HOST_DATABASE_URL": DSN, "KB_INFERENCE_URL": local.url}
+        files = _completions_routed_to(tmp_path, endpoint.openai_url)
+        if switch is None:
+            path = tmp_path / "kb.toml"
+            path.write_text(_CONFIG + files + _EMBEDDING_ON
+                            + f"\n[mcp]\nport = {free_port()}\n", encoding="utf-8")
+            assert "enrichment" not in path.read_text(encoding="utf-8")
+            off = load_config(path, env=env)
+        else:
+            off = _loaded(tmp_path, files + switch, **env)
+        assert off.config.enrichment.llm_passes is False
+        assert "HOST_LLM_API_KEY" not in env
+
+        assert start_up_checks(off, ["ingest", "mcp"], env) == DSN
+        assert inference_warnings(off, env, timeout=2.0) == []
+        assert endpoint.requests == []
+        # The embedder is in use, and its provider was the one asked.
+        assert [(r.get("method"), r["path"]) for r in local.requests] == [("GET", "/health")]
+
+    # Both servers are gone. The local one is named, for the embedder alone; the endpoint
+    # still is not, and no completion task is listed as needing anything.
+    warnings = inference_warnings(off, env, timeout=2.0)
+    assert len(warnings) == 1 and "the local inference provider" in warnings[0]
+    assert "tasks that need it: embed;" in warnings[0]
+    assert "openai-compatible" not in warnings[0]
+
+
+def test_with_the_llm_passes_on_a_completion_endpoint_s_missing_key_refuses_the_start(
+        tmp_path):
+    """The same host with the passes on: its daemons would stop at the first completion
+    client they build, so the start is refused, in one line that names the variable and
+    the tasks. With the key set the start goes on, and the endpoint is then asked whether
+    it answers, with the key and no text."""
+    with fake_endpoint() as endpoint, fake_embeddings() as local:
+        env = {"HOST_DATABASE_URL": DSN, "KB_INFERENCE_URL": local.url}
+        files = _completions_routed_to(tmp_path, endpoint.openai_url)
+        on = _loaded(tmp_path, files, **env)
+        assert on.config.enrichment.llm_passes is True
+
+        for missing in (env, {**env, "HOST_LLM_API_KEY": "  "}):
+            with pytest.raises(ServeRefusal) as refused:
+                start_up_checks(on, list(SERVICES), missing)
+            text = str(refused.value)
+            assert "\n" not in text
+            assert text.startswith("the inference routing names HOST_LLM_API_KEY for the "
+                                   "key of the openai-compatible endpoint")
+            assert text.endswith("and that variable is not set")
+            for name, spec in TASKS.items():
+                assert (name in text) is (spec.kind == COMPLETION), name
+        assert endpoint.requests == [] and local.requests == []    # refused, nothing asked
+
+        keyed = {**env, "HOST_LLM_API_KEY": KEY}
+        assert start_up_checks(on, list(SERVICES), keyed) == DSN
+        assert endpoint.requests == []                              # the check asks nobody
+        assert inference_warnings(on, keyed, timeout=2.0) == []
+        (asked,) = endpoint.requests
+        assert (asked["method"], asked["path"]) == ("GET", "/v1/models")
+        assert asked["headers"]["Authorization"] == f"Bearer {KEY}"
+
+    # The endpoint is gone: a warning, naming the completion tasks, and never the key.
+    warnings = inference_warnings(on, keyed, timeout=2.0)
+    named = [w for w in warnings if "the openai-compatible inference provider" in w]
+    assert len(named) == 1 and "unreachable" in named[0] and "doc_kind" in named[0]
+    assert KEY not in "".join(warnings)
+    assert start_up_checks(on, list(SERVICES), keyed) == DSN
+
+
+def test_a_completion_endpoint_that_needs_no_key_is_never_refused_for_one(tmp_path):
+    env = {"HOST_DATABASE_URL": DSN}
+    (tmp_path / "inference.toml").write_text(render_routing(
+        completion="openai-compatible", embed="local", url="http://127.0.0.1:1/v1",
+        completion_model="example-chat"), encoding="utf-8")
+    on = _loaded(tmp_path, '\n[files]\ninference = "inference.toml"\n', **env)
+    assert start_up_checks(on, list(SERVICES), env) == DSN
 
 
 def test_serve_refuses_a_model_service_in_only_before_anything_starts(tmp_path, monkeypatch,
@@ -968,6 +1421,72 @@ def test_an_unreachable_remote_embedder_is_still_only_a_warning(tmp_path, monkey
     path, env, seen = _remote_serve(tmp_path, monkeypatch, f"http://127.0.0.1:{free_port()}/v1")
     assert main(str(path), only="ingest,mcp", env=env) == 0
     assert seen == ["migrated", "started"]
+
+
+_EMBEDDING_OFF = "\n[embedding]\nenabled = false\n"
+
+
+def test_with_embedding_off_nothing_is_asked_of_an_embedding_provider(tmp_path):
+    """Embedding off is an install with no embedder. Its routing file still names `embed`,
+    because a routing file names every task, but no service builds an embedder: so the
+    key variable of a remote one is not asked for, no warning names the provider `embed`
+    routes to, and no request is sent to it. The same files with embedding on are
+    refused, and asked."""
+    with fake_embeddings() as local, fake_embeddings() as remote:
+        # The routing the engine ships: `embed` to the local inference server.
+        env = {"HOST_DATABASE_URL": DSN, "KB_INFERENCE_URL": local.url}
+        off = _loaded(tmp_path, _EMBEDDING_OFF, **env)
+        assert off.config.embedding.enabled is False
+        assert start_up_checks(off, list(SERVICES), env) == DSN
+        assert inference_warnings(off, env, timeout=2.0) == []
+        assert local.requests == []
+
+        # A remote embedder whose key variable is not set.
+        routing = remote_routing(tmp_path, remote.openai_url)
+        files = f'\n[files]\ninference = "{routing}"\n'
+        off = _loaded(tmp_path, files + _EMBEDDING_OFF, **env)
+        assert "KB_EMBED_API_KEY" not in env
+        assert start_up_checks(off, list(SERVICES), env) == DSN
+        remote_embedder_check(off, env)
+        assert inference_warnings(off, env, timeout=2.0) == []
+        assert remote.requests == []
+
+        # Said the other way round: on, the same file is refused for the key.
+        on = _loaded(tmp_path, files + "\n[embedding]\nenabled = true\n", **env)
+        with pytest.raises(ServeRefusal, match="KB_EMBED_API_KEY"):
+            start_up_checks(on, list(SERVICES), env)
+
+    # Both servers are gone, and a host that never configured an embedder is told nothing
+    # about the local inference server its shipped routing names for `embed`.
+    assert inference_warnings(_loaded(tmp_path, _EMBEDDING_OFF, **env), env, timeout=2.0) == []
+    on = _loaded(tmp_path, "\n[embedding]\nenabled = true\n", **env)
+    (warning,) = inference_warnings(on, env, timeout=2.0)
+    assert "the local inference provider is unreachable" in warning
+    assert "tasks that need it: embed;" in warning
+    # The file with the remote embedder sends its completion tasks to the local server,
+    # and this host runs the passes: that server is named, for them and not for `embed`,
+    # and the endpoint that would only have embedded is not named at all.
+    (warning,) = inference_warnings(_loaded(tmp_path, files + _EMBEDDING_OFF, **env), env,
+                                    timeout=2.0)
+    assert "the local inference provider is unreachable" in warning
+    assert "embed," not in warning and "embed;" not in warning
+    assert "openai-compatible" not in warning
+
+
+def test_a_config_that_leaves_embedding_out_has_no_embedder_and_no_warning(tmp_path):
+    """The default: a `kb.toml` that does not mention `[embedding]` embeds nothing. With
+    the routing the engine ships and no inference server anywhere, the start is not
+    refused and the host is told nothing about the server `embed` is routed to."""
+    path = tmp_path / "kb.toml"
+    path.write_text(_CONFIG + f"\n[mcp]\nport = {free_port()}\n", encoding="utf-8")
+    assert "embedding" not in path.read_text(encoding="utf-8")
+    env = {"HOST_DATABASE_URL": DSN, "KB_INFERENCE_URL": f"http://127.0.0.1:{free_port()}"}
+    loaded = load_config(path, env=env)
+    assert loaded.config.embedding.enabled is False
+    assert loaded.config.enrichment.llm_passes is False
+    assert start_up_checks(loaded, ["ingest", "mcp"], env) == DSN
+    remote_embedder_check(loaded, env)
+    assert inference_warnings(loaded, env, timeout=2.0) == []
 
 
 def test_no_embed_is_sent_with_embedding_off(tmp_path, monkeypatch):

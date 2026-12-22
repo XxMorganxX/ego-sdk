@@ -53,7 +53,7 @@ def test_worker_initializes_changed_count():
     assert worker.last_changed == 0
 
 
-def test_hash_failure_fails_closed_for_one_tick(capsys):
+def test_hash_failure_fails_closed_for_one_tick(caplog):
     class _HashFailingKB:
         def active_class_hash(self):
             raise RuntimeError("hash unavailable")
@@ -62,7 +62,11 @@ def test_hash_failure_fails_closed_for_one_tick(capsys):
 
     assert worker.run() == 0
     assert worker.last_changed == 0
-    assert "dependency hash failed" in capsys.readouterr().out
+    [record] = caplog.records
+    assert (record.name, record.levelname, record.getMessage()) == (
+        "kb_core.analysis.reanalysis", "WARNING",
+        "[reanalyzed] dependency hash failed; tick skipped: hash unavailable")
+    assert record.exc_info[0] is RuntimeError          # the traceback goes with the line
 
 
 def test_worker_records_skipped_pass_as_attempted_not_converged():

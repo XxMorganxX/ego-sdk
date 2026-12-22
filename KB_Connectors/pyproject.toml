@@ -6,13 +6,25 @@ authors = [{ name = "The ego-OS Authors" }]
 readme = "README.md"
 description = "Connectors for the ego-OS engine: a Markdown notes folder, pushed vault notes, and git-backed file identity"
 requires-python = ">=3.11"
+# The Python versions a CI pass runs the suites on (scripts/ci/python.sh and
+# scripts/ci/python-compat.sh). A test holds this list to those passes.
+classifiers = [
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+]
 # Everything this package imports that is not the standard library. The engine is needed
 # only for the connector contract and its pure helpers (kb_core.connectors, kb_core.domain,
 # kb_core.identity, kb_core.paths); a test holds the imports to exactly that.
 dependencies = [
-    "ego-os-core",
-    "python-frontmatter>=1.1",
-    "pydantic>=2.10.4",
+    # The five packages (ego-os, ego-os-core, ego-os-connectors, ego-os-retrieval,
+    # ego-os-mcp) are released together at one version and pin each other exactly; in a
+    # checkout the path sources below are used instead.
+    "ego-os-core==0.1.0",
+    "python-frontmatter>=1.1,<2",
+    "pydantic>=2.10.4,<3",
 ]
 
 [project.urls]

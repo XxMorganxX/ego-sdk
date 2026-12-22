@@ -7,11 +7,13 @@ from __future__ import annotations
 import argparse
 import os
 
+from kb_core import extras
+from kb_core import logs
 from kb_core.concepts import HYSTERESIS as CONCEPT_HYSTERESIS
 from kb_core.consolidate import (CONCEPT_HOLD_DAYS, CONCEPT_REVIVE_DAYS, CONCEPT_STRIKES,
                                  RELABEL_OVERLAP, build_consolidation_clients, env_flag,
                                  run_once)
-from kb_core.engine import Engine
+from kb_core.engine import start_schema, open_or_exit
 from kb_core.lobes import HYSTERESIS, MIN_COHESION, RECLUSTER_DRIFT, REVIVE_DAYS
 
 
@@ -57,6 +59,7 @@ def _print_lobe_preview(r: dict) -> None:
 
 
 def main() -> None:
+    logs.configure_entry_point()
     env = os.environ
     p = argparse.ArgumentParser(
         description="Discover + label concept communities over the KB. "
@@ -185,12 +188,18 @@ def main() -> None:
                    help="judge and label every unlocked community on this pass, "
                         "whatever its overlap (held clusters included)")
     args = p.parse_args()
+    if not args.list:
+        # Before a database is opened: without the clustering packages there is no pass
+        # to run. --list runs none: it reads the stored layer, in any install.
+        extras.require_or_exit("graph", "kb-consolidate")
     hub_share = args.hub_share if args.hub_share > 0 else None
     min_lift = args.min_coherence_lift if args.min_coherence_lift > 0 else None
 
-    engine = Engine.open(dsn=env["KB_DATABASE_URL"], env=env)
+    # No URL is passed: the engine takes KB_DATABASE_URL, or the `[database] url` of the
+    # kb.toml KB_CONFIG names, and raises KeyError naming the variable that is not set.
+    engine = open_or_exit("kb-consolidate", env=env)
     try:
-        engine.migrate()
+        start_schema(engine, "kb-consolidate")
         kb = engine.kb
 
         if args.list:

@@ -1,0 +1,4 @@
+policy: shipped defaults (no policy.toml)
+[kb] embedding: this database's vectors were made by openai-compatible:example-other-embed (1024 dimensions) and the configured embedder is local:example-embed (1024 dimensions). Changing the embedder of a populated database is not supported: restore the previous setting or start a new database.
+Traceback (most recent call last):
+kb_core.ingest.inference.EmbeddingIdentityMismatch: this database's vectors were made by openai-compatible:example-other-embed (1024 dimensions) and the configured embedder is local:example-embed (1024 dimensions). Changing the embedder of a populated database is not supported: restore the previous setting or start a new database.

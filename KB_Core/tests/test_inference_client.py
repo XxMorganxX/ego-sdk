@@ -350,3 +350,57 @@ def test_503_over_a_real_socket_carries_the_retry_after():
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+def test_the_factory_never_builds_the_openai_compatible_provider_from_its_name(monkeypatch):
+    """The factory is handed a provider's name and no routing block, and the endpoint's
+    address and key are in the block. Asked for it by name it says who does build one, and
+    it never falls through to the local client, which would send the completion to the
+    local server under a remote provider's name."""
+    import pytest
+
+    from kb_core.ingest import inference
+    from kb_core.ingest.inference import InferenceError, build_inference_client
+
+    monkeypatch.setattr(inference, "HTTPInferenceClient",
+                        lambda *a, **k: pytest.fail("the local client was built"))
+    for env in ({}, {"KB_INFERENCE_URL": "http://127.0.0.1:9", "KB_LLM_API_KEY": "fake-key"}):
+        for extra in ({}, {"model": "example-chat"}, {"task": "doc_kind", "timeout": 30.0}):
+            with pytest.raises(InferenceError) as refused:
+                build_inference_client(env, provider="openai-compatible", **extra)
+            said = str(refused.value)
+            assert "[provider.openai-compatible]" in said
+            assert "InferenceRouter" in said and "build_completion_client" in said
+            assert "build_embedding_client" in said
+            assert "fake-key" not in said and "127.0.0.1" not in said
+
+
+def test_a_routed_completion_for_the_endpoint_is_built_by_the_router_not_the_factory(
+        tmp_path, monkeypatch):
+    """The router builds the client for a task routed to the endpoint from the block,
+    and every other provider still goes through the factory."""
+    from kb_core import inference_routing as R
+    from kb_core.ingest.openai_completion import OpenAICompatibleCompletionClient
+
+    asked: list = []
+    real = R.build_inference_client
+
+    def recording(env, **kwargs):
+        asked.append(kwargs["provider"])
+        return real(env, **kwargs)
+
+    monkeypatch.setattr(R, "build_inference_client", recording)
+    path = tmp_path / "inference.toml"
+    path.write_text(
+        '[provider.openai-compatible]\nurl = "https://llm.example.com/v1"\n'
+        'completion_model = "example-chat"\n'
+        + "".join(f'[task.{name}]\nprovider = '
+                  f'"{"openai-compatible" if name == "doc_kind" else "local"}"\n'
+                  for name in R.TASKS), encoding="utf-8")
+    router = R.InferenceRouter({}, path=str(path))
+    client = router.client_for("doc_kind")
+    assert isinstance(client, OpenAICompatibleCompletionClient)
+    assert (client.provider, client.model) == ("openai-compatible", "example-chat")
+    assert asked == []
+    assert isinstance(router.client_for("merge_judge"), HTTPInferenceClient)
+    assert asked == ["local"]

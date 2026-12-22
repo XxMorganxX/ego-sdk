@@ -4,23 +4,26 @@ its own schedule, sharing only the KnowledgeBase and the LLM enricher logic.
 """
 
 import contextlib
+import logging
 import os
 import sys
 import time
-import traceback
 from uuid import UUID
 
 import psycopg
 
+from kb_core import logs
 from kb_core.analysis.reanalysis import RECRAWL_PASS_FOR_REASON, ReanalysisWorker
 from kb_core.db import connect
 from kb_core.domain import AGENT_SOURCE
-from kb_core.engine import Engine, require_llm_passes
+from kb_core.engine import Engine, open_or_exit, require_llm_passes, start_schema
 from kb_core.ingest.embedding import build_embedding_enricher
 from kb_core.inference_routing import InferenceRouter
 from kb_core.ingest.inference import LOCAL_INFERENCE_URL, HTTPInferenceClient
 from kb_core.ingest.llm import LLMEnricher, clients_for_passes, load_passes, passes_for_phase
 from kb_core.tenancy import daemon_policy
+
+_log = logging.getLogger("kb_core.analysis.daemon")
 
 # The manual re-crawl wake channel: the dashboard emits NOTIFY here (payload = a node id)
 # so a "Re-crawl" button press is serviced now instead of waiting for the next timer tick.
@@ -62,17 +65,18 @@ def _recrawl_target(worker: ReanalysisWorker, payload: str) -> None:
     try:
         done = worker.run_node(UUID(nid))
     except ValueError:
-        print(f"[reanalyzed] ignoring malformed re-crawl request: {payload!r}", flush=True)
+        _log.warning(f"[reanalyzed] ignoring malformed re-crawl request: {payload!r}")
         return
-    print(f"[reanalyzed] manual re-crawl {nid}: {done} node(s)", flush=True)
+    _log.info(f"[reanalyzed] manual re-crawl {nid}: {done} node(s)")
 
 
 def main() -> None:
+    logs.configure_entry_point()
     env = os.environ
     policy = daemon_policy(env)          # tenant mode: the registry's, never ./policy.toml
-    engine = Engine.open(policy=policy, env=env)
+    engine = open_or_exit("reanalyzed", policy=policy, env=env)
     require_llm_passes(engine, "reanalyzed")     # before anything is migrated or written
-    engine.migrate()
+    start_schema(engine, "reanalyzed")
     kb, pool = engine.kb, engine.pool
     # From here on, the environment as the engine's config sees it: the same mapping
     # unless a kb.toml relocates a default file or switches embedding off.
@@ -84,20 +88,19 @@ def main() -> None:
     if "--adopt-only" in sys.argv:
         adopted = kb.adopt_vocabulary_cursors(
             class_hash=kb.active_class_hash(), kind_hash=kb.doc_kind_vocab_hash())
-        print(f"[reanalyzed] cursor adoption complete: {adopted} node(s)", flush=True)
+        _log.info(f"[reanalyzed] cursor adoption complete: {adopted} node(s)")
         return
 
     # Rendered with the KnowledgeBase's own preferences, as the ingest daemon's are.
     passes = passes_for_phase(load_passes(env, kb.policy, kb.preferences), "recrawl")
     if not passes:
-        print("[reanalyzed] no 'recrawl' passes configured (enrichment.toml); nothing to do",
-              flush=True)
+        _log.info("[reanalyzed] no 'recrawl' passes configured (enrichment.toml); nothing to do")
         return
     validate_recrawl_passes(passes)
 
     router = InferenceRouter(env, pool=pool)
     clients_by_pass = clients_for_passes(router, passes)
-    print(f"[reanalyzed] inference routing: {router.describe()}", flush=True)
+    _log.info(f"[reanalyzed] inference routing: {router.describe()}")
     url = env.get("KB_INFERENCE_URL", LOCAL_INFERENCE_URL)
     probed: "set[int]" = set()
     for c in clients_by_pass.values():
@@ -105,11 +108,10 @@ def main() -> None:
             probed.add(id(c))
             try:
                 h = c.health()
-                print(f"[reanalyzed] KB_Inference {url}: ollama={h.get('ollama')} "
-                      f"model_available={h.get('model_available')}", flush=True)
+                _log.info(f"[reanalyzed] KB_Inference {url}: ollama={h.get('ollama')} "
+                          f"model_available={h.get('model_available')}")
             except Exception as exc:
-                print(f"[reanalyzed] WARNING: KB_Inference unreachable at {url}: {exc}",
-                      flush=True)
+                _log.warning(f"[reanalyzed] WARNING: KB_Inference unreachable at {url}: {exc}")
 
     sources = reanalysis_sources(engine)
     batch = int(env.get("KB_REANALYZE_BATCH", "10"))
@@ -118,7 +120,7 @@ def main() -> None:
                              clients_by_pass=clients_by_pass)]
     embedder = build_embedding_enricher(env, kb)
     if embedder is not None:
-        print("[reanalyzed] embedding enrichment (recrawl): enabled", flush=True)
+        _log.info("[reanalyzed] embedding enrichment (recrawl): enabled")
         enrichers.append(embedder)
     # The recrawl lane's pause gate, same shape as the ingest enrich lane: the remote
     # providers its passes ride (local has no quota and is never gated), and the embed
@@ -132,17 +134,16 @@ def main() -> None:
     if "--backfill" in sys.argv:
         with pool.connection() as conn:
             before = conn.execute("SELECT now() AS now").fetchone()["now"]
-        print(f"[reanalyzed] backfill: analyzing all existing nodes in {sources} …", flush=True)
+        _log.info(f"[reanalyzed] backfill: analyzing all existing nodes in {sources} …")
         total = worker.backfill(
-            before, on_progress=lambda t: print(f"[reanalyzed] backfill: {t} analyzed…",
-                                                flush=True))
-        print(f"[reanalyzed] backfill complete: {total} node(s)", flush=True)
+            before, on_progress=lambda t: _log.info(f"[reanalyzed] backfill: {t} analyzed…"))
+        _log.info(f"[reanalyzed] backfill complete: {total} node(s)")
         return
 
     period = float(env.get("KB_REANALYZE_PERIOD", "600"))
     dsn = engine.dsn
-    print(f"[reanalyzed] up — sources={sources} batch={batch} "
-          f"period={period:g}s passes={[p.name for p in passes]}", flush=True)
+    _log.info(f"[reanalyzed] up — sources={sources} batch={batch} "
+              f"period={period:g}s passes={[p.name for p in passes]}")
 
     listen = None
     cursors_adopted = False
@@ -156,15 +157,13 @@ def main() -> None:
                 except Exception as exc:
                     # Never enter the crawl with legacy NULL cursors: that would turn a
                     # transient hash/DB failure into the full corpus sweep adoption prevents.
-                    print(f"[reanalyzed] cursor adoption failed; tick skipped: {exc}",
-                          flush=True)
-                    traceback.print_exc()
+                    _log.warning(f"[reanalyzed] cursor adoption failed; tick skipped: {exc}",
+                                 exc_info=True)
                     time.sleep(max(1.0, period))
                     continue
                 cursors_adopted = True
                 if adopted:
-                    print(f"[reanalyzed] adopted current vocabulary for {adopted} node(s)",
-                          flush=True)
+                    _log.info(f"[reanalyzed] adopted current vocabulary for {adopted} node(s)")
 
             # Open a dedicated LISTEN connection on the first pass and after any drop, so a
             # manual wake is never silently lost for longer than one period.
@@ -175,8 +174,8 @@ def main() -> None:
                 listen.execute(f"LISTEN {_WAKE_CHANNEL}")
 
             n = worker.run()
-            print(f"[reanalyzed] re-analyzed {n} node(s), "
-                  f"{getattr(worker, 'last_changed', 0)} changed", flush=True)
+            _log.info(f"[reanalyzed] re-analyzed {n} node(s), "
+                      f"{getattr(worker, 'last_changed', 0)} changed")
 
             # Idle up to `period`, but wake early to service any manual re-crawl requests
             # (NOTIFY kb_reanalyze, '<node id>') that arrive in the meantime.
@@ -184,13 +183,13 @@ def main() -> None:
                 for note in listen.notifies(timeout=period):
                     _recrawl_target(worker, note.payload)
             except psycopg.OperationalError as exc:
-                print(f"[reanalyzed] wake channel dropped: {exc}; reconnecting", flush=True)
+                _log.warning(f"[reanalyzed] wake channel dropped: {exc}; reconnecting")
                 with contextlib.suppress(Exception):
                     listen.close()
                 listen = None
                 time.sleep(1.0)
     except KeyboardInterrupt:
-        print("[reanalyzed] shutting down", flush=True)
+        _log.info("[reanalyzed] shutting down")
     finally:
         if listen is not None:
             with contextlib.suppress(Exception):

@@ -53,8 +53,9 @@ class SchemaRefusal(RuntimeError):
     """Why the engine will not start in this database, with the fix.
 
     `kind` is one of "extension-missing", "legacy-install", "two-installs",
-    "install-elsewhere", "host-relations", "schema-usage", "schema-missing" and
-    "path-not-set"; `fix` is the SQL to run or the setting to change.
+    "install-elsewhere", "host-relations", "schema-usage", "schema-missing",
+    "path-not-set" and "migrations-pending" (the subclass `MigrationsPending`); `fix` is
+    the SQL to run, the setting to change or the command to run.
     The message is the problem, a newline, then the fix: complete guidance for the operator
     whose daemon just stopped with it. It never carries a credential or the DSN.
 
@@ -71,6 +72,34 @@ class SchemaRefusal(RuntimeError):
 
     def __str__(self) -> str:
         return f"{self.problem}\n{self.fix}"
+
+
+class MigrationsPending(SchemaRefusal):
+    """The engine's tables lack migrations and this install applies them by hand
+    (`[database] migrate = "manual"`), so the process that found it did not start.
+
+    `pending` is every missing version, in the order `migrate` would apply them, and
+    `schema` is the schema the engine keeps its tables in. Unlike the other refusals the
+    message is one line, the problem and then the command to run: it is what a daemon
+    prints as it stops, once per restart. It never carries a credential or the DSN."""
+
+    def __init__(self, pending: Sequence[str], schema: str) -> None:
+        versions = tuple(pending)
+        count = (f"{len(versions)} migration" if len(versions) == 1
+                 else f"{len(versions)} migrations")
+        super().__init__(
+            "migrations-pending",
+            f'[database] migrate is "manual" and the engine\'s tables in schema '
+            f'"{schema}" lack {count}: {", ".join(versions)}; nothing was applied',
+            "run kb migrate")
+        # What a pickle round trip rebuilds the exception from: this class's own
+        # arguments, not the three the base class was given.
+        self.args = (versions, schema)
+        self.pending = versions
+        self.schema = schema
+
+    def __str__(self) -> str:
+        return f"{self.problem}; {self.fix}"
 
 
 def extension_schemas(conn: psycopg.Connection) -> dict[str, str]:
@@ -710,6 +739,61 @@ def applied_versions(conn: psycopg.Connection, schema: str = PUBLIC_SCHEMA) -> s
     return _applied_versions(conn, schema)
 
 
+def _refuse_install_elsewhere(conn: psycopg.Connection, schema: str) -> None:
+    """Raise `SchemaRefusal("install-elsewhere")` when another schema of this database
+    holds an engine install. For a database in which `schema` does not record the first
+    migration: `migrate` looks before it builds anything, `pending_migrations` before it
+    reports every migration as missing. The fix differs with how the process was started:
+    a boot in `public` named no config, any other names a different schema."""
+    if schema == PUBLIC_SCHEMA:
+        elsewhere = _install_in_another_schema(conn)
+        if elsewhere is not None:
+            raise SchemaRefusal(
+                "install-elsewhere",
+                f'This database already holds an engine install in schema '
+                f'"{elsewhere}" (its schema_migrations records {FIRST_MIGRATION}), '
+                f'and this process was started as an install in "public": migrating '
+                f'would build a second, empty engine beside it.',
+                f'Start this process with KB_CONFIG naming the kb.toml whose '
+                f'[database] schema is "{elsewhere}".')
+    else:
+        elsewhere = _install_in_another_schema(conn, exclude=schema)
+        if elsewhere is not None:
+            raise SchemaRefusal(
+                "install-elsewhere",
+                f'This database already holds an engine install in schema '
+                f'"{elsewhere}" (its schema_migrations records {FIRST_MIGRATION}), '
+                f'and this process was configured for schema "{schema}": migrating '
+                f'would build a second, empty engine beside it.',
+                f'Set schema = "{elsewhere}" under [database] in kb.toml; the engine '
+                f'never moves or copies an install.')
+
+
+def pending_migrations(conn: psycopg.Connection, *,
+                       schema: str = PUBLIC_SCHEMA) -> list[str]:
+    """The migrations the engine in `schema` has not recorded, in the order `migrate`
+    would apply them; empty when it is current. Every `*.sql` file of `MIGRATIONS_DIR`
+    whose stem is not an applied version.
+
+    It reads the catalog and the engine's own version table and writes nothing: no lock,
+    no schema, no extension. For a schema other than `public`, `conn` should be one the
+    engine opened or checked; nothing here depends on its search path.
+
+    A version the table records and no file carries (a newer engine applied it) is
+    ignored, as `migrate` ignores it.
+
+    When the schema does not record the first migration, the look `migrate` makes for an
+    engine install in another schema is made first, and the same
+    `SchemaRefusal("install-elsewhere")` is raised: a process that was started without
+    the config naming that schema is told so, and is never told that the database lacks
+    every migration."""
+    applied = _applied_versions(conn, schema)
+    if FIRST_MIGRATION not in applied:
+        _refuse_install_elsewhere(conn, schema)
+    return [path.stem for path in sorted(MIGRATIONS_DIR.glob("*.sql"))
+            if path.stem not in applied]
+
+
 _MIGRATE_LOCK = "kb_core_migrate"     # advisory-lock key (hashtext) for migrate()
 
 
@@ -779,28 +863,7 @@ def migrate(conn: psycopg.Connection, *, schema: str = PUBLIC_SCHEMA,
         # no empty schema behind.
         applied = _applied_versions(conn, schema)
         if FIRST_MIGRATION not in applied:
-            if schema == PUBLIC_SCHEMA:
-                elsewhere = _install_in_another_schema(conn)
-                if elsewhere is not None:
-                    raise SchemaRefusal(
-                        "install-elsewhere",
-                        f'This database already holds an engine install in schema '
-                        f'"{elsewhere}" (its schema_migrations records {FIRST_MIGRATION}), '
-                        f'and this process was started as an install in "public": migrating '
-                        f'would build a second, empty engine beside it.',
-                        f'Start this process with KB_CONFIG naming the kb.toml whose '
-                        f'[database] schema is "{elsewhere}".')
-            else:
-                elsewhere = _install_in_another_schema(conn, exclude=schema)
-                if elsewhere is not None:
-                    raise SchemaRefusal(
-                        "install-elsewhere",
-                        f'This database already holds an engine install in schema '
-                        f'"{elsewhere}" (its schema_migrations records {FIRST_MIGRATION}), '
-                        f'and this process was configured for schema "{schema}": migrating '
-                        f'would build a second, empty engine beside it.',
-                        f'Set schema = "{elsewhere}" under [database] in kb.toml; the engine '
-                        f'never moves or copies an install.')
+            _refuse_install_elsewhere(conn, schema)
         if schema != PUBLIC_SCHEMA:
             ensure_schema(conn, schema)
         ensure_extensions(conn, schema=schema, mode=mode)

@@ -5,19 +5,60 @@ license = "Apache-2.0"
 authors = [{ name = "The ego-OS Authors" }]
 description = "Hierarchical knowledge-base engine: storage, ingestion, enrichment, migrations, and the dashboard API"
 requires-python = ">=3.11"
-dependencies = [
-    "psycopg[binary]>=3.1",
-    "psycopg-pool>=3.2",
-    "python-frontmatter>=1.1",
-    "fastapi>=0.110",
-    "uvicorn[standard]>=0.29",
-    "anthropic>=0.40",
-    "igraph>=0.11",
-    "leidenalg>=0.10",
-    "html2text>=2024.2",
-    "pyjwt[crypto]>=2.8",
-    "pydantic>=2.10.4",
+# The Python versions a CI pass runs the suites on (scripts/ci/python.sh and
+# scripts/ci/python-compat.sh). A test holds this list to those passes.
+classifiers = [
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
 ]
+dependencies = [
+    # Each upper bound, here and in the extras below, excludes the first major release that
+    # no pass of scripts/ci/python-compat.sh has run, and moves up when a pass has run it.
+    # pyjwt has none here: a test reads its line as written, and ego-os-mcp caps it below 3
+    # for every install with the server.
+    # 3.2.1 is the first release the engine runs on: the daemons wait with
+    # Connection.notifies(timeout=...), which 3.2 added, and 3.2.0 cannot be installed
+    # with the binary extra.
+    "psycopg[binary]>=3.2.1,<4",
+    "psycopg-pool>=3.2,<4",
+    "python-frontmatter>=1.1,<2",
+    # On 2026-12-19 the lowest pass (Python 3.11) ran anthropic 0.40.0, fastapi 0.110.0
+    # and starlette 0.36.3, and the highest pass (Python 3.14) ran anthropic 2.23.0,
+    # fastapi 0.168.3 and starlette 1.11.2.
+    "anthropic>=0.40,<3",
+    "pyjwt[crypto]>=2.8",
+    "pydantic>=2.10.4,<3",
+]
+
+# What an install adds by naming an extra. Without one the engine is headless: it stores,
+# ingests, enriches and searches, and every module still imports. A command that needs a
+# missing extra stops with one line that names it (kb_core.extras, which a test holds
+# equal to these two lists).
+[project.optional-dependencies]
+# Concept and lobe clustering: kb-consolidate and kb-mcp-consolidated.
+graph = [
+    "igraph>=0.11,<2",
+    # The concept and lobe partitions are pinned by digest in the suite, and 0.12 is the
+    # first release that reproduces them. It needs igraph 1.0 or newer.
+    "leidenalg>=0.12,<1",
+]
+# Everything that listens on HTTP: the push receiver of kb-mcp-ingestd, kb-dashboard-api
+# and kb-agent-gateway.
+server = [
+    # The caps are explained at the top of dependencies. Starlette arrives with FastAPI; it
+    # is named here because the receiver, the agent gateway and the dashboard API import it
+    # themselves, so the engine states the range it is tested with.
+    "fastapi>=0.110,<1",
+    "starlette>=0.36.3,<2",
+    "uvicorn[standard]>=0.29,<1",
+]
+# OpenTelemetry spans and metrics, switched on by [telemetry] enabled = true. The API
+# only: the engine reports to whatever tracer and meter providers the host set up, and the
+# SDK and its exporters are the host's choice. 1.45.0 is the lowest release tested.
+telemetry = ["opentelemetry-api>=1.45,<2"]
 
 [project.urls]
 Homepage = "https://github.com/XxMorganxX/ego-sdk"
@@ -59,6 +100,14 @@ dev = [
     "pytest-cov>=5.0",
     # The packaged-defaults test builds the wheel in-process: no build isolation, no network.
     "hatchling>=1.24",
+    # This package's own extras, so that a checkout's environment holds everything the
+    # suite exercises: clustering, the receiver, the gateway, the dashboard API and
+    # telemetry.
+    "ego-os-core[graph,server,telemetry]",
+    # The telemetry tests record spans and metrics in memory with the SDK. A host brings
+    # its own; the engine never imports it. Same bounds as the API, so the lowest pass
+    # tests the API's lower bound.
+    "opentelemetry-sdk>=1.45,<2",
 ]
 # The built-in connectors (a Markdown notes folder, pushed vault notes, git-backed
 # identity) live in a package of their own that depends on this one, so the engine cannot

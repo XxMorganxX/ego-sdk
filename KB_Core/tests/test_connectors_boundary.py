@@ -10,6 +10,7 @@ metadata free of them while a checkout still installs them.
 """
 import ast
 import importlib
+import re
 import sys
 import tomllib
 from pathlib import Path
@@ -203,7 +204,10 @@ def test_core_metadata_never_requires_connectors_but_a_default_sync_installs_the
 @pytest.mark.parametrize("package", ["KB_MCP", "KB_Agent"])
 def test_mcp_and_agent_depend_on_connectors(package):
     project = _project(package)
-    assert "ego-os-connectors" in project["project"]["dependencies"]
+    # By name: one of the two pins the version it is released with, the other does not.
+    names = {re.split(r"[<>=!~ ;\[]", dependency, maxsplit=1)[0]
+             for dependency in project["project"]["dependencies"]}
+    assert "ego-os-connectors" in names
     assert project["tool"]["uv"]["sources"]["ego-os-connectors"] == PATH_SOURCE
 
 

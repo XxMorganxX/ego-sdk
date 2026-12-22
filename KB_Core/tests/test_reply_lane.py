@@ -456,7 +456,7 @@ def _due(kb, pool, ext):
     return n
 
 
-def test_reanalysis_runs_the_other_enrichers_and_records_the_attempt(kb, pool, capsys):
+def test_reanalysis_runs_the_other_enrichers_and_records_the_attempt(kb, pool, never_logged):
     class_hash = kb.active_class_hash()
     n = _due(kb, pool, "ra1")
     counts = _Counts()
@@ -466,10 +466,13 @@ def test_reanalysis_runs_the_other_enrichers_and_records_the_attempt(kb, pool, c
     assert row["attempted_class_hash"] == class_hash
     assert row["last_gate_analyzed_at"] is not None
     assert row["enrichment_status"] == "done"
-    out = capsys.readouterr()
-    assert (f"[reanalyzed] bad reply for {n.id}: extract_entities on claude-cli:m1: "
-            "entities: expected a list") in out.out
-    assert "Traceback" not in out.out + out.err
+    # A bad reply is one line with no traceback: no record carries one, in its message or
+    # as its exception.
+    records = never_logged("Traceback")
+    assert [(r.levelname, r.getMessage()) for r in records
+            if r.name == "kb_core.analysis.reanalysis"] == [
+        ("WARNING", f"[reanalyzed] bad reply for {n.id}: extract_entities on claude-cli:m1: "
+                    "entities: expected a list")]
 
 
 def test_reanalysis_stops_its_batch_when_the_brake_trips(kb, pool):

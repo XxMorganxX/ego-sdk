@@ -22,23 +22,27 @@ import hmac
 import re
 import secrets
 import time
-from collections import OrderedDict
-from collections.abc import Hashable, Mapping
+from collections.abc import Mapping
 from dataclasses import dataclass
 
+# The header names, the skew window and the replay cache are the push receiver's too, so
+# they are defined once, on its side, and stay importable from here. The receiver's own
+# `sign` and `signed_headers` are a different scheme and are never imported into this
+# module, where they would replace the gateway's.
+from kb_core.ingest.signing import HDR_SIG as HDR_SIG
+from kb_core.ingest.signing import HDR_TS as HDR_TS
+from kb_core.ingest.signing import MAX_SKEW_S as MAX_SKEW_S
+from kb_core.ingest.signing import REPLAY_CACHE_MAX as REPLAY_CACHE_MAX
+from kb_core.ingest.signing import ReplayCache as ReplayCache
 from kb_core.tenants import Registry, Tenant
 
-MAX_SKEW_S = 300
 HDR_TENANT = "x-kb-tenant"
-HDR_TS = "x-kb-timestamp"
 HDR_NONCE = "x-kb-nonce"
-HDR_SIG = "x-kb-signature"
 HDR_VERSION = "x-kb-agent-version"
 HDR_AGENT_ID = "x-kb-agent-id"
 
 _NONCE_RE = re.compile(r"[0-9A-Za-z_-]{16,128}")
 _SIG_RE = re.compile(r"[0-9a-f]{64}")
-REPLAY_CACHE_MAX = 100_000            # per tenant at the gateway; whole receiver at /ingest
 
 
 class GatewayAuthError(Exception):
@@ -69,37 +73,6 @@ def signed_headers(secret: str, tenant: str, method: str, path: str, body: bytes
     return {"X-KB-Tenant": tenant, "X-KB-Timestamp": ts_s, "X-KB-Nonce": nonce,
             "X-KB-Signature": sign(secret, ts_s, nonce, method, path, query, body),
             "X-KB-Agent-Version": version, "Content-Type": "application/json"}
-
-
-class ReplayCache:
-    """Keys (nonces, signatures) accepted within the skew window. An entry expires once its
-    timestamp falls outside the window, after which the skew check refuses the request
-    anyway. Bounded: past `max_entries` the oldest entries are dropped, which needs more than
-    `max_entries` authenticated requests inside one window."""
-
-    def __init__(self, max_entries: int = REPLAY_CACHE_MAX) -> None:
-        self._seen: OrderedDict[Hashable, float] = OrderedDict()
-        self._max = max_entries
-
-    def __len__(self) -> int:
-        return len(self._seen)
-
-    def seen(self, key: Hashable, now: float) -> bool:
-        while self._seen:
-            oldest, expires = next(iter(self._seen.items()))
-            if expires >= now:
-                break
-            del self._seen[oldest]
-        return key in self._seen
-
-    def add(self, key: Hashable, ts: int) -> None:
-        self._seen[key] = ts + MAX_SKEW_S
-        while len(self._seen) > self._max:
-            self._seen.popitem(last=False)
-
-    def discard(self, key: Hashable) -> None:
-        """Release a reservation whose request was not accepted after all."""
-        self._seen.pop(key, None)
 
 
 @dataclass(frozen=True)

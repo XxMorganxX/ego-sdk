@@ -1,0 +1,1 @@
+usage: python -m kb_core.tenants dsn|env <slug>

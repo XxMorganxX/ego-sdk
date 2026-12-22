@@ -41,7 +41,8 @@ def test_steps_content_and_order():
     # Every step is one scripts/ci/<job>.sh — the same script the ci.yml job of
     # that name runs (tests/test_publish_ci_scripts.py pins the other side).
     labels = [label for label, _rel_cwd, _argv in verify.STEPS]
-    assert labels == ["gitleaks", "lint", "python", "kb-inference", "evals-tests", "frontend"]
+    assert labels == ["gitleaks", "lint", "typecheck", "python", "python-compat",
+                      "kb-inference", "evals-tests", "frontend"]
     for label, rel_cwd, argv in verify.STEPS:
         assert rel_cwd == "." and argv == ["bash", f"scripts/ci/{label}.sh"]
 

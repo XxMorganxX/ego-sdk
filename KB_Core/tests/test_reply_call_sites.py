@@ -28,6 +28,21 @@ CALL_NAMES = {"meaning_gate", "denoise_instances", "merge_judge", "describe_enti
               "concept_label", "lobe_label", "curate_parse"}
 
 
+# A router that is given no database and no sink, with why nothing is recorded there.
+ROUTERS_THAT_RECORD_NOTHING = {
+    "src/kb_core/embed_backfill.py":
+        "reads the embedder's config for its key; builds no client and makes no call",
+}
+# A client built by a factory outside the router, with why its calls are not recorded.
+CLIENTS_BUILT_OUTSIDE_THE_ROUTER = {
+    "src/kb_core/inference_probe.py":
+        "the start-up probe: one embedding of a fixed word, before any database is open",
+}
+CLIENT_FACTORIES = {"build_inference_client", "build_completion_client",
+                    "build_embedding_client"}
+ROUTER_MODULE = "src/kb_core/inference_routing.py"
+
+
 def _files():
     for tree in TREES:
         yield from sorted(tree.rglob("*.py"))
@@ -106,3 +121,44 @@ def test_the_twelve_calls_have_distinct_names():
     assert literals == CALL_NAMES
     # The five enrichment passes are watched under their own pass names.
     assert pass_name
+
+
+def _calls_to(tree: ast.AST, names: set):
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call):
+            func = node.func
+            name = func.id if isinstance(func, ast.Name) else (
+                func.attr if isinstance(func, ast.Attribute) else None)
+            if name in names:
+                yield node
+
+
+def test_every_router_is_told_where_to_record_its_calls():
+    """Token counts are recorded by the clients a router builds, in the database the
+    router was given (`pool=`) or through the sink it was given (`usage=`). A router built
+    with neither records nothing, silently, so each one is either given one or named
+    above with the reason."""
+    silent: dict = {}
+    for path in _files():
+        rel = path.relative_to(ROOT).as_posix()
+        tree = ast.parse(path.read_text(), filename=str(path))
+        for node in _calls_to(tree, {"InferenceRouter"}):
+            if not {k.arg for k in node.keywords} & {"pool", "usage"}:
+                silent[rel] = silent.get(rel, 0) + 1
+    assert set(silent) == set(ROUTERS_THAT_RECORD_NOTHING), silent
+    assert all(count == 1 for count in silent.values()), silent
+
+
+def test_no_client_is_built_outside_the_router_except_the_probe():
+    """A client built by a factory directly has no sink: its calls would go uncounted and
+    no ceiling would ever see them. Only the router calls the factories, and the start-up
+    probe, which is named above."""
+    outside: dict = {}
+    for path in _files():
+        rel = path.relative_to(ROOT).as_posix()
+        if rel == ROUTER_MODULE:
+            continue
+        tree = ast.parse(path.read_text(), filename=str(path))
+        for node in _calls_to(tree, CLIENT_FACTORIES):
+            outside[rel] = outside.get(rel, 0) + 1
+    assert set(outside) == set(CLIENTS_BUILT_OUTSIDE_THE_ROUTER), outside

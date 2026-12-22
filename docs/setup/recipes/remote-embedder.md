@@ -30,16 +30,50 @@ applies. The request carries the model's name and the texts and, when you config
 the key. It goes to the address in `url` and nowhere else: a redirect to another address
 is not followed.
 
-This is separate from the enrichment providers. An install can keep every enrichment task
-local and embed remotely, or the other way round.
+This is separate from where the enrichment tasks go. An install can keep every enrichment
+task where it is and embed remotely, or the other way round. The same endpoint can also
+serve the enrichment tasks, from the same block and with the same key:
+[The same endpoint for the LLM passes](#the-same-endpoint-for-the-llm-passes).
 
 The embedding switch (`[embedding] enabled = false` in `kb.toml`, `KB_EMBED_ENABLED=0`)
-is not a way to keep text from the provider. It stops the first item in the list above,
-note vectors, and nothing else: entities, concepts and search queries are embedded
-whatever it says, so with a remote embedder their text is still sent, and those processes
-still need the key.
+turns the embedder off altogether: with it off the install has no embedder, nothing in
+the list above is embedded, no text is sent to the endpoint to be embedded, and no
+process asks for its key. The one exception is `kb-embed-backfill`, which is run to embed
+and does so whatever the switch says: see [After a refusal](#after-a-refusal) for what
+each form of it sends.
 
 ## 1. Configure it
+
+**With the `kb` command.** A new install of the package has all of this section written
+for it:
+
+```bash
+kb init --embed openai-compatible --url https://example.com/v1 \
+  --key-env KB_EMBED_API_KEY --embed-model example-embed
+```
+
+That writes a `kb.toml` with `[embedding] enabled = true` and `[files] inference =
+"inference.toml"`, and beside it an `inference.toml` that holds the provider block below
+and routes `embed` to it. The key is named, never asked for: `--key-env` takes the name
+of the variable, and the command says when that variable is not set yet. When it is set
+(or the endpoint needs no key and `--key-env` is left out), `kb init` embeds one fixed
+text at the endpoint before it writes anything, and writes nothing if the endpoint
+rejects the request or the vector is not 1024 values wide. When it could not ask, it
+says that the width was not verified; `kb serve` verifies it at start in any case
+([A reply of the wrong width](#a-reply-of-the-wrong-width)). Add
+`--llm openai-compatible --llm-model example-chat` to send the LLM passes to the same
+endpoint with the same key. The rest of this section is what those files hold, for an
+install that writes them by hand.
+
+**By hand.** In an install that has a `kb.toml`, embedding has to be switched on there,
+because a `kb.toml` that leaves it out has no embedder, whatever the routing says:
+
+```toml
+[embedding]
+enabled = true
+```
+
+An install with no `kb.toml` embeds unless `KB_EMBED_ENABLED` turns it off.
 
 In the `inference.toml` the install uses (`KB_Core/inference.toml` unless `[files]
 inference` or `KB_INFERENCE_ROUTING` names another), change the existing `[task.embed]`
@@ -63,16 +97,17 @@ in the provider block.
 | Key | Default | Rule |
 |---|---|---|
 | `url` | required | The base address. The engine posts to `<url>/embeddings`. It must be an `http` or `https` address with a host, and takes no user name, password, query or fragment. |
-| `model` | required | The model's name, sent in every request and recorded as the embedder of the database. |
+| `model` | required | The embedding model's name, sent in every embedding request and recorded as the embedder of the database. |
 | `dimensions` | required | Must be `1024`, the width of every vector column. A model that cannot return 1024 values cannot be used. |
+| `completion_model` | none | The model of the completion tasks routed to this provider. Not used by the embedder: see [The same endpoint for the LLM passes](#the-same-endpoint-for-the-llm-passes). |
 | `api_key` | none | `{ env = "NAME" }`: the name of the environment variable that holds the key. Leave the line out for an endpoint that needs no key. |
 | `query_instruction` | `""` | A string that holds `{q}` where the query goes, wrapped around each search query before it is embedded (write a literal brace doubled). Empty, the bare query is embedded. Notes, entities and concepts are always embedded as they are. It is part of what the database records, so decide it before the first note is embedded. |
 | `confidence_strong`, `confidence_weak` | unset | This model's own thresholds for search confidence, set together or not at all: numbers above 0 and at most 1, the weak one not above the strong one. Unset, search reports its confidence as `uncalibrated` (see [Uncalibrated confidence](#uncalibrated-confidence)). |
 | `send_dimensions` | `true` | Whether each request carries `"dimensions": 1024`. Some models return 1024 values only when asked; some endpoints reject the field. Set `false` for those: the reply must still be 1024 values wide. |
 
 Any other key is refused at start as an unknown key, `timeout` and `concurrency` included.
-Three things are fixed: one request may take 60 seconds, carries at most 32 texts, and
-each text is clipped to 6000 characters.
+Three things are fixed for an embedding request: it may take 60 seconds, carries at most
+32 texts, and each text is clipped to 6000 characters.
 
 ## 2. Give every process the key
 
@@ -101,6 +136,74 @@ so on its error stream:
 ```
 [kb] embedding: recorded this database's embedder as openai-compatible:example-embed (1024 dimensions)
 ```
+
+## The same endpoint for the LLM passes
+
+The block is not for the embedder alone. An endpoint that also answers
+`POST <url>/chat/completions` can serve the enrichment tasks from the same block: one
+`url` and one key for everything the engine asks of a model. Add `completion_model` to
+the block and route the tasks to the provider. A complete routing file that sends
+everything to one endpoint:
+
+```toml
+[provider.openai-compatible]
+url              = "https://example.com/v1"
+api_key          = { env = "KB_LLM_API_KEY" }
+completion_model = "example-chat"
+model            = "example-embed"
+dimensions       = 1024
+
+[task.embed]
+provider = "openai-compatible"
+
+[task.entity_gate]
+provider = "openai-compatible"
+[task.discover_classes]
+provider = "openai-compatible"
+[task.classify_memory]
+provider = "openai-compatible"
+[task.extract_entities]
+provider = "openai-compatible"
+[task.doc_kind]
+provider = "openai-compatible"
+[task.describe_entity]
+provider = "openai-compatible"
+[task.merge_judge]
+provider = "openai-compatible"
+[task.meaning_gate]
+provider = "openai-compatible"
+[task.concept_label]
+provider = "openai-compatible"
+[task.curate_parse]
+provider = "openai-compatible"
+```
+
+- **What is sent.** Each completion is one `POST <url>/chat/completions` that carries the
+  model's name and two messages: the pass's system prompt, with the shape of the reply it
+  must give appended, and the user prompt, which holds note text. Nothing else is asked
+  of the endpoint, so any server that speaks the protocol will do. Note text leaves the
+  machine for every pass routed there, as it does for the embedder.
+- **The model.** `completion_model` serves every completion task routed to the provider.
+  A task may name another with a `model` line of its own; a completion task routed there
+  with neither is refused at start, by name. `[task.embed]` still takes no `model`: the
+  embedding model is the block's.
+- **Either kind alone.** With `[task.embed]` left on `local`, the block needs only `url`
+  and `completion_model` (and `api_key`, if the endpoint wants one); `model` and
+  `dimensions` are required only when `[task.embed]` routes to the provider.
+- **Limits.** A completion task routed there takes no `effort` and no `timeout`. One call
+  may take as long as `KB_INFERENCE_TIMEOUT` says, 300 seconds when it is unset. The
+  provider takes no `concurrency`: the engine does not cap its calls, and an endpoint
+  that answers 429 pauses the provider, as below.
+- **The key.** One `api_key` line serves both kinds, under whatever variable name you
+  give it; every process in step 2 needs that variable. A process started without it
+  stops, naming the variable, when it first needs the endpoint for a completion task;
+  with the passes on, `kb serve` refuses to start for it.
+- **The switch.** The LLM passes run only when they are on: in a `kb.toml`,
+  `[enrichment] llm_passes = true`. With the passes off, the completion routes are read
+  (a routing file names every task) and never used: nothing is sent, and no key is asked
+  for on their account.
+
+`KB_Core/inference.toml` carries the same file as a commented example.
 
 ## Chosen once per database
 
@@ -236,9 +339,12 @@ model; the two variables can be set by hand.
 An endpoint that cannot be reached, or that answers 503 or 429, pauses the provider for
 the time its `Retry-After` states (one minute when it states none, fifteen at most). A
 rejected key (401 or 403) pauses it for fifteen minutes: it is an outage of the provider,
-not a failure of each note. While the pause lasts:
+not a failure of each note. The pause is the provider's, so when the endpoint also serves
+completion tasks it holds both kinds, whichever call met the failure. While the pause
+lasts:
 
 - notes are still ingested, and wait for enrichment; nothing is marked failed;
+- an LLM pass routed to the endpoint waits the same way;
 - entity vectors and concept vectors wait for the next pass;
 - a search whose query cannot be embedded answers keyword-only.
 
@@ -257,6 +363,10 @@ counts as reachable. It reads the key from its own environment, as the processes
 2 do; run without the variable, its request carries no key, and an endpoint that requires
 one refuses it. The dashboard's `/healthz` never contacts the remote endpoint: that route
 is unauthenticated, and each call to it would spend a keyed request on the provider.
+`kb-healthcheck` asks for the embedder's sake: an endpoint that only serves completion
+tasks is not asked by it. `kb serve` asks at start whichever kind routes there, with the
+same request, and prints a warning when the endpoint does not answer or refuses the key;
+with the LLM passes off it asks only for the embedder.
 
 ## A reply of the wrong width
 
@@ -314,7 +424,8 @@ the database's record: a search never writes that record.
   before the search falls back to keyword-only. It replaces the 60-second limit for
   `kb-mcp` alone.
 - `kb-mcp` reads the routing file at start, as the daemons do. It stops on an invalid
-  file, and on a provider block whose key variable is not set.
+  file, and on a provider block whose key variable is not set. With the embedding switch
+  off it builds no embedder, embeds no query and does not ask for the key.
 - With a remote embedder `kb-mcp` needs no `KB_INFERENCE_URL`: the address is the `url`
   in the routing file.
 

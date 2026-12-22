@@ -13,6 +13,7 @@ actions, read-only workflows, bounded jobs, one script per job) run in every tre
 import os
 import re
 import subprocess
+import tomllib
 from pathlib import Path
 
 import pytest
@@ -27,7 +28,8 @@ CI_YML = WORKFLOWS / "ci.yml"
 CANDIDATE = WORKFLOWS / "publish-candidate.yml"
 
 # job id in ci.yml == script stem == verify step label
-JOBS = ["gitleaks", "lint", "python", "kb-inference", "evals-tests", "frontend"]
+JOBS = ["gitleaks", "lint", "typecheck", "python", "python-compat", "kb-inference",
+        "evals-tests", "frontend"]
 # The scripts this tree holds. In the mirrored tree they are pinned to JOBS by the
 # first test below; another tree may hold fewer, never one JOBS does not name.
 SCRIPTS = sorted(p.stem for p in CI_DIR.glob("*.sh"))
@@ -156,6 +158,396 @@ def test_evals_script_runs_each_tests_dir_on_its_own(tmp_path):
     assert len(ran) == len(dirs)
     for d in dirs:
         assert any(c.rstrip().endswith(d) or f" {d} " in c for c in ran), d
+
+
+# --- the type check of the example host -------------------------------------------
+
+TYPECHECK = CI_DIR / "typecheck.sh"
+# Only a tree without the mirror's manifest may lack the type check, and then only
+# together with its script. In the mirrored tree a missing script must fail.
+_has_typecheck = pytest.mark.skipif(
+    not MIRRORED and not TYPECHECK.is_file(),
+    reason="this tree has no example host and no script that type-checks it")
+# What mypy says about each file when everything is as it should be: the host and the
+# guides' first example pass, and each canary is rejected with the one error code the
+# script names for it.
+_MYPY_AS_IT_SHOULD_BE = {
+    "host.py": (0, "Success: no issues found in 1 source file"),
+    "first_sync.py": (0, "Success: no issues found in 1 source file"),
+    "unknown_name.py": (1, 'unknown_name.py:1: error: Module "ego_os" has no attribute '
+                           '"NotAName"  [attr-defined]'),
+    "wrong_return.py": (1, 'wrong_return.py:5: error: Incompatible return value type (got '
+                           '"list[str]", expected "int")  [return-value]'),
+}
+
+
+# The version the recording uv says the wheel build made: no real release's.
+_BUILT = "9.8.7"
+
+
+def _run_typecheck(tmp_path: Path, built: str = _BUILT,
+                   **answers) -> tuple[subprocess.CompletedProcess, list[str]]:
+    """Run the script with a uv that only records its calls and a uvx that answers as
+    mypy would, by the file it is asked to check. `answers` replaces what mypy says
+    about a file, keyed by the file's stem. Asked to run the wheel build, that uv prints
+    what the build prints: a wheel's path, then the version, `built`. Returns the run and
+    the recorded calls."""
+    bindir, log = _fake_bin(tmp_path)
+    (bindir / "uv").write_text(
+        f'#!/bin/sh\necho "uv $*" >> "{log}"\n'
+        f'if [ "$1" = run ] && [ -n "{built}" ]; then echo /somewhere/a.whl; echo "{built}"; fi\n'
+        'exit 0\n')
+    said = {**_MYPY_AS_IT_SHOULD_BE,
+            **{f"{stem}.py": answer for stem, answer in answers.items()}}
+    cases = "".join(f"  {name}) echo '{text}'; exit {status};;\n"
+                    for name, (status, text) in said.items())
+    (bindir / "uvx").write_text(
+        f'#!/bin/sh\necho "uvx $*" >> "{log}"\nfor last; do :; done\n'
+        f'case "$last" in\n{cases}esac\necho "unexpected file $last"; exit 2\n')
+    r = subprocess.run(["bash", str(TYPECHECK)], capture_output=True, text=True,
+                       env=_env(bindir), cwd=tmp_path)
+    return r, log.read_text().splitlines()
+
+
+@_has_typecheck
+def test_typecheck_script_pins_mypy_and_relaxes_nothing():
+    text = TYPECHECK.read_text(encoding="utf-8")
+    assert len(re.findall(r"^MYPY_VERSION=\d+\.\d+\.\d+$", text, re.MULTILINE)) == 1
+    assert 'uvx --from "mypy==${MYPY_VERSION}" mypy' in text
+    assert 'export UV_PYTHON="${UV_PYTHON:-3.13}"' in text
+    for relaxed in ("ignore-missing-imports", "follow-imports", "ignore_missing_imports",
+                    "MYPYPATH", "type: ignore"):
+        assert relaxed not in text, relaxed
+    config = (ROOT / "KB_SDK" / "examples" / "typed_host" / "mypy.ini").read_text(
+        encoding="utf-8")
+    settings = [line.strip() for line in config.splitlines()
+                if line.strip() and not line.lstrip().startswith("#")]
+    assert settings == ["[mypy]", "strict = True", "warn_unused_configs = True"]
+
+
+@_has_typecheck
+def test_typecheck_script_checks_the_host_against_an_environment_built_from_the_wheels(
+        tmp_path):
+    r, calls = _run_typecheck(tmp_path)
+    assert r.returncode == 0, r.stdout + r.stderr
+    uv = [c for c in calls if c.startswith("uv ")]
+    assert [c.split()[1] for c in uv] == ["sync", "run", "export", "venv", "pip"]
+    # A pyproject edited without re-locking must fail here too, not silently re-resolve.
+    assert all("--locked" in c and "--project KB_SDK" in c for c in uv[:3])
+    build = uv[1].split()
+    assert "KB_SDK/scripts/build_wheels.py" in build
+    work = Path(build[build.index("--out-dir") + 1]).parent
+    # The wheels, the environment and mypy's cache live in a directory of the script's
+    # own, outside the tree, and it is gone when the script ends.
+    assert ROOT not in work.parents and work != ROOT
+    assert not work.exists()
+    assert f"--constraint {work}/constraints.txt {work}/wheels/" in uv[4]
+    assert f"--python {work}/venv/bin/python" in uv[4]
+    # What is checked is the full install: the wheel of ego-os by its file name, at the
+    # version the build printed, with both extras, then the four sibling files. The
+    # constraints hold the locked versions of what the extras bring.
+    assert "--all-extras" in uv[2].split() and "--no-dev" in uv[2].split()
+    assert uv[4].endswith(f" {work}/wheels/ego_os-{_BUILT}-py3-none-any.whl[graph,server] "
+                          f"{work}/wheels/ego_os_*.whl"), uv[4]
+    assert f"{work}/wheels/*.whl" not in uv[4]
+
+    mypy = [c for c in calls if c.startswith("uvx ")]
+    assert [c.split()[-1] for c in mypy] == ["host.py", "first_sync.py", "unknown_name.py",
+                                             "wrong_return.py"]
+    for c in mypy:
+        assert re.match(r"uvx --from mypy==\d+\.\d+\.\d+ mypy ", c), c
+        assert f"--config-file {ROOT.resolve()}/KB_SDK/examples/typed_host/mypy.ini" in c
+        assert f"--python-executable {work}/venv/bin/python" in c
+        assert f"--cache-dir {work}/" in c
+    assert "[attr-defined]" in r.stdout and "[return-value]" in r.stdout
+
+
+@_has_typecheck
+def test_typecheck_script_fails_when_the_wheel_build_names_no_version(tmp_path):
+    """The file name of the wheel to install carries the version the build printed.
+    Without one the script stops, and never installs or checks anything."""
+    r, calls = _run_typecheck(tmp_path, built="")
+    assert r.returncode != 0
+    assert "the wheel build printed no version" in r.stderr
+    assert "typecheck: ok" not in r.stdout
+    assert not [c for c in calls if c.startswith(("uv pip", "uvx "))]
+
+
+_BAD_TYPECHECKS = {
+    # The package's names are not known to the checker: any import passes.
+    "a canary that is accepted": (
+        {"unknown_name": (0, "Success: no issues found in 1 source file")},
+        ["unknown_name", "accepted", "[attr-defined]"]),
+    # What a missing py.typed in the engine package looks like: the value is untyped.
+    "a canary rejected for another reason": (
+        {"wrong_return": (1, 'wrong_return.py:5: error: Returning Any from function declared '
+                             'to return "int"  [no-any-return]')},
+        ["wrong_return", "[return-value]", "[no-any-return]"]),
+    "a canary rejected for two reasons": (
+        {"wrong_return": (1, 'wrong_return.py:1: error: Skipping analyzing "ego_os"  '
+                             '[import-untyped]\n'
+                             'wrong_return.py:5: error: Incompatible return value type  '
+                             '[return-value]')},
+        ["wrong_return", "[return-value]", "[import-untyped]"]),
+    "a host that does not pass": (
+        {"host": (1, 'host.py:25: error: Skipping analyzing "ego_os"  [import-untyped]')},
+        ["[import-untyped]"]),
+    # The spelling the guides used to show: it runs, and a checker refuses it.
+    "a first example that does not pass": (
+        {"first_sync": (1, 'first_sync.py:13: error: Unexpected keyword argument "sources" '
+                           'for "EngineConfig"; did you mean "source"?  [call-arg]')},
+        ["[call-arg]"]),
+}
+
+
+@_has_typecheck
+@pytest.mark.parametrize("case", sorted(_BAD_TYPECHECKS))
+def test_typecheck_script_fails_on(tmp_path, case):
+    """The check is only worth its green when it can go red: a host mypy rejects, a
+    canary mypy accepts, and a canary rejected for anything but its own error."""
+    answers, words = _BAD_TYPECHECKS[case]
+    r, calls = _run_typecheck(tmp_path, **answers)
+    assert r.returncode != 0, r.stdout
+    for word in words:
+        assert word in r.stdout + r.stderr, (word, r.stdout, r.stderr)
+    assert "typecheck: ok" not in r.stdout
+    if "host" in answers:
+        assert [c.split()[-1] for c in calls if c.startswith("uvx ")] == ["host.py"]
+    if "first_sync" in answers:
+        assert [c.split()[-1] for c in calls if c.startswith("uvx ")] == ["host.py",
+                                                                         "first_sync.py"]
+
+
+# --- the passes over other Python and dependency versions ---------------------------
+
+COMPAT = CI_DIR / "python-compat.sh"
+# Only a tree without the mirror's manifest may lack the passes, and then only
+# together with their script. In the mirrored tree a missing script must fail.
+_has_compat = pytest.mark.skipif(
+    not MIRRORED and not COMPAT.is_file(),
+    reason="this tree has no script for the Python and dependency passes")
+_COMPAT_URL = "postgresql://u:p@127.0.0.1:1/kb_verify_x?sslmode=disable"
+_DEFAULT_PASSES = ["3.11:lowest-direct", "3.12:locked", "3.14:highest"]
+# A uv that records its calls and, where the real one would build an environment
+# (`uv venv <env>`, and `uv sync` under UV_PROJECT_ENVIRONMENT), leaves a python in it
+# that records its own calls. KB_FAKE_FAIL_PYTEST and KB_FAKE_FAIL_INSTALL name the
+# Python version whose pytest run, or whose `uv pip install`, fails. Asked which extras
+# the package in its working directory declares (the one call that reads tomllib), that
+# python answers `graph,server` where the pyproject has the table and nothing elsewhere.
+_FAKE_UV = r"""#!/bin/sh
+log="@LOG@"
+version=""; prev=""
+for arg; do
+    [ "$prev" = "--python" ] && version="$arg"
+    prev="$arg"
+done
+env=""
+case "$1" in
+    venv) env="$prev"; echo "uv $*" >> "$log" ;;
+    sync) env="${UV_PROJECT_ENVIRONMENT:-}"; echo "uv $* [environment $env]" >> "$log" ;;
+    *) echo "uv $*" >> "$log" ;;
+esac
+if [ "$1 $2" = "pip install" ] && [ "$(cat "$log.version")" = "${KB_FAKE_FAIL_INSTALL:-none}" ]; then
+    exit 1
+fi
+if [ -n "$env" ]; then
+    echo "$version" > "$log.version"
+    mkdir -p "$env/bin"
+    cat > "$env/bin/python" <<EOF
+#!/bin/sh
+echo "python $version \$(basename "\$PWD") \$*" >> "$log"
+echo "\${KB_TEST_DATABASE_URL_B:-}" > "$log.second-database"
+case "\$*" in
+    *"-m pytest"*) [ "$version" = "\${KB_FAKE_FAIL_PYTEST:-none}" ] && exit 1 ;;
+    *tomllib*) grep -q '^\[project.optional-dependencies\]' pyproject.toml && echo graph,server ;;
+esac
+exit 0
+EOF
+    chmod 755 "$env/bin/python"
+fi
+exit 0
+"""
+
+
+def _run_compat(tmp_path: Path, **extra) -> tuple[subprocess.CompletedProcess, list[str], Path]:
+    """Run the script with the recording uv. Returns the run, the recorded calls and
+    the directory given as KB_COMPAT_WORK."""
+    bindir, log = tmp_path / "bin", tmp_path / "calls.log"
+    bindir.mkdir(exist_ok=True)
+    (bindir / "uv").write_text(_FAKE_UV.replace("@LOG@", str(log)))
+    (bindir / "uv").chmod(0o755)
+    work = tmp_path / "work"
+    env = _env(bindir, **{"KB_TEST_DATABASE_URL": _COMPAT_URL, "KB_COMPAT_WORK": str(work),
+                          **extra})
+    r = subprocess.run(["bash", str(COMPAT)], capture_output=True, text=True, env=env,
+                       cwd=tmp_path)
+    return r, (log.read_text().splitlines() if log.exists() else []), work
+
+
+def _compat_packages() -> list[str]:
+    """The packages in the order the script takes them: KB_Core, then the rest sorted."""
+    rest = sorted(p.parent.name for p in ROOT.glob("*/pyproject.toml")
+                  if p.parent.name != "KB_Core")
+    return ["KB_Core", *rest]
+
+
+def _summary(stdout: str) -> list[str]:
+    return [line for line in stdout.splitlines() if line.startswith("compat-summary: ")]
+
+
+@_has_compat
+def test_compat_script_refuses_without_a_test_database(tmp_path):
+    """Fixtures TRUNCATE their database: never fall back to a default one."""
+    bindir, log = _fake_bin(tmp_path)
+    r = subprocess.run(["bash", str(COMPAT)], capture_output=True, text=True,
+                       env=_env(bindir), cwd=tmp_path)
+    assert r.returncode != 0
+    assert "KB_TEST_DATABASE_URL" in r.stderr
+    assert not log.exists(), "ran tools before refusing"
+
+
+@_has_compat
+def test_compat_script_runs_every_package_in_each_of_the_three_passes(tmp_path):
+    summary_file = tmp_path / "step-summary.md"
+    r, calls, work = _run_compat(tmp_path, GITHUB_STEP_SUMMARY=str(summary_file))
+    assert r.returncode == 0, r.stdout + r.stderr
+    packages = _compat_packages()
+    assert len(packages) == len(list(ROOT.glob("*/pyproject.toml"))) >= 1
+    units = [(p, pkg) for p in _DEFAULT_PASSES for pkg in packages]
+
+    # One environment and one pytest run per package per pass, in that order.
+    builds = [c for c in calls if c.startswith(("uv venv ", "uv sync "))]
+    tests = [c for c in calls if c.startswith("python ") and " -m pytest " in c]
+    assert len(builds) == len(tests) == 3 * len(packages)
+    assert [c.split()[1:3] for c in tests] == [[p.split(":")[0], pkg] for p, pkg in units]
+    for c in tests:
+        assert c.endswith("-m pytest -q -p no:cacheprovider -m not install"), c
+        assert "--cov" not in c
+    prepared = [c for c in calls if c.startswith("python ") and "prepare_test_dbs.py" in c]
+    assert len(prepared) == len(units)
+
+    # The lowest and the highest pass resolve from pyproject.toml, on their own Python.
+    # Whether each package they install declares extras, in the order they install.
+    extras_of = [
+        "optional-dependencies" in tomllib.loads(
+            (ROOT / pkg / "pyproject.toml").read_text(encoding="utf-8"))["project"]
+        for pkg in packages] * 2
+    assert any(extras_of) and not all(extras_of)
+    asked = [c for c in calls if c.startswith("python ") and "tomllib" in c]
+    assert [c.split()[1:3] for c in asked] == [
+        [version, pkg] for version in ("3.11", "3.14") for pkg in packages]
+    version = None
+    resolutions = []
+    for c in calls:
+        words = c.split()
+        if c.startswith("uv venv "):
+            version = words[words.index("--python") + 1]
+        elif c.startswith("uv sync "):
+            version = None
+            # A stale lock must fail the pass, never be rewritten by it.
+            assert "--locked" in words and "--python 3.12" in c, c
+        elif c.startswith("uv pip install "):
+            resolutions.append((version, words[words.index("--resolution") + 1]))
+            assert "-e ." in c and "--group dev" in c, c
+            # The package's own extras are named on the line, so the lowest pass
+            # installs them at their declared lower bounds; a package that declares
+            # none is installed as it always was.
+            target = words[words.index("-e") + 1]
+            assert target == (".[graph,server]" if extras_of[len(resolutions) - 1] else "."), c
+    assert resolutions == ([("3.11", "lowest-direct")] * len(packages)
+                           + [("3.14", "highest")] * len(packages))
+    assert sum(c.startswith("uv sync ") for c in calls) == len(packages)
+    # The engine's own suite needs the built-in connectors; no other package names them.
+    installs = [c for c in calls if c.startswith("uv pip install ")]
+    assert sum("--group connectors" in c for c in installs) == 2
+    # What each pass tested is in the log: one list of installed versions per unit.
+    assert sum(c.startswith("uv pip freeze ") for c in calls) == len(units)
+    assert [line for line in r.stdout.splitlines() if line.startswith("== compat ")] == [
+        f"== compat {p} {pkg}" for p, pkg in units]
+
+    # Nothing here can write a lock file, and nothing asks for wheels only.
+    for c in calls:
+        if c.startswith("uv "):
+            assert not c.startswith(("uv lock", "uv run", "uv add", "uv remove")), c
+            for flag in ("--upgrade", "--no-build", "--only-binary", "-U "):
+                assert flag not in c, c
+    assert not any(c.startswith("uv sync ") and "--resolution" in c for c in calls)
+
+    # Every environment is inside the directory the script made under KB_COMPAT_WORK.
+    places = [c.split()[-1] for c in calls if c.startswith("uv venv ")]
+    places += [c.split("[environment ")[1].rstrip("]") for c in calls
+               if c.startswith("uv sync ")]
+    places += [c.split()[c.split().index("--python") + 1] for c in calls
+               if c.startswith(("uv pip install ", "uv pip freeze "))]
+    assert len(places) == 3 * len(packages) + 2 * len(packages) + len(units)
+    for place in places:
+        assert Path(place).is_relative_to(work), place
+        assert Path(place).relative_to(work).parts[0].startswith("kb-compat."), place
+
+    assert _summary(r.stdout) == [f"compat-summary: {p} {pkg} ok" for p, pkg in units]
+    assert summary_file.read_text().splitlines() == _summary(r.stdout)
+    # The second database is derived for the suites and never printed.
+    assert (tmp_path / "calls.log.second-database").read_text().strip() == \
+        "postgresql://u:p@127.0.0.1:1/kb_verify_x_b?sslmode=disable"
+    assert "postgresql://" not in r.stdout + r.stderr
+
+
+@_has_compat
+@pytest.mark.parametrize("broken", ["KB_FAKE_FAIL_PYTEST", "KB_FAKE_FAIL_INSTALL"])
+def test_compat_script_runs_every_pass_to_the_end_when_the_first_fails(tmp_path, broken):
+    """A red lowest pass must not hide the highest one: every unit of the later passes
+    still runs, each result is reported, and the script fails at the end. An install
+    that fails must fail its unit there: the suite is not run in a half-built
+    environment and reported green."""
+    r, calls, _work = _run_compat(tmp_path, **{broken: "3.11"})
+    assert r.returncode != 0, r.stdout
+    packages = _compat_packages()
+    assert _summary(r.stdout) == (
+        [f"compat-summary: 3.11:lowest-direct {pkg} FAILED" for pkg in packages]
+        + [f"compat-summary: {p} {pkg} ok" for p in _DEFAULT_PASSES[1:] for pkg in packages])
+    tests = [c.split()[1:3] for c in calls if c.startswith("python ") and " -m pytest " in c]
+    later = [[p.split(":")[0], pkg] for p in _DEFAULT_PASSES[1:] for pkg in packages]
+    if broken == "KB_FAKE_FAIL_PYTEST":
+        assert tests == [["3.11", pkg] for pkg in packages] + later
+    else:
+        assert tests == later
+        # Nothing ran in the environment whose install failed. The one call before the
+        # install is the read of the package's extras, which the install line needs.
+        assert not [c for c in calls if c.startswith("python 3.11 ") and "tomllib" not in c]
+
+
+@_has_compat
+def test_compat_script_removes_only_the_directory_it_made(tmp_path):
+    work = tmp_path / "work"
+    work.mkdir()
+    (work / "kept.txt").write_text("somebody else's file\n")
+    (work / "kept-dir").mkdir()
+    # After a green run and after a red one.
+    for extra in ({}, {"KB_FAKE_FAIL_PYTEST": "3.14"}):
+        r, calls, _work = _run_compat(tmp_path, **extra)
+        assert (r.returncode == 0) == (not extra), r.stdout + r.stderr
+        assert calls
+        assert sorted(p.name for p in work.iterdir()) == ["kept-dir", "kept.txt"]
+        assert (work / "kept.txt").read_text() == "somebody else's file\n"
+
+
+@_has_compat
+def test_compat_script_takes_its_passes_from_the_environment(tmp_path):
+    r, calls, _work = _run_compat(tmp_path, KB_COMPAT_PASSES="3.13:highest")
+    assert r.returncode == 0, r.stdout + r.stderr
+    packages = _compat_packages()
+    assert _summary(r.stdout) == [f"compat-summary: 3.13:highest {pkg} ok" for pkg in packages]
+    assert not any(c.startswith("uv sync ") for c in calls)
+    assert sum("--resolution highest" in c for c in calls) == len(packages)
+
+
+@_has_compat
+@pytest.mark.parametrize("passes", ["3.11", "3.11:newest", "lowest-direct", "3.11:locked x"])
+def test_compat_script_refuses_a_pass_it_does_not_know(tmp_path, passes):
+    r, calls, work = _run_compat(tmp_path, KB_COMPAT_PASSES=passes)
+    assert r.returncode != 0
+    assert "REFUSED" in r.stderr
+    assert calls == [] and not work.exists()
 
 
 def test_gitleaks_script_pins_version_and_checksum():

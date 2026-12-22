@@ -13,13 +13,16 @@ from kb_core.inference_routing import TASKS, load_routing
 def relocate_routing(tmp_path, monkeypatch) -> str:
     """Write a `kb.toml` whose `[files] inference` names a routing file that sends every
     task to `local`, and make it this process's config. The process environment names no
-    routing file, so anything that reads it gets the default one instead.
+    routing file, so anything that reads it gets the default one instead. The config
+    turns the LLM passes on, which a `kb.toml` has to say: this host's passes are what
+    the routing is read for.
 
     Returns the routing file's path, as the config resolves it."""
     routing = tmp_path / "inference.host.toml"
     routing.write_text("".join(f'[task.{name}]\nprovider = "local"\n' for name in TASKS))
     config = tmp_path / "kb.toml"
     config.write_text('[database]\nschema = "public"\n'
+                      '[enrichment]\nllm_passes = true\n'
                       '[files]\ninference = "inference.host.toml"\n')
     monkeypatch.delenv("KB_INFERENCE_ROUTING", raising=False)
     monkeypatch.delenv("KB_TENANT", raising=False)

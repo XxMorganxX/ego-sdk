@@ -59,6 +59,9 @@ from kb_core.policy import _tenant_process
 
 # The variable that names a `kb.toml`.
 CONFIG_ENV = "KB_CONFIG"
+# The engine's own variable for the database URL: what `[database] url` names when a
+# kb.toml leaves it out, and all an install with no kb.toml has.
+_DATABASE_URL_ENV = "KB_DATABASE_URL"
 
 # The notice for an enrichment path that the LLM-pass switch leaves unread.
 _ENRICHMENT_NOT_READ = ("[files] enrichment is not read: "
@@ -174,10 +177,12 @@ def command_config_path(explicit: str | os.PathLike | None = None, *,
 def require_supported(config: EngineConfig) -> None:
     """Refuse a config that parses but that no engine can be opened with.
 
-    One thing is left to refuse: a `[database] schema` that Postgres reserves for itself,
-    which is `information_schema` and every name starting `pg_`. The model's pattern
-    admits them because they are well-formed identifiers, but nobody may create a table
-    there. Any other schema is honoured, with either mode, and so is `public`.
+    Two things are left to refuse. A `[database] schema` that Postgres reserves for
+    itself, which is `information_schema` and every name starting `pg_`: the model's
+    pattern admits them because they are well-formed identifiers, but nobody may create a
+    table there. Any other schema is honoured, with either mode, and so is `public`. And
+    `[telemetry] enabled = true` where the `telemetry` extra is not installed, refused
+    with the one line every missing extra gives (`kb_core.extras.message`).
 
     The message is one fixed text and does not repeat the name: no config error repeats a
     rejected value.
@@ -190,6 +195,13 @@ def require_supported(config: EngineConfig) -> None:
         raise ConfigError("database.schema",
                           "this name is reserved by Postgres (information_schema, and every "
                           "name starting pg_); choose another")
+    if config.telemetry.enabled:
+        # Imported here: only a config that switches telemetry on asks.
+        from kb_core import telemetry
+
+        problem = telemetry.unavailable()
+        if problem is not None:
+            raise ConfigError(telemetry.CONFIG_FIELD, problem)
 
 
 def database_target(env: Mapping[str, str] | None = None) -> tuple[str, str]:
@@ -210,6 +222,27 @@ def database_target(env: Mapping[str, str] | None = None) -> tuple[str, str]:
     config = load_config(env=env).config
     require_supported(config)
     return config.database.schema_name, config.database.mode
+
+
+def database_url(env: Mapping[str, str] | None = None) -> tuple[str | None, str]:
+    """The owner's database URL for a command that was given none on its command line,
+    and the name of the variable it is read from: `(url, variable)`, with `url` None when
+    that variable is not set, so that the caller can name it.
+
+    When this process was told to read a `kb.toml` (`config_path`), it is that file's
+    `[database] url`: the variable the file names, or `KB_DATABASE_URL` when that one is
+    set, which the loader lets win. With no file named it is `KB_DATABASE_URL`, and
+    nothing is read. So a command pointed at a `kb.toml` opens the database that file
+    names, as the daemons do, and one that was not behaves as it always did. A tenant
+    process never reads the owner's `kb.toml`, so there it is `KB_DATABASE_URL` too.
+
+    The sibling of `database_target`, for the same commands. Raises `ConfigError` exactly
+    as `load_config` does."""
+    env = os.environ if env is None else env
+    if config_path(env) is None:
+        return (env.get(_DATABASE_URL_ENV) or None), _DATABASE_URL_ENV
+    url = load_config(env=env).config.database.url
+    return (url.resolve(env) or None), (url.env_name or _DATABASE_URL_ENV)
 
 
 def load_config(path: str | os.PathLike | None = None, *,

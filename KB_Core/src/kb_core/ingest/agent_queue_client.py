@@ -14,7 +14,7 @@ import threading
 import time
 from datetime import datetime, timedelta, timezone
 
-from kb_core import llm_jobs
+from kb_core import llm_jobs, llm_usage
 from kb_core.db import connect
 from kb_core.ingest.inference import InferenceError, ProviderUnavailable
 
@@ -82,6 +82,10 @@ class JobWaiter:
 
 class AgentQueueClient:
     provider = "agent"
+    # Where `llm_usage.report` records this client's replies; the router sets it on the
+    # clients it builds. None: nothing is recorded. A job row carries no token count, so
+    # every reply is recorded as a call of unknown cost.
+    usage_sink = None
 
     def __init__(self, pool, *, task: str, timeout_s: float = 600.0,
                  pause_minutes: float = 15.0, model_hint: str | None = None,
@@ -136,6 +140,7 @@ class AgentQueueClient:
     def _settle(self, job_id: int, out: llm_jobs.JobOutcome | None) -> str | None:
         """`done` -> the reply text; `failed` -> raise; anything else -> None (still open)."""
         if out is not None and out.status == "done":
+            llm_usage.report(self, kind=llm_usage.COMPLETION, usage=None)
             return out.result or ""
         if out is not None and out.status == "failed":
             if out.retry_after is not None:

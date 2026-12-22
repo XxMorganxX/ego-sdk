@@ -12,27 +12,95 @@ the reply → stdout. Runs in a throwaway temp cwd so the CLI doesn't load a pro
 Optionally `--output-format json`, which makes stdout the CLI's own result envelope rather
 than the reply text; `complete()` then returns `env["result"]` and stashes the call's token
 usage and cost on `last_usage`. Off by default: enrichment reads plain stdout as before.
+A routed client runs in that mode when `[provider.claude-cli]` sets `count_tokens` or
+`daily_tokens` in inference.toml, because the envelope is the only place the CLI reports
+tokens.
+
+**Usage.** Every reply is reported once to `kb_core.llm_usage.report`: with the envelope's
+four token counts in JSON mode, and as a call whose tokens are unknown in text mode, where
+the CLI reports none. A call that fails reports nothing.
+
+**The sign-in.** The engine never signs anybody in and holds no Claude credential. It runs
+the `claude` the operator installed, with the process environment less the two API-key
+variables (`cli_subprocess_env`), so the CLI uses its own login, or the token the operator
+put in `CLAUDE_CODE_OAUTH_TOKEN`, which is left in place for it. `cli_login_status` asks
+that same CLI, with that same rule, whether it is signed in (`claude auth status`): the one
+reader for every part of the system that needs to know, `kb init` and the start-up
+warning of `kb serve` among them. It sends no text to a model, reads no file of the
+CLI's, and returns neither an email address nor a token. A message built from what a failed call
+printed has the values of the three credential variables taken out first
+(`redact_cli_secrets`).
 """
 
 import atexit
 import json
+import math
 import os
 import re
 import shutil
 import subprocess
 import tempfile
 import threading
+import time
+from collections.abc import Mapping
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
+from kb_core import llm_usage
 from kb_core.ingest.inference import InferenceError, ProviderUnavailable
 
 # Auth vars that would make `claude -p` use API-key auth and outrank the claude.ai subscription
 # login — even when empty. Stripped from the subprocess env so the CLI always uses the login.
 _API_KEY_VARS = ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN")
+# The variable an operator puts a `claude setup-token` token in. Never removed, never
+# read into anything this module keeps: it is left in the subprocess environment for the
+# CLI, and its value is only ever looked at to take it out of a message.
+OAUTH_TOKEN_VAR = "CLAUDE_CODE_OAUTH_TOKEN"
+# Every variable whose value is a Claude credential. A failed call's output is searched
+# for these values before any message is built from it.
+_SECRET_VARS = (OAUTH_TOKEN_VAR,) + _API_KEY_VARS
+_REDACTED = "<secret>"
+# A value shorter than this is not taken out of a message: no credential is that short,
+# and replacing a one-character value left in a shell would rewrite the digits of the
+# quota text ("resets 5:30am") that the failure is classified by.
+_SHORTEST_SECRET = 8
 
 DEFAULT_CLI_MODEL = "claude-sonnet-5"
 DEFAULT_CLI_TIMEOUT = 300.0
+DEFAULT_CLI_BINARY = "claude"
+
+
+def cli_subprocess_env(env: "Mapping[str, str]") -> "dict[str, str]":
+    """The environment a `claude` subprocess is given: `env` less the two API-key
+    variables, which would outrank the CLI's own login even when empty. Everything else
+    is handed over as it is, `CLAUDE_CODE_OAUTH_TOKEN` included: that is how a machine
+    with no browser signs the CLI in, and this is the only thing the engine does with it.
+
+    One rule for the two things the engine runs: a completion (`claude -p`, with the
+    process environment) and the sign-in question (`claude auth status`, with the
+    environment `cli_login_status` was given). A new dict every time; `env` is not
+    written."""
+    child = dict(env)
+    for var in _API_KEY_VARS:
+        child.pop(var, None)
+    return child
+
+
+def redact_cli_secrets(text: str, env: "Mapping[str, str] | None" = None) -> str:
+    """`text` with the value of every Claude credential variable set in `env` (the
+    process environment when None) replaced by `<secret>`.
+
+    The CLI is handed the operator's token and may repeat it, or a key left in the shell,
+    in what it prints when a call fails; that output becomes an error message, a log line
+    and a row of the ingest log. Applied before a message is cut to length or classified,
+    so a value can be neither half-printed nor stored."""
+    env = os.environ if env is None else env
+    for var in _SECRET_VARS:
+        value = (env.get(var) or "").strip()
+        if len(value) >= _SHORTEST_SECRET:
+            text = text.replace(value, _REDACTED)
+    return text
 
 # One neutral, empty cwd per PROCESS, shared by every ClaudeCliInferenceClient built
 # in it -- not one per instance. Before this, _ensure_cwd's mkdtemp() ran once per
@@ -155,6 +223,9 @@ class ClaudeCliInferenceClient:
     """
 
     provider = "claude-cli"
+    # Where `llm_usage.report` records this client's replies; the router sets it on the
+    # clients it builds. None: nothing is recorded.
+    usage_sink = None
 
     def __init__(self, *, model: str = DEFAULT_CLI_MODEL, binary: str = "claude",
                  timeout: float = DEFAULT_CLI_TIMEOUT, cwd: "str | None" = None,
@@ -237,7 +308,8 @@ class ClaudeCliInferenceClient:
         except InferenceError:
             raise
         except Exception as exc:
-            raise InferenceError(f"claude CLI call failed: {exc}") from exc
+            raise InferenceError(
+                f"claude CLI call failed: {redact_cli_secrets(str(exc))}") from exc
         if self._output_format == "json":
             return self._json_envelope_reply(proc, schema=schema)
         if proc.returncode != 0:
@@ -246,6 +318,8 @@ class ClaudeCliInferenceClient:
             # cause (e.g. a usage-limit hit mid-crawl, a 4xx api_error).
             raise self._failure_error(proc.returncode, self._stream_detail(proc))
         out = (proc.stdout or "").strip()
+        # Text mode: the CLI reported no tokens, so the reply is one call of unknown cost.
+        llm_usage.report(self, kind=llm_usage.COMPLETION, usage=None)
         # Despite the "no markdown fences" instruction, the CLI model intermittently wraps
         # schema replies in ```json fences, which every downstream json.loads rejects (the
         # cause of sporadic labeler/curation parse failures). Unwrap on schema calls only,
@@ -261,14 +335,25 @@ class ClaudeCliInferenceClient:
         `claude CLI exited 1: You've hit your session limit · resets <time>`, and a
         KB_Retrieval breaker matches that text; two copies of this join would eventually
         disagree and only one of them would still be matched.
+
+        The values of the Claude credential variables are taken out here, before anything
+        is built from the text (`redact_cli_secrets`): the CLI holds the operator's token
+        and nothing promises it never prints it.
         """
-        return " ".join(s.strip() for s in (proc.stdout, proc.stderr) if s and s.strip())
+        return redact_cli_secrets(
+            " ".join(s.strip() for s in (proc.stdout, proc.stderr) if s and s.strip()))
 
     def _failure_error(self, returncode, detail: str) -> InferenceError:
         """The error for a failed CLI call. ProviderUnavailable when `detail` matches
         a transient-outage shape (quota window, auth) so the enrichment worker defers
         the node; plain InferenceError otherwise. One message grammar either way —
-        downstream matchers must not care which output mode or class produced it."""
+        downstream matchers must not care which output mode or class produced it.
+
+        `detail` is redacted again here, because one caller passes the envelope's own
+        `result` and not `_stream_detail`'s text. Redaction comes before the cut to 500
+        characters, so a credential is never half-printed, and before the match: what is
+        classified is the text that is kept."""
+        detail = redact_cli_secrets(detail)
         message = f"claude CLI exited {returncode}: {detail[:500]}"
         lowered = detail.lower()
         if any(marker in lowered for marker in _TRANSIENT_MARKERS):
@@ -336,23 +421,24 @@ class ClaudeCliInferenceClient:
             raise self._failure_error(proc.returncode, detail)
         if env is None:
             raise InferenceError("claude CLI --output-format json returned unparseable "
-                                 f"output: {raw[:500]!r}")
+                                 f"output: {redact_cli_secrets(raw)[:500]!r}")
         if not isinstance(result, str):
             raise InferenceError("claude CLI --output-format json envelope has no string "
                                  f"'result' (keys: {sorted(env)[:12]})")
         usage = env.get("usage")
         self.last_usage = {**(usage if isinstance(usage, dict) else {}),
                            "cost_usd": env.get("total_cost_usd")}
+        # The same counts, read strictly (None when the envelope has none it can trust),
+        # recorded for the day's total. It cannot fail the call.
+        llm_usage.report(self, kind=llm_usage.COMPLETION,
+                         usage=llm_usage.from_claude_envelope(env))
         # .strip() on both branches: text mode strips stdout, and here the model's text is
         # `result` rather than stdout, so stripping it is what keeps the two modes equal.
         return _strip_fences(result) if schema is not None else result.strip()
 
     @staticmethod
     def _subprocess_env() -> dict:
-        env = dict(os.environ)
-        for var in _API_KEY_VARS:
-            env.pop(var, None)
-        return env
+        return cli_subprocess_env(os.environ)
 
     def _run(self, args, stdin):
         env = self._subprocess_env()
@@ -360,3 +446,172 @@ class ClaudeCliInferenceClient:
             return self._runner(args, stdin, self._timeout, self._ensure_cwd(), env)
         return subprocess.run(args, input=stdin, capture_output=True, text=True,
                               timeout=self._timeout, cwd=self._ensure_cwd(), env=env)
+
+
+# ---- the sign-in the CLI reports ----------------------------------------------------------
+
+# `CliLogin.state`.
+MISSING = "missing"            # no `claude` executable was found
+UNREADABLE = "unreadable"      # it was run and did not say whether it is signed in
+SIGNED_OUT = "signed-out"
+SIGNED_IN = "signed-in"
+
+# The `authMethod` the CLI reports for a token from `claude setup-token`, set in
+# CLAUDE_CODE_OAUTH_TOKEN: an install with no stored login and no browser.
+TOKEN_AUTH_METHOD = "oauth_token"
+# The `authMethod` of a login made in the browser (`claude auth login`).
+LOGIN_AUTH_METHOD = "claude.ai"
+
+# How far ahead of the end of a sign-in a consumer starts to say so, and when it becomes
+# urgent. The start-up warning of `kb serve` uses the first; the sign-in check of the
+# dashboard and `kb-healthcheck` (`kb_core.claude_auth`) goes by the same two numbers.
+LOGIN_WARN_DAYS = 7.0
+LOGIN_CRITICAL_DAYS = 2.0
+
+# While the CLI says it is signed in, an end of sign-in less than this far ahead, or
+# already past, is reported apart from a believed one (`CliLogin.unconfirmed_end`, with
+# `expires_at` left None). The reason: `loginExpiresAt` is read as the end of the stored
+# login (about 29 days after a browser login; Claude Code's CLI reference calls it "a
+# stored login's latest expected end date"), but nobody has yet observed, on a machine
+# this engine runs on, that it is not the access token's expiry instead, which is about 6
+# hours ahead at all times and renews itself. Under that second reading a consumer that
+# believed the date would be critical for ever, about a condition nobody has to act on.
+# So a date this close is never a reason to call the sign-in critical. It is not dropped
+# either: a login in its last day must not read as one with no end in sight, so every
+# consumer says that the command reports an end within a day, at the level of a warning.
+# That has its own price under the second reading: the date is then always this close,
+# and the warning stands for as long as the CLI is signed in (`kb_core.claude_auth` lists
+# where). Drop the guard once the field has been observed to be the login's end.
+SHORT_EXPIRY_DAYS = 1.0
+
+# An epoch number at or above this is milliseconds: as seconds it would be the year 5138,
+# as milliseconds it is 1973.
+_EPOCH_MS_FLOOR = 1e11
+# What an `authMethod` may look like to be kept: a short word. An address or a credential
+# put in that field by a CLI this code does not know is dropped, not passed on.
+_AUTH_METHOD = re.compile(r"[A-Za-z0-9_.-]{1,40}")
+
+
+@dataclass(frozen=True)
+class CliLogin:
+    """What the `claude` CLI says about its own sign-in. Safe to print and to log: it
+    holds no email address and no credential.
+
+      state        MISSING, UNREADABLE, SIGNED_OUT or SIGNED_IN
+      binary       the executable that was asked; None when none was found
+      auth_method  the CLI's `authMethod` (`claude.ai` for a browser login, `oauth_token`
+                   for a token in the environment), when it reports one
+      expires_at   when the sign-in ends, in UTC; None when the CLI gives no date (a
+                   token install has none), gives one that cannot be read, or gives one
+                   closer than `SHORT_EXPIRY_DAYS`
+      days_left    the same as a number of days from now; None exactly when `expires_at` is
+      unconfirmed_end        the date the CLI gave when it is closer than
+                             `SHORT_EXPIRY_DAYS`, or past, while it says it is signed in:
+                             either the last day of the sign-in, or a date that is not
+                             the sign-in's end at all (see `SHORT_EXPIRY_DAYS`). None
+                             otherwise, so it is never set together with `expires_at`
+      unconfirmed_days_left  that date as a number of days from now, negative when it is
+                             past; None exactly when `unconfirmed_end` is
+    """
+
+    state: str
+    binary: "str | None" = None
+    auth_method: "str | None" = None
+    expires_at: "datetime | None" = None
+    days_left: "float | None" = None
+    unconfirmed_end: "datetime | None" = None
+    unconfirmed_days_left: "float | None" = None
+
+    @property
+    def signed_in(self) -> bool:
+        return self.state == SIGNED_IN
+
+    @property
+    def by_token(self) -> bool:
+        """Whether the CLI is signed in with a token from the environment."""
+        return self.signed_in and self.auth_method == TOKEN_AUTH_METHOD
+
+
+def cli_binary_name(env: "Mapping[str, str]") -> str:
+    """The name the `claude` command is run under: what `KB_CLAUDE_CLI_BIN` holds, else
+    `claude`. A variable that is set and empty, or blank, is the default too: a launcher
+    that forwards `${KB_CLAUDE_CLI_BIN:-}` sets it to the empty string, and an empty
+    name is no command. The one rule for the sign-in reader below and for the completion
+    client (`build_inference_client`), so that what is asked whether it is signed in is
+    what the passes run."""
+    return (env.get("KB_CLAUDE_CLI_BIN") or "").strip() or DEFAULT_CLI_BINARY
+
+
+def find_cli(env: "Mapping[str, str]") -> "str | None":
+    """The `claude` executable a process with the environment `env` would run: the one
+    `KB_CLAUDE_CLI_BIN` names, else `claude` (`cli_binary_name`), looked for on the `PATH`
+    of `env`. None when there is none. Only `env` is read: a mapping with no `PATH` finds
+    nothing, whatever the process's own search path holds."""
+    return shutil.which(cli_binary_name(env), path=env.get("PATH") or "")
+
+
+def _login_expiry(value: object) -> "datetime | None":
+    """`loginExpiresAt` as a UTC datetime: an ISO-8601 string, or an epoch number in
+    seconds or milliseconds. None for anything else: a guessed date is worse than none."""
+    try:
+        if isinstance(value, bool):
+            return None
+        if isinstance(value, (int, float)):
+            if not math.isfinite(value) or value <= 0:
+                return None
+            seconds = value / 1000 if value >= _EPOCH_MS_FLOOR else value
+            return datetime.fromtimestamp(seconds, timezone.utc)
+        if isinstance(value, str) and value.strip():
+            when = datetime.fromisoformat(value.strip())
+            if when.tzinfo is None:
+                return when.replace(tzinfo=timezone.utc)
+            return when.astimezone(timezone.utc)
+    except (ValueError, OverflowError, OSError):
+        return None
+    return None
+
+
+def cli_login_status(env: "Mapping[str, str]", *, timeout: float = 5.0,
+                     now: "float | None" = None) -> CliLogin:
+    """Ask the `claude` CLI whether it is signed in, and until when.
+
+    The executable is found from `env` alone (`find_cli`) and run as `<binary> auth
+    status` with `env` less the API-key variables (`cli_subprocess_env`): the question is
+    answered for the credential a completion would run on. The CLI prints one JSON object
+    and exits 0 when signed in, 1 when not; `loggedIn`, `authMethod` and `loginExpiresAt`
+    are read from it and nothing else is kept.
+
+    Never raises and never waits longer than `timeout` seconds: it runs inside a request
+    handler and at the start of a service. A CLI that cannot be started, does not answer
+    in time, prints something else, or says it is signed in while exiting non-zero is
+    UNREADABLE. `now` is the clock, in epoch seconds, for tests."""
+    try:
+        binary = find_cli(env)
+    except Exception:
+        binary = None
+    if binary is None:
+        return CliLogin(MISSING)
+    try:
+        proc = subprocess.run([binary, "auth", "status"], stdin=subprocess.DEVNULL,
+                              capture_output=True, encoding="utf-8", errors="replace",
+                              timeout=timeout, env=cli_subprocess_env(env))
+        report = json.loads(proc.stdout)
+    except Exception:
+        return CliLogin(UNREADABLE, binary=binary)
+    logged_in = report.get("loggedIn") if isinstance(report, dict) else None
+    if not isinstance(logged_in, bool) or (logged_in and proc.returncode != 0):
+        return CliLogin(UNREADABLE, binary=binary)
+    method = report.get("authMethod")
+    method = method if isinstance(method, str) and _AUTH_METHOD.fullmatch(method) else None
+    if not logged_in:
+        return CliLogin(SIGNED_OUT, binary=binary, auth_method=method)
+    expires_at = _login_expiry(report.get("loginExpiresAt"))
+    days_left = None
+    if expires_at is not None:
+        days_left = (expires_at.timestamp() - (time.time() if now is None else now)) / 86400
+        if days_left < SHORT_EXPIRY_DAYS:
+            # Not believed and not dropped: see SHORT_EXPIRY_DAYS.
+            return CliLogin(SIGNED_IN, binary=binary, auth_method=method,
+                            unconfirmed_end=expires_at, unconfirmed_days_left=days_left)
+    return CliLogin(SIGNED_IN, binary=binary, auth_method=method,
+                    expires_at=expires_at, days_left=days_left)

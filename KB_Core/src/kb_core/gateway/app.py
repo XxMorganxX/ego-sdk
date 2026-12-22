@@ -5,6 +5,7 @@ psycopg work runs in the threadpool so the long-poll never stalls another tenant
 from __future__ import annotations
 
 import asyncio
+import copy
 import json
 import logging
 import os
@@ -13,8 +14,17 @@ import time
 from collections.abc import AsyncIterator
 from datetime import datetime, timezone
 
-from fastapi import Depends, FastAPI, HTTPException, Path, Query, Request
-from starlette.concurrency import run_in_threadpool
+from kb_core import extras
+from kb_core import logs
+
+# FastAPI and Starlette come with the server extra. Without them this module still
+# imports; `create_gateway` raises the one-line MissingExtra and `main` exits with it.
+try:
+    from fastapi import Depends, FastAPI, HTTPException, Path, Query, Request
+    from starlette.concurrency import run_in_threadpool
+except ModuleNotFoundError as error:
+    _absent = extras.stand_in("server", "the agent gateway", error)
+    Depends = FastAPI = HTTPException = Path = Query = Request = run_in_threadpool = _absent
 
 from kb_core import llm_jobs
 from kb_core.gateway.auth import HDR_AGENT_ID, HDR_VERSION, GatewayAuthError, ReplayCache, check, precheck
@@ -23,7 +33,21 @@ from kb_core.ingest.inbox import Inbox
 from kb_core.tenancy import TenantContext, TenantPools
 from kb_core.tenants import Registry, load_registry
 
-log = logging.getLogger("kb-gateway")
+# Written out: this module is also run as `__main__`.
+log = logging.getLogger("kb_core.gateway.app")
+
+
+class _CommandFormatter(logging.Formatter):
+    """The line `kb-agent-gateway` writes for every record: time, logger, level, message.
+    This module's own records are written under `kb-gateway`, the name they have always
+    carried in that command's log; the logger itself is named after the module, so a
+    host routes it under `kb_core` like the rest of the engine."""
+
+    def format(self, record: logging.LogRecord) -> str:
+        if record.name == log.name:
+            record = copy.copy(record)
+            record.name = "kb-gateway"
+        return super().format(record)
 
 MAX_EVENTS = 100
 MAX_BODY = 8 * 1024 * 1024
@@ -133,6 +157,7 @@ def _job_dict(j: llm_jobs.Job) -> dict:
 
 def create_gateway(pools: TenantPools, registry: Registry, *, rate_per_minute: int = 120,
                    poll_s: float = 1.0) -> FastAPI:
+    extras.require("server", "the agent gateway", "fastapi", "starlette")
     # No /docs, /redoc or /openapi.json: the gateway is the tenants' only network surface and
     # serves nothing unauthenticated.
     app = FastAPI(title="kb-agent-gateway", docs_url=None, redoc_url=None, openapi_url=None)
@@ -315,8 +340,12 @@ def create_gateway(pools: TenantPools, registry: Registry, *, rate_per_minute: i
 
 
 def main() -> None:
+    logs.configure_entry_point()
+    extras.require_or_exit("server", "kb-agent-gateway", "fastapi", "starlette", "uvicorn")
     import uvicorn
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(levelname)s %(message)s")
+    handler = logging.StreamHandler()
+    handler.setFormatter(_CommandFormatter("%(asctime)s %(name)s %(levelname)s %(message)s"))
+    logging.basicConfig(level=logging.INFO, handlers=[handler])
     # No kb.toml check here, unlike the dashboard API: precheck refuses every owner
     # request, so this process never opens the owner's engine and never reads the owner's
     # kb.toml. A file the owner's engine cannot open with is the owner's failure alone and

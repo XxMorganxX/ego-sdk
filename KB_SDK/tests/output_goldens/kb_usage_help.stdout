@@ -1,0 +1,16 @@
+usage: kb usage [-h] [--config PATH] [--days N] [--json]
+
+Print the tokens the engine's model and embedding calls used, as each provider
+reported them: one line per UTC day, provider, task and model, then today's
+total per provider against its daily ceiling, then every provider pause in
+force. A call whose tokens the provider did not report is counted as unknown
+and adds none. Reads only. Exit 1 for a database that cannot be reached or
+that lacks the llm_usage table (run kb migrate).
+
+options:
+  -h, --help     show this help message and exit
+  --config PATH  the kb.toml to read; without it, the file KB_CONFIG names,
+                 else kb.toml in the working directory, else no file (the
+                 environment and sources.toml)
+  --days N       how many UTC days to print, today included (default 7)
+  --json         print one JSON object instead of lines

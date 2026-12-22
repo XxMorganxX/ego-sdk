@@ -1,5 +1,7 @@
 """Routing for the embedder: which providers `embed` may name, what the remote provider's
 block must hold, and the one config object the rest of the engine reads its embedder from.
+The remote provider's block also serves completion tasks: which of its keys each kind
+needs, and that a block written for the embedder alone still means what it meant.
 
 Nothing here talks to a server or a database. The remote endpoint is `example.com`, which
 is never contacted: a client is built, never called.
@@ -19,10 +21,11 @@ from kb_core.embedding import (QUERY_INSTRUCTION, ConfidenceThresholds, Embeddin
                                instruct_query)
 from kb_core.inference_routing import (
     EMBED, EMBED_ONLY_PROVIDERS, EMBED_PROVIDERS, TASKS, EmbedderConfig, InferenceRouter,
-    RoutingError, TaskRoute, build_embedding_client, load_embedder_config,
-    load_provider_limits, load_routing, local_embedder_config,
+    OpenAIEndpoint, RoutingError, TaskRoute, build_embedding_client, load_embedder_config,
+    load_openai_endpoint, load_provider_limits, load_routing, local_embedder_config,
 )
 from kb_core.ingest.inference import HTTPInferenceClient
+from kb_core.ingest.openai_completion import OpenAICompatibleCompletionClient
 from kb_core.ingest.openai_embeddings import OpenAICompatibleEmbeddingClient
 from kb_core.knowledge_base import CONFIDENCE_STRONG, CONFIDENCE_WEAK, LOCAL_CONFIDENCE
 
@@ -37,12 +40,14 @@ REMOTE = ('[provider.openai-compatible]\n'
 
 
 def _file(tmp_path, embed_provider="openai-compatible", block=REMOTE, embed_extra="",
-          **task_overrides) -> str:
+          task_extra=None, **task_overrides) -> str:
     """Write an inference.toml and return its path: every completion task routes `local`
     (or the provider named in `task_overrides`), `[task.embed]` routes `embed_provider`
-    with `embed_extra` (whole `key = value` lines) after it, and `block` is appended."""
+    with `embed_extra` (whole `key = value` lines) after it, and `block` is appended.
+    `task_extra` maps a completion task to whole lines written into its block."""
     tasks = "".join(
         f'[task.{name}]\nprovider = "{task_overrides.get(name, "local")}"\n'
+        + (task_extra or {}).get(name, "")
         for name, spec in TASKS.items() if spec.kind != EMBED)
     path = tmp_path / "inference.toml"
     path.write_text(f'{tasks}[task.embed]\nprovider = "{embed_provider}"\n{embed_extra}{block}')
@@ -112,13 +117,156 @@ def test_embed_routes_to_the_remote_provider(tmp_path):
 
 
 def test_the_provider_kinds_are_named_once():
+    """Both embedding providers also complete, so no provider can only embed: the remote
+    one could, until it gained a completion client."""
     assert EMBED_PROVIDERS == ("local", "openai-compatible")
-    assert EMBED_ONLY_PROVIDERS == ("openai-compatible",)
+    assert EMBED_ONLY_PROVIDERS == ()
 
 
-def test_no_completion_task_may_route_to_the_embedding_provider(tmp_path):
-    with pytest.raises(RoutingError, match=r"task\.doc_kind.*embedding"):
-        load_routing({}, path=_file(tmp_path, doc_kind="openai-compatible"))
+# ---- the same block, for completion tasks -----------------------------------------------
+
+COMPLETES = REMOTE + 'completion_model = "example-chat"\n'
+
+
+def test_a_completion_task_may_route_to_the_remote_provider(tmp_path):
+    path = _file(tmp_path, block=COMPLETES, doc_kind="openai-compatible",
+                 concept_label="openai-compatible",
+                 task_extra={"concept_label": 'model = "example-large"\n'})
+    routes = load_routing({}, path=path)
+    # The block's completion model, unless the task names its own. Never the embedding
+    # model, which belongs to the embed route alone.
+    assert routes["doc_kind"] == TaskRoute(provider="openai-compatible", model="example-chat")
+    assert routes["concept_label"] == TaskRoute(provider="openai-compatible",
+                                                model="example-large")
+    assert routes["embed"] == TaskRoute(provider="openai-compatible", model="example-embed")
+    assert routes["merge_judge"] == TaskRoute(provider="local")
+    assert load_provider_limits({}, path=path)["openai-compatible"] is None
+    described = InferenceRouter({}, path=path).describe()
+    assert "doc_kind→openai-compatible:example-chat" in described
+    assert "embed→openai-compatible:example-embed" in described
+
+
+def test_a_completion_route_with_no_model_to_ask_for_is_refused_by_task(tmp_path):
+    """The block as an embedder wrote it names only the embedding model. A completion task
+    routed to it is never handed that model: it is refused, by name, for having none."""
+    path = _file(tmp_path, concept_label="openai-compatible")
+    named = (r"\[task\.concept_label\] in .*inference\.toml: a completion task routed to "
+             r"openai-compatible needs a model: set completion_model")
+    for load in (load_routing, load_embedder_config, load_openai_endpoint, InferenceRouter):
+        with pytest.raises(RoutingError, match=named):
+            load({}, path=path)
+    # Its own model is enough, with no completion_model in the block.
+    own = _file(tmp_path, concept_label="openai-compatible",
+                task_extra={"concept_label": 'model = "example-large"\n'})
+    assert load_routing({}, path=own)["concept_label"].model == "example-large"
+
+
+@pytest.mark.parametrize("value", ['""', '"   "', "7", "true"])
+def test_the_completion_model_must_be_a_name(tmp_path, value):
+    path = _file(tmp_path, block=REMOTE + f"completion_model = {value}\n")
+    for load in (load_embedder_config, load_provider_limits):
+        with pytest.raises(RoutingError, match=r"inference\.toml: completion_model"):
+            load({}, path=path)
+
+
+def test_a_block_that_only_completes_needs_no_embedding_model_or_width(tmp_path):
+    """`model` and `dimensions` are the embedder's. With `embed` on the local server the
+    block needs its address and nothing else, and the embedder is still the local one."""
+    block = ('[provider.openai-compatible]\nurl = "https://example.com/v1"\n'
+             'completion_model = "example-chat"\n')
+    path = _file(tmp_path, embed_provider="local", block=block, doc_kind="openai-compatible")
+    assert load_routing({}, path=path)["doc_kind"] == TaskRoute(
+        provider="openai-compatible", model="example-chat")
+    assert load_embedder_config({}, path=path) == local_embedder_config()
+    assert load_openai_endpoint({}, path=path) == OpenAIEndpoint(
+        url="https://example.com/v1", api_key=None, completion_model="example-chat")
+    client = InferenceRouter({}, path=path).client_for("doc_kind")
+    assert isinstance(client, OpenAICompatibleCompletionClient)
+    assert (client.model, client._endpoint) == (
+        "example-chat", "https://example.com/v1/chat/completions")
+
+    # The same block is refused as soon as embed routes to it: now the two keys are needed.
+    with pytest.raises(RoutingError, match=r"inference\.toml: model, dimensions are required"):
+        load_routing({}, path=_file(tmp_path, block=block, doc_kind="openai-compatible"))
+    # And a key it does state is checked whoever routes there.
+    wide = _file(tmp_path, embed_provider="local", block=block + "dimensions = 768\n",
+                 doc_kind="openai-compatible")
+    with pytest.raises(RoutingError, match="1024"):
+        load_routing({}, path=wide)
+
+
+def test_a_completion_route_needs_the_provider_block_too(tmp_path):
+    path = _file(tmp_path, embed_provider="local", block="", doc_kind="openai-compatible")
+    with pytest.raises(RoutingError, match=r"task\.doc_kind.*provider\.openai-compatible"):
+        load_routing({}, path=path)
+
+
+def test_a_remote_completion_task_takes_no_timeout_and_no_effort(tmp_path):
+    """Its time limit is KB_INFERENCE_TIMEOUT, and `effort` is a `claude -p` flag."""
+    for line, match in (("timeout = 30\n", "timeout"), ('effort = "high"\n', "effort")):
+        path = _file(tmp_path, block=COMPLETES, doc_kind="openai-compatible",
+                     task_extra={"doc_kind": line})
+        with pytest.raises(RoutingError, match=rf"task\.doc_kind.*{match}"):
+            load_routing({}, path=path)
+
+
+def test_the_endpoint_is_read_as_a_reference_whichever_kind_routes_to_it(tmp_path):
+    assert load_openai_endpoint({}, path=str(SHIPPED)) is None
+    env = {"KB_EMBED_API_KEY": KEY}
+    embeds = load_openai_endpoint(env, path=_file(tmp_path))
+    assert embeds == OpenAIEndpoint(url="https://example.com/v1",
+                                    api_key=Secret.env("KB_EMBED_API_KEY"))
+    assert embeds.completion_model is None
+    assert KEY not in repr(embeds) and "<secret:env KB_EMBED_API_KEY>" in repr(embeds)
+    both = load_openai_endpoint(env, path=_file(tmp_path, block=COMPLETES))
+    assert both.completion_model == "example-chat"
+    router = InferenceRouter(env, path=_file(tmp_path, block=COMPLETES))
+    assert router.openai_endpoint == both
+    # The whole file is validated first, as every other loader does.
+    with pytest.raises(RoutingError, match="1024"):
+        load_openai_endpoint({}, path=_file(tmp_path, block=_setting("dimensions", "768")))
+
+
+# What an embed-only block resolved to before the block served completions, written out.
+# Each must still load to exactly this, and adding a completion model beside it must
+# change nothing the embedder reads.
+_EMBED_ONLY_BLOCKS = [
+    (REMOTE, EmbedderConfig(
+        provider="openai-compatible", model="example-embed", dimensions=1024,
+        query_instruction="", query_instruction_version=None, thresholds=None,
+        url="https://example.com/v1", api_key=Secret.env("KB_EMBED_API_KEY"),
+        send_dimensions=True)),
+    (_without("api_key"), EmbedderConfig(
+        provider="openai-compatible", model="example-embed", dimensions=1024,
+        query_instruction="", query_instruction_version=None, thresholds=None,
+        url="https://example.com/v1", api_key=None, send_dimensions=True)),
+    (REMOTE + ('confidence_strong = 0.7\nconfidence_weak = 0.6\n'
+               'query_instruction = "query: {q}"\nsend_dimensions = false\n'),
+     EmbedderConfig(
+        provider="openai-compatible", model="example-embed", dimensions=1024,
+        query_instruction="query: {q}",
+        query_instruction_version="custom-" + hashlib.sha256(b"query: {q}").hexdigest()[:12],
+        thresholds=ConfidenceThresholds(strong=0.7, weak=0.6),
+        url="https://example.com/v1", api_key=Secret.env("KB_EMBED_API_KEY"),
+        send_dimensions=False)),
+    (_setting("model", '"  example-embed  "') + 'query_instruction = ""\n', EmbedderConfig(
+        provider="openai-compatible", model="example-embed", dimensions=1024,
+        query_instruction="", query_instruction_version=None, thresholds=None,
+        url="https://example.com/v1", api_key=Secret.env("KB_EMBED_API_KEY"),
+        send_dimensions=True)),
+]
+
+
+@pytest.mark.parametrize("block, expected", _EMBED_ONLY_BLOCKS,
+                         ids=["plain", "no-key", "every-optional-key", "padded-model"])
+def test_an_embed_only_block_loads_to_the_config_it_always_did(tmp_path, block, expected):
+    path = _file(tmp_path, block=block)
+    assert load_embedder_config({}, path=path) == expected
+    assert load_routing({}, path=path)["embed"] == TaskRoute(
+        provider="openai-compatible", model="example-embed")
+    assert InferenceRouter({}, path=path).embedder_config == expected
+    beside = _file(tmp_path, block=block + 'completion_model = "example-chat"\n')
+    assert load_embedder_config({}, path=beside) == expected
 
 
 @pytest.mark.parametrize("provider", ["claude-cli", "anthropic", "agent"])
@@ -140,15 +288,6 @@ def test_a_refused_embed_route_names_the_task_and_the_provider(tmp_path, provide
     # Still says where `embed` may go, so the message carries its own fix.
     assert "(local, openai-compatible)" in str(caught.value)
     for load in (load_embedder_config, InferenceRouter):
-        with pytest.raises(RoutingError, match=named):
-            load({}, path=path)
-
-
-def test_a_refused_completion_route_names_the_task_and_the_provider(tmp_path):
-    path = _file(tmp_path, concept_label="openai-compatible")
-    named = (r"\[task\.concept_label\] in .*inference\.toml: "
-             r"openai-compatible is an embedding provider")
-    for load in (load_routing, load_embedder_config, InferenceRouter):
         with pytest.raises(RoutingError, match=named):
             load({}, path=path)
 
@@ -281,7 +420,7 @@ def test_a_remote_block_without_a_key_builds_a_client(tmp_path):
     assert isinstance(router.embedder(), OpenAICompatibleEmbeddingClient)
 
 
-def test_config_show_never_prints_the_embedder_key(monkeypatch, tmp_path, capsys):
+def test_config_show_never_prints_the_embedder_key(monkeypatch, tmp_path, never_written):
     """The config command reads no routing file and no variable a secret names. This pins
     that it stays so: nobody later teaches `show` to print the embedder's block with its
     key resolved."""
@@ -299,8 +438,7 @@ def test_config_show_never_prints_the_embedder_key(monkeypatch, tmp_path, capsys
     monkeypatch.setenv("KB_DATABASE_URL", "postgresql://unused")
     for args in (["show"], ["show", "--json"], ["check"]):
         assert config_main(args) == 0
-        captured = capsys.readouterr()
-        assert KEY not in captured.out and KEY not in captured.err
+        assert never_written(KEY).out != ""
 
 
 # ---- the router and the client factory --------------------------------------------------
@@ -370,9 +508,11 @@ def test_the_commented_example_in_the_shipped_file_loads(tmp_path):
 
 
 def test_the_shipped_file_shows_no_key_value():
+    """Its two commented examples each name a variable, and that is every key line."""
     text = SHIPPED.read_text()
     assert KEY not in text
-    assert re.findall(r"api_key\s*=\s*(.*)", text) == ['{ env = "KB_EMBED_API_KEY" }']
+    assert re.findall(r"api_key\s*=\s*(.*)", text) == [
+        '{ env = "KB_EMBED_API_KEY" }', '{ env = "KB_LLM_API_KEY" }']
 
 
 def test_no_routing_message_sends_the_reader_to_the_backfill_tool():

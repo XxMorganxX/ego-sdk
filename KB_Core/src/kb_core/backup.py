@@ -12,6 +12,7 @@ databases, and an install in `public`, are whole-database archives as they alway
 from __future__ import annotations
 
 import argparse
+import logging
 import os
 import re
 import shutil
@@ -28,6 +29,7 @@ from psycopg import sql
 from psycopg.conninfo import conninfo_to_dict, make_conninfo
 from psycopg.rows import dict_row
 
+from kb_core import logs
 from kb_core.config import ConfigError, database_target
 from kb_core.db import (
     MIGRATIONS_DIR,
@@ -52,6 +54,8 @@ def default_backup_dir(env=None, *, platform: str | None = None, home: Path | No
     base = Path(xdg) if os.path.isabs(xdg) else home / ".local" / "share"
     return base / "kb" / "backups"
 
+
+_log = logging.getLogger("kb_core.backup")
 
 STAMP = "%Y%m%dT%H%M%SZ"
 
@@ -173,7 +177,7 @@ def run_backups_report(registry: Registry, *, out_dir: Path, recipient: str,
         out = out_dir / t.database / backup_name(now)
         report.attempted.append(out.parent)
         if t.is_owner and owner_error is not None:
-            print(f"[kb-backup] {t.database}: FAILED: {owner_error}", file=sys.stderr)
+            _log.error(f"[kb-backup] {t.database}: FAILED: {owner_error}")
             report.failures.append((t.database, owner_error))
             continue
         scope = {"schema": owner_schema} if t.is_owner else {}
@@ -183,7 +187,7 @@ def run_backups_report(registry: Registry, *, out_dir: Path, recipient: str,
                                **scope))
         except Exception as exc:
             reason = _describe_failure(exc)
-            print(f"[kb-backup] {t.database}: FAILED: {reason}", file=sys.stderr)
+            _log.error(f"[kb-backup] {t.database}: FAILED: {reason}")
             report.failures.append((t.database, reason))
     return report
 
@@ -426,7 +430,7 @@ def restore(path: Path, *, into_dsn: str, identity: Path, run=None, env=None,
         os.unlink(use_list)
     stderr = _text(getattr(proc, "stderr", b""))
     if stderr.strip():
-        print(_redact(stderr.rstrip("\n")), file=sys.stderr)
+        _log.warning(_redact(stderr.rstrip("\n")))
     unexpected = unexpected_restore_errors(proc.returncode, stderr)
     if unexpected:
         raise RestoreError(f"{len(unexpected)} unexpected pg_restore error(s): "
@@ -441,6 +445,7 @@ def restore(path: Path, *, into_dsn: str, identity: Path, run=None, env=None,
 
 
 def main(argv: list[str] | None = None) -> int:
+    logs.configure_entry_point()
     ap = argparse.ArgumentParser(prog="kb-backup")
     sub = ap.add_subparsers(dest="cmd", required=True)
     sub.add_parser("run").add_argument(

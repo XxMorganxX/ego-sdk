@@ -9,9 +9,9 @@ graph) and their names blocked from re-promotion. Default is a dry preview; --ap
 from __future__ import annotations
 
 import argparse
-import os
 
-from kb_core.engine import Engine
+from kb_core import logs
+from kb_core.engine import start_schema, open_or_exit
 from kb_core.entities import instance_name_issue, normalize_entity_name
 from kb_core.inference_routing import InferenceRouter
 from kb_core.knowledge_base import KnowledgeBase
@@ -78,6 +78,7 @@ def apply_noise(kb: KnowledgeBase, rows: "list[dict]") -> int:
 
 
 def main() -> None:
+    logs.configure_entry_point()
     p = argparse.ArgumentParser(
         description="Demote code-symbol instances to inactive (reversible). "
                     "Default previews; --apply commits.")
@@ -85,12 +86,16 @@ def main() -> None:
     p.add_argument("--no-judge", action="store_true", help="deterministic name gate only")
     args = p.parse_args()
 
-    engine = Engine.open(dsn=os.environ["KB_DATABASE_URL"])
-    engine.migrate()
+    # No URL is passed: the engine takes KB_DATABASE_URL, or the `[database] url` of the
+    # kb.toml KB_CONFIG names, and raises KeyError naming the variable that is not set.
+    engine = open_or_exit("kb-denoise-instances")
+    start_schema(engine, "kb-denoise-instances")
     kb = engine.kb
     # engine.env, not the process environment: where a kb.toml relocates the routing file,
     # the judge is routed by that file, as it is in the daemon this cleans up after.
-    client = None if args.no_judge else InferenceRouter(engine.env).client_for("meaning_gate")
+    # usage=kb: the judge's tokens are counted in this database, like the daemon's.
+    client = (None if args.no_judge
+              else InferenceRouter(engine.env, usage=kb).client_for("meaning_gate"))
 
     rows = select_noise(kb, client)
     for r in rows:

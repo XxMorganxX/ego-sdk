@@ -93,15 +93,17 @@ def test_a_mismatch_skips_the_vector_and_the_node_still_finishes(kb, tmp_path):
     assert kb.embedding_identity() == OTHER
 
 
-def test_a_mismatch_is_reported_once_for_many_nodes(kb, tmp_path, capsys):
+def test_a_mismatch_is_reported_once_for_many_nodes(kb, tmp_path, caplog, engine_log):
     kb.check_embedding_identity(OTHER, record=True)
     for i in range(5):
         _note(kb, i)
     kb.flag_stale_enrichment()
-    capsys.readouterr()
+    caplog.clear()
     with fake_embeddings() as server:
         EnrichmentWorker(kb, [build_embedding_enricher(_remote_env(tmp_path, server), kb)]).run(limit=10)
-    assert capsys.readouterr().err.count("is not supported") == 1
+    [(level, message)] = engine_log("kb_core.knowledge_base")
+    assert level == "ERROR" and "is not supported" in message
+    assert message.startswith("[kb] embedding: this database's vectors were made by ")
 
 
 def test_backfill_stops_on_a_mismatch_instead_of_looping(kb, tmp_path):
@@ -154,7 +156,8 @@ def test_a_wrong_length_reply_stores_no_vector(kb, tmp_path):
 
 # ---- a default install, and the step from it to a remote embedder ------------------------
 
-def test_a_local_install_with_vectors_and_no_record_is_adopted_on_the_first_write(kb, capsys):
+def test_a_local_install_with_vectors_and_no_record_is_adopted_on_the_first_write(
+        kb, engine_log):
     old = _note(kb, 0)
     kb.set_embedding(old.id, [0.0] * 1024, embedded_hash="before-the-record-existed")
     new = _note(kb, 1)
@@ -167,18 +170,20 @@ def test_a_local_install_with_vectors_and_no_record_is_adopted_on_the_first_writ
     assert kb.embedding_identity() == EmbeddingIdentity(
         "local", "example-local-embed", 1024, QUERY_INSTRUCTION)
     assert kb.get(old.id).embedded_hash == "before-the-record-existed"   # nothing re-embedded
-    assert capsys.readouterr().err.count("adopted") == 1
+    assert engine_log("kb_core.knowledge_base") == [
+        ("INFO", "[kb] embedding: this database already held vectors and no embedder record; "
+                 "adopted them as local:example-local-embed (1024 dimensions)")]
 
 
 def test_switching_an_existing_local_install_to_a_remote_embedder_is_refused(
-        kb, tmp_path, capsys):
+        kb, tmp_path, caplog, engine_log):
     """The vectors of a database with no record were made by the local embedder. A remote
     one must not be recorded as their maker, and must be sent nothing."""
     old = _note(kb, 0)
     kb.set_embedding(old.id, [0.0] * 1024, embedded_hash="before-the-record-existed")
     new, seen = [_note(kb, i) for i in (1, 2)], []
     kb.flag_stale_enrichment()
-    capsys.readouterr()
+    caplog.clear()
     with fake_embeddings() as server:
         env = _remote_env(tmp_path, server)
         ran = EnrichmentWorker(kb, [_Marker(seen), build_embedding_enricher(env, kb)]).run(limit=10)
@@ -191,7 +196,9 @@ def test_switching_an_existing_local_install_to_a_remote_embedder_is_refused(
     assert all(kb.get(n.id).embedded_hash is None for n in new)
     assert kb.get(old.id).embedded_hash == "before-the-record-existed"
     assert kb.embedding_identity() is None
-    assert capsys.readouterr().err.count("is not supported") == 1
+    [(level, message)] = engine_log("kb_core.knowledge_base")
+    assert level == "ERROR" and "is not supported" in message
+    assert message.startswith("[kb] embedding: this database's vectors were made by the local ")
 
 
 def test_the_enrichers_build_with_the_local_server_down(kb, tmp_path):

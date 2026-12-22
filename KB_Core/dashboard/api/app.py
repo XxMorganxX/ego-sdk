@@ -18,23 +18,36 @@ from uuid import UUID, uuid4
 
 import anyio
 import psycopg
-from fastapi import (Depends, FastAPI, Header, HTTPException, Request, Response, WebSocket,
-                     WebSocketDisconnect)
-from fastapi.middleware.cors import CORSMiddleware
-from fastapi.middleware.gzip import GZipMiddleware
-from starlette.middleware.trustedhost import TrustedHostMiddleware
-from fastapi.responses import JSONResponse
+
+from kb_core import extras
+from kb_core import logs
+
+# FastAPI and Starlette come with the server extra. Without them this module still
+# imports; `create_app` raises the one-line MissingExtra and `main` exits with it.
+try:
+    from fastapi import (Depends, FastAPI, Header, HTTPException, Request, Response,
+                         WebSocket, WebSocketDisconnect)
+    from fastapi.middleware.cors import CORSMiddleware
+    from fastapi.middleware.gzip import GZipMiddleware
+    from starlette.middleware.trustedhost import TrustedHostMiddleware
+    from fastapi.responses import JSONResponse
+except ModuleNotFoundError as error:
+    _absent = extras.stand_in("server", "the dashboard API", error)
+    Depends = FastAPI = Header = HTTPException = Request = Response = _absent
+    WebSocket = WebSocketDisconnect = JSONResponse = _absent
+    CORSMiddleware = GZipMiddleware = TrustedHostMiddleware = _absent
 
 # The reply check by module name: `watch` alone would read as the websocket's local
 # `watch` coroutine below.
 from kb_core import db_browse, library_client, reply, skills
 from kb_core.cf_access import AuthRejected, CfAccessConfig, CfAccessVerifier, token_from_headers
 from kb_core.claude_auth import NOT_IN_USE, claude_auth_status, claude_cli_in_use
-from kb_core.config import ConfigError, config_path, load_config, require_supported
+from kb_core.config import (ConfigError, LoadedConfig, config_path, load_config,
+                            require_supported)
 from kb_core.concept_curation import (CURATION_SCHEMA, build_curation_prompt,
                                       describe_op, parse_curation)
 from kb_core.curation import CurationConflict, CurationService
-from kb_core.db import connect_async
+from kb_core.db import MigrationsPending, connect_async
 from kb_core.domain import Node, NodePatch, NodeRecord
 from kb_core.inference_probe import local_inference_in_use, routing_view
 from kb_core.inference_routing import InferenceRouter
@@ -50,12 +63,14 @@ from kb_core.entities import (
 )
 from kb_core.knowledge_base import ConsolidationBusy, KnowledgeBase
 from kb_core.paths import sanitize_slug
+from kb_core.engine import Engine, require_migrated
 from kb_core.tenancy import (TenantContext, TenantKBProxy, TenantPools, current_principal,
                              current_tenant, default_tenant_slug, require_tenant)
-from kb_core.tenants import OWNER_SLUG, Registry, Tenant, load_registry
+from kb_core.tenants import OWNER_SLUG, Registry, RegistryError, Tenant, load_registry
 from kb_core.validation import ValidationError
 
-log = logging.getLogger("kb-dashboard")
+# Written out: this module is also run as `__main__`.
+log = logging.getLogger("dashboard.api.app")
 
 _TREE_LIMIT = 100_000  # personal KB: load every node's metadata in one shot
 _CHANGE_CHANNEL = "kb_change"
@@ -518,9 +533,12 @@ def create_app(
     from KB_DASHBOARD_ALLOW_RELOGIN. `db_password_limiter` throttles wrong db-viewer
     passwords (a fresh FailedAttemptLimiter when omitted; also on app.state).
 
-    `owner_refusal` is set by `main()` when the owner's `kb.toml` does not load and the
-    registry has enabled tenants: every owner request is answered 503 with it, before the
-    owner's engine is opened or its file read, and every tenant is served as before."""
+    `owner_refusal` is set by `main()` when the registry has enabled tenants and the
+    owner cannot be served: its `kb.toml` does not load, reads the database URL from a
+    variable nothing sets, or (under `migrate = "manual"`) points at a schema that lacks
+    a migration. Every owner request is answered 503 with it, before the owner's engine
+    is opened or its file read, and every tenant is served as before."""
+    extras.require("server", "the dashboard API", "fastapi", "starlette")
     if isinstance(kb_or_pools, TenantPools):
         pools, fixed_ctx = kb_or_pools, None
         registry = registry or pools.registry
@@ -973,8 +991,12 @@ def create_app(
             # the process environment, as every install with no kb.toml does.
             ctx = current_tenant.get()
             engine = None if ctx is None else ctx.engine
+            # usage=kb: the call's tokens are counted in this tenant's database. The
+            # call is made under watch(brake=False) below, so it never writes the pause
+            # a token ceiling sets: a daemon's next call does.
             client = InferenceRouter(
-                os.environ if engine is None else engine.env).client_for("curate_parse")
+                os.environ if engine is None else engine.env,
+                usage=kb).client_for("curate_parse")
             sys_msg, usr_msg = build_curation_prompt(text, roster)
             # brake=False: a box a person types into must not pause a provider the
             # daemons ride, nor count toward their streak (one API process serves
@@ -1781,11 +1803,46 @@ def _registry_with_enabled_tenants() -> "Registry | None":
     return registry if _has_enabled_tenants(registry) else None
 
 
+def _owner_migrations_pending(registry: "Registry", loaded: "LoadedConfig") -> "str | None":
+    """For an owner whose `kb.toml` (`loaded`) says `[database] migrate = "manual"`: the
+    one line naming the migrations the owner's schema lacks, or None when it lacks none.
+    An engine is opened on the owner's database for this alone, with one connection, and
+    closed again; nothing is applied, and neither the policy nor a preference is read,
+    which stay the first owner request's to resolve. Called only under that setting, so
+    an install on `auto`, or with no `kb.toml`, opens nothing here.
+
+    Only that one answer is this check's. An owner's database that cannot be opened or
+    read at all (one that does not answer, one the engine refuses) is None here too: the
+    owner's first request meets the same fault and reports it, as it did before this
+    check existed, and the tenants are served."""
+    owner = registry.owner
+    try:
+        engine = Engine.open(loaded, dsn=registry.dsn_for(owner), max_size=1)
+    except Exception:
+        return None
+    try:
+        require_migrated(engine)
+    except MigrationsPending as exc:
+        return str(exc)
+    except Exception:
+        return None
+    finally:
+        engine.close()
+    return None
+
+
 def main() -> None:
     """Entry point: load the tenant registry, serve the dashboard API over HTTP. Tenant
     pools open (and migrate) lazily on each tenant's first request. With
     KB_DASHBOARD_AUTH=cf-access every request must carry a valid Access JWT whose email
-    the registry maps to a tenant; otherwise the API serves KB_TENANT (default owner)."""
+    the registry maps to a tenant; otherwise the API serves KB_TENANT (default owner).
+
+    Under `[database] migrate = "manual"` in the owner's `kb.toml` the owner's database is
+    never migrated here: a schema that lacks a migration is found once at start and
+    refused (`_owner_migrations_pending`). So is a `kb.toml` that reads the database URL
+    from a variable nothing sets, whatever `migrate` says: the owner has no address."""
+    logs.configure_entry_point()
+    extras.require_or_exit("server", "kb-dashboard-api", "fastapi", "starlette", "uvicorn")
     import uvicorn
 
     try:
@@ -1805,10 +1862,13 @@ def main() -> None:
     # kb.toml is named, nor in a tenant process. Tenants never read that file, so while
     # the registry has an enabled tenant the API starts for them and answers every owner
     # request with the reason instead.
-    registry = owner_refusal = None
+    registry = owner_refusal = owner_loaded = None
+    migrates_by_hand = False
     if config_path(os.environ) is not None:
         try:
-            require_supported(load_config(env=os.environ).config)
+            owner_loaded = load_config(env=os.environ)
+            require_supported(owner_loaded.config)
+            migrates_by_hand = owner_loaded.config.database.migrate == "manual"
         except ConfigError as exc:
             registry = _registry_with_enabled_tenants()
             if registry is None:
@@ -1818,6 +1878,32 @@ def main() -> None:
             owner_refusal = f"the owner's kb.toml does not load: {exc}"
     if registry is None:
         registry = load_registry()
+
+    def refuse_the_owner(reason: str) -> str:
+        # The rule of a kb.toml that does not load, for a fault found after it loaded:
+        # with no enabled tenant the API does not start; with one it starts for the
+        # tenants and answers every owner request with the line.
+        if not _has_enabled_tenants(registry):
+            print(f"refusing to start the dashboard API: {reason}", file=sys.stderr,
+                  flush=True)
+            raise SystemExit(1)
+        return reason
+
+    if owner_loaded is not None and owner_refusal is None:
+        # A kb.toml that loads can still name, for the database URL, a variable that
+        # nothing sets. The registry refuses the owner's address then, and would refuse
+        # it again on every owner request. Asked once here, with nothing opened.
+        try:
+            registry.dsn_for(registry.owner)
+        except RegistryError as exc:
+            owner_refusal = refuse_the_owner(str(exc))
+    if migrates_by_hand and owner_refusal is None:
+        # Under `[database] migrate = "manual"` the owner's engine applies nothing, and a
+        # schema that lacks a migration would refuse every owner request as it opens.
+        # Asked once here instead; the tenants' databases are migrated as ever.
+        pending = _owner_migrations_pending(registry, owner_loaded)
+        if pending is not None:
+            owner_refusal = refuse_the_owner(pending)
     pools = TenantPools(registry)
     verifier = _dashboard_verifier(os.environ)
     try:

@@ -1,0 +1,4 @@
+policy: shipped defaults (no policy.toml)
+[kb] embedding: the embedder local:example-embed returned a vector of 3 values, and every vector column is 1024 wide, so nothing was stored. The local model must return its native width: leave OLLAMA_EMBED_DIMENSIONS unset on the inference server.
+Traceback (most recent call last):
+kb_core.ingest.inference.EmbeddingDimensionError: the embedder local:example-embed returned a vector of 3 values, and every vector column is 1024 wide, so nothing was stored. The local model must return its native width: leave OLLAMA_EMBED_DIMENSIONS unset on the inference server.

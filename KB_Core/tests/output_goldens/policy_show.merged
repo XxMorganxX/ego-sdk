@@ -1,0 +1,66 @@
+policy: shipped defaults (no policy.toml)
+source: shipped defaults (no policy.toml)
+overlays: (none)
+{
+  "decay": [],
+  "projects": null,
+  "importance": {
+    "recency_half_life_days": 8.0,
+    "recency_floor": 0.65,
+    "access_saturation": 10.0
+  },
+  "concepts": {
+    "goal_window_days": 14,
+    "data_recency_half_life_days": 14.0,
+    "retrieval_recency_half_life_days": 7.0,
+    "recency_floor": 0.2
+  },
+  "taxonomy": {
+    "categories": [
+      {
+        "name": "person",
+        "kind": "person",
+        "description": "an individual human"
+      },
+      {
+        "name": "organization",
+        "kind": "organization",
+        "description": "a company, institution, group, club, nonprofit, or public body"
+      },
+      {
+        "name": "place",
+        "kind": "place",
+        "description": "a geographic or physical location"
+      },
+      {
+        "name": "event",
+        "kind": "event",
+        "description": "a meeting, call, milestone, or other dated occurrence"
+      },
+      {
+        "name": "project",
+        "kind": "project",
+        "description": "a bounded initiative, build effort, or engagement"
+      },
+      {
+        "name": "artifact",
+        "kind": "artifact",
+        "description": "a document, paper, titled work, or other produced thing"
+      },
+      {
+        "name": "concept",
+        "kind": "concept",
+        "description": "an abstract idea, method, principle, pattern, or problem area"
+      },
+      {
+        "name": "system",
+        "kind": "system",
+        "description": "a software system, tool, platform, or technical component"
+      }
+    ],
+    "kind_seeds": {}
+  },
+  "prompts": {
+    "overlay_dir": null
+  }
+}

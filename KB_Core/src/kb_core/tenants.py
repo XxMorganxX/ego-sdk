@@ -12,6 +12,7 @@ another database fails to connect instead of serving the wrong data.
 """
 from __future__ import annotations
 
+import logging
 import os
 import re
 import sys
@@ -21,6 +22,10 @@ import tomllib
 from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import quote, urlsplit, urlunsplit
+
+from kb_core import logs
+
+_log = logging.getLogger("kb_core.tenants")
 
 OWNER_SLUG = "owner"
 SLUG_RE = re.compile(r"^[a-z][a-z0-9_]{1,30}$")
@@ -243,9 +248,24 @@ class Registry:
         """The DSN this tenant's database answers on. Host, port and query always follow
         the environment (KB_DATABASE_URL when set: every service, every test). The owner
         connects with the environment's credentials; a tenant ONLY with its own role and
-        password, never the owner's (RegistryError if it has none)."""
+        password, never the owner's (RegistryError if it has none).
+
+        Without KB_DATABASE_URL, a process that reads a kb.toml (KB_CONFIG names one)
+        takes the URL that file's `[database] url` names, as the engine does: the owner's
+        database is the one the kb.toml points at, and never an address built from other
+        variables behind its back. When the file names a variable of the host's own and
+        nothing sets it, the owner's DSN is refused (RegistryError naming the variable).
+        Only an install with no kb.toml, or one whose kb.toml leaves the engine's own
+        variable in place, still gets the address built on DB_HOST_PORT below."""
         env = self._env if env is None else env
         base = env.get("KB_DATABASE_URL")
+        if not base:
+            base, unset = _kb_toml_database_url(env)
+            if unset is not None and tenant.is_owner:
+                raise RegistryError(
+                    f"the kb.toml this process reads takes the database URL from {unset}, "
+                    "which is not set; set it (the owner's database is never looked for "
+                    "at an address built from other variables)")
         if base and tenant.is_owner:
             return base
         if not tenant.is_owner and not (tenant.db_role and tenant.db_password):
@@ -282,11 +302,32 @@ class Registry:
             try:
                 fresh = load_registry(self._path, env=self._env)
             except RegistryError as exc:
-                print(f"WARNING: {self._path} reload failed, keeping previous registry: {exc}",
-                      file=sys.stderr, flush=True)
+                _log.warning(f"WARNING: {self._path} reload failed, keeping previous "
+                             f"registry: {exc}")
                 self._mtime = mtime
                 return
             self._owner, self._tenants, self._mtime = fresh._owner, fresh._tenants, mtime
+
+
+def _kb_toml_database_url(env) -> tuple[str | None, str | None]:
+    """`(url, unset)` for `Registry.dsn_for` when KB_DATABASE_URL is not set: the URL the
+    kb.toml this process reads names (`kb_core.config.database_url`), or None; and, when
+    that file names a variable of the host's own that is not set, the variable's name.
+
+    `(None, None)` when no kb.toml is named, in a tenant process (which never reads the
+    owner's), and for a kb.toml that does not load: its refusal belongs to whatever opens
+    the engine with it, and a process that serves tenants beside a broken owner config
+    keeps the addresses it had. Imported here, not at the top: the config package loads
+    pydantic and the policy module, which a caller that only parses the registry does
+    not need."""
+    from kb_core.config import ConfigError, database_url
+    try:
+        url, variable = database_url(env)
+    except ConfigError:
+        return None, None
+    if url:
+        return url, None
+    return None, (None if variable == "KB_DATABASE_URL" else variable)
 
 
 def core_root() -> Path | None:
@@ -340,6 +381,7 @@ def load_registry(path: Path | str | None = None, env=None) -> Registry:
 def main(argv: list[str] | None = None) -> int:
     """`python -m kb_core.tenants dsn <slug>` prints the DSN; `env <slug>` prints the
     KEY=VALUE lines kb-svc.sh exports in tenant mode."""
+    logs.configure_entry_point()
     argv = sys.argv[1:] if argv is None else argv
     if len(argv) != 2 or argv[0] not in ("dsn", "env"):
         print("usage: python -m kb_core.tenants dsn|env <slug>", file=sys.stderr)

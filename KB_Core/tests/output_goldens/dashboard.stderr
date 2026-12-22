@@ -1,0 +1,5 @@
+[dashboard] KB_DB_VIEWER_PASSWORD is a placeholder value; generate one with: openssl rand -hex 16. The database browser, MCP tool switches and Claude relogin stay locked (503) until it is fixed.
+policy: shipped defaults (no policy.toml)
+healthz: inference check failed
+Traceback (most recent call last):
+urllib.error.HTTPError: HTTP Error 500: Internal Server Error

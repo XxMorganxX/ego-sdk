@@ -187,7 +187,7 @@ class FailingRun(FakeRun):
         return p
 
 
-def test_one_failing_database_does_not_stop_the_others(tmp_path, capsys):
+def test_one_failing_database_does_not_stop_the_others(tmp_path, capsys, entry_point_logging):
     report = B.run_backups_report(_registry(), out_dir=tmp_path, recipient="age1xyz",
                                   now=datetime(2026, 10, 9, tzinfo=timezone.utc), run=FailingRun(),
                                   env={"KB_PG_BIN": "/pg/bin"})
@@ -285,7 +285,7 @@ class SecretLeakingRun(FakeRun):
         return super().__call__(argv, check=check, **kw)
 
 
-def test_failure_log_and_report_never_carry_the_dsn_password(tmp_path, capsys):
+def test_failure_log_and_report_never_carry_the_dsn_password(tmp_path, capsys, entry_point_logging):
     report = B.run_backups_report(_registry(), out_dir=tmp_path, recipient="age1xyz",
                                   run=SecretLeakingRun(), env={"KB_PG_BIN": "/pg/bin"})
     err = capsys.readouterr().err
@@ -383,7 +383,8 @@ def test_only_the_known_benign_errors_are_allowlisted():
         "pg_restore: error: could not execute query: ERROR:  must be owner of extension vector"]
 
 
-def test_restore_with_only_allowlisted_errors_migrates_verifies_and_succeeds(tmp_path, capsys):
+def test_restore_with_only_allowlisted_errors_migrates_verifies_and_succeeds(tmp_path, capsys,
+                                                                             entry_point_logging):
     seen = []
 
     def post_restore(dsn):
@@ -395,7 +396,8 @@ def test_restore_with_only_allowlisted_errors_migrates_verifies_and_succeeds(tmp
     assert "operator does not exist: public.ltree" in capsys.readouterr().err  # still shown to the operator
 
 
-def test_restore_fails_on_any_error_outside_the_allowlist_and_does_not_migrate(tmp_path, capsys):
+def test_restore_fails_on_any_error_outside_the_allowlist_and_does_not_migrate(tmp_path, capsys,
+                                                                               entry_point_logging):
     seen = []
     stderr = MEASURED_STDERR + OTHER_ERROR + "pg_restore: error: postgresql://u:SECRET@localhost/x\n"
     with pytest.raises(B.RestoreError) as e:

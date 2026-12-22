@@ -20,6 +20,9 @@ Quickstart.
 - [Prompt preferences](setup/recipes/preferences.md): the typed `[preferences]` section of
   `kb.toml`, what each setting changes and where it is rendered, what is not
   configurable, each refusal, and when a change reaches notes already processed
+- [Routing the engine's log](setup/recipes/logging.md): the loggers a host application
+  gives a handler and a level, what the installed commands write by default, and what
+  `KB_LOG_FORMAT` and `KB_LOG_LEVEL` change
 - [Embedding the engine in your own application](setup/sdk-quickstart.md): install the
   `ego-os` package from a git URL, write a `kb.toml` and a connector, run `kb serve`,
   and attach an agent with `kb mcp --attach`, with no checkout
@@ -46,7 +49,6 @@ Quickstart.
 - [KB_MCP](../KB_MCP/README.md): the MCP server and its tools
 - [KB_Retrieval](../KB_Retrieval/README.md): retrieval strategies
 - [KB_Inference](../KB_Inference/README.md): the local model server
-- [KB_Frontend](../KB_Frontend/README.md): the dashboard
 - [KB_Core dashboard API](../KB_Core/dashboard/README.md)
 - [KB_Agent](../KB_Agent/README.md): the agent for hosted setups
 - [KB_SDK](../KB_SDK/README.md): the `ego-os` package and the `kb` command, for a host
@@ -64,6 +66,3 @@ Quickstart.
 
 [CONTRIBUTING](../CONTRIBUTING.md) · [Code of conduct](../CODE_OF_CONDUCT.md) ·
 [Security policy](../SECURITY.md) · [Changelog](../CHANGELOG.md)
-
-[How this repository is published](publishing.md): the allowlist mirror, `kb-publish`'s
-checks, and how a pull request travels back upstream with `kb-import-pr`.

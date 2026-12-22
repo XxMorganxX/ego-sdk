@@ -1,0 +1,28 @@
+WARNING: KB_INFERENCE_PROVIDER is set but no longer read; routing lives in inference.toml
+[reanalyzed] inference routing: classify_memory→claude-cli:example-model [≤2], concept_label→claude-cli:example-model [≤2], curate_parse→claude-cli:example-model [≤2], describe_entity→claude-cli:example-model [≤2], discover_classes→claude-cli:example-model [≤2], doc_kind→local, embed→local, entity_gate→claude-cli:example-model [≤2], extract_entities→claude-cli:example-model [≤2], meaning_gate→claude-cli:example-model [≤2], merge_judge→claude-cli:example-model [≤2]
+[reanalyzed] KB_Inference http://127.0.0.1:<port>: ollama=up model_available=True
+[reanalyzed] embedding enrichment (recrawl): enabled
+[reanalyzed] up — sources=['agent'] batch=10 period=0s passes=['entity_gate', 'extract_entities', 'doc_kind']
+[reanalyzed] cursor adoption failed; tick skipped: database unavailable
+Traceback (most recent call last):
+RuntimeError: database unavailable
+[reanalyzed] adopted current vocabulary for 42 node(s)
+[reanalyzed] dependency hash failed; tick skipped: database unavailable
+Traceback (most recent call last):
+RuntimeError: database unavailable
+[reanalyzed] re-analyzed 0 node(s), 0 changed
+[reanalyzed] analysis failed for 00000000-0000-4000-8000-00000000000a: the model process ended
+Traceback (most recent call last):
+RuntimeError: the model process ended
+[reanalyzed] bad reply for 00000000-0000-4000-8000-00000000000b: extract_entities on claude-cli:example-model: entities[0].types: expected a list of strings
+[reanalyzed] claude-cli unavailable: session limit reached; 00000000-0000-4000-8000-00000000000c left due, batch stopped
+[reanalyzed] re-analyzed 2 node(s), 0 changed
+[reanalyzed] ignoring malformed re-crawl request: 'not-a-node-id'
+[reanalyzed] paused: claude-cli until <date>
+[reanalyzed] manual re-crawl 00000000-0000-4000-8000-00000000000d: 0 node(s)
+[reanalyzed] paused: claude-cli until <date>
+[reanalyzed] re-analyzed 0 node(s), 0 changed
+[reanalyzed] wake channel dropped: the connection is lost; reconnecting
+[reanalyzed] paused: claude-cli until <date>
+[reanalyzed] re-analyzed 0 node(s), 0 changed
+[reanalyzed] shutting down

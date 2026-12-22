@@ -330,7 +330,7 @@ def test_what_earlier_passes_wrote_stays_after_a_later_bad_reply(kb):
     assert caught.value.report["passes"] == ["summary"]
 
 
-def test_the_failure_names_the_place_and_never_the_value(kb, capsys):
+def test_the_failure_names_the_place_and_never_the_value(kb, never_logged):
     node = _note(kb)
     reply = '{"entities": [{"name": "SECRET-WORD", "types": "SECRET-WORD"}]}'
     with pytest.raises(MalformedReply) as caught:
@@ -340,8 +340,7 @@ def test_the_failure_names_the_place_and_never_the_value(kb, capsys):
     rows = kb.ingest_log(event="reply_malformed")
     assert len(rows) == 1
     assert "SECRET-WORD" not in json.dumps(rows[0]["detail"])
-    out = capsys.readouterr()
-    assert "SECRET-WORD" not in out.out + out.err
+    never_logged("SECRET-WORD")
 
 
 def test_a_note_whose_pass_keeps_failing_has_a_vector_from_the_first_try_and_ends_done(

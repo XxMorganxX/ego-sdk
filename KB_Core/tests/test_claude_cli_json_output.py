@@ -25,9 +25,9 @@ import pytest
 # imports it LAZILY inside build_inference_client, so it is never a module attribute
 # there. Same split test_anthropic_client.py's imports already use.
 from kb_core.ingest.anthropic_client import AnthropicInferenceClient
-from kb_core.ingest.claude_cli_client import ClaudeCliInferenceClient
+from kb_core.ingest.claude_cli_client import _TRANSIENT_MARKERS, ClaudeCliInferenceClient
 from kb_core.ingest.inference import (HTTPInferenceClient, InferenceError,
-                                      build_inference_client)
+                                      ProviderUnavailable, build_inference_client)
 
 
 class _Proc:
@@ -306,6 +306,58 @@ def test_json_mode_nonzero_exit_message_is_byte_identical_to_text_mode():
 
     assert str(json_exc.value) == str(text_exc.value)
     assert str(json_exc.value) == f"claude CLI exited 1: {QUOTA}"
+
+
+def _outage(marker: str) -> str:
+    """A failure text holding one of the client's outage markers, in the mixed case the
+    CLI prints, with a reset time the client can read."""
+    return f"Claude says: {marker.capitalize()} · resets 4:50pm (Europe/Berlin)"
+
+
+def _raised(proc, **client) -> InferenceError:
+    with pytest.raises(InferenceError) as caught:
+        ClaudeCliInferenceClient(runner=FakeRunner(proc), **client).complete("S", "U")
+    return caught.value
+
+
+@pytest.mark.parametrize("marker", _TRANSIENT_MARKERS)
+def test_json_mode_calls_a_quota_or_auth_outage_provider_unavailable_as_text_mode_does(marker):
+    """A daily ceiling turns JSON mode on for every routed `claude -p`. A session limit or
+    a lost sign-in must then still be an outage of the provider, which defers the note and
+    pauses enrichment, and never a failure of the note. Every marker text mode knows, with
+    a non-zero exit: as a result envelope, and as plain text printed before any envelope."""
+    text = _raised(_Proc(returncode=1, stdout=_outage(marker)))
+    assert isinstance(text, ProviderUnavailable) and text.provider == "claude-cli"
+    for stdout in (_envelope(is_error=True, subtype="error", result=_outage(marker)),
+                   _outage(marker)):
+        via_json = _raised(_Proc(returncode=1, stdout=stdout), output_format="json")
+        assert type(via_json) is ProviderUnavailable
+        assert str(via_json) == str(text)
+        assert via_json.provider == text.provider
+        assert (via_json.until is None) == (text.until is None)
+
+
+@pytest.mark.parametrize("marker", _TRANSIENT_MARKERS)
+def test_json_mode_exit_zero_with_is_error_is_provider_unavailable_for_quota_and_auth(marker):
+    """Exit 0 and `is_error`: the shape text mode cannot see at all. It is the same
+    outage, with the reset time read from the envelope's own text."""
+    text = _raised(_Proc(returncode=1, stdout=_outage(marker)))
+    via_json = _raised(_Proc(returncode=0, stdout=_envelope(
+        is_error=True, subtype="error", result=_outage(marker))), output_format="json")
+    assert type(via_json) is ProviderUnavailable
+    assert _outage(marker) in str(via_json)
+    assert via_json.provider == "claude-cli"
+    assert (via_json.until is None) == (text.until is None)
+
+
+def test_json_mode_keeps_an_ordinary_failure_ordinary_not_provider_unavailable():
+    """Only the outage texts defer. A command that failed for another reason, or an error
+    envelope that says something else, is a failure of the call in either mode."""
+    for proc in (_Proc(returncode=1, stdout="boom"),
+                 _Proc(returncode=1, stdout=_envelope(is_error=True, result="boom")),
+                 _Proc(returncode=0, stdout=_envelope(is_error=True, result="boom"))):
+        error = _raised(proc, output_format="json")
+        assert type(error) is InferenceError
 
 
 def test_a_nonzero_exit_with_a_non_json_body_still_reads_like_text_mode():

@@ -1,3 +1,7 @@
+import json
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
 import pytest
 
 from kb_core.ingest.anthropic_client import DEFAULT_MODEL, AnthropicInferenceClient
@@ -76,6 +80,74 @@ def test_complete_wraps_transport_errors_as_inference_error():
     client = AnthropicInferenceClient(client=fake)
     with pytest.raises(InferenceError):
         client.complete("s", "u")
+
+
+def _messages_stub(stop_reason: str, text: str) -> tuple[ThreadingHTTPServer, list[dict]]:
+    """A local server that answers POST /v1/messages as the Messages API does, with one
+    text block and the given stop reason. Returns it and the request bodies it received."""
+    seen: list[dict] = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            if self.path != "/v1/messages":
+                self.send_error(404)
+                return
+            seen.append(body)
+            reply = json.dumps({
+                "id": "msg_stub", "type": "message", "role": "assistant",
+                "model": body["model"], "content": [{"type": "text", "text": text}],
+                "stop_reason": stop_reason, "stop_sequence": None,
+                "usage": {"input_tokens": 3, "output_tokens": 2},
+            }).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(reply)))
+            self.end_headers()
+            self.wfile.write(reply)
+
+        def log_message(self, *args):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return server, seen
+
+
+@pytest.mark.parametrize("stop_reason", ["end_turn", "max_tokens"])
+def test_the_installed_anthropic_package_carries_a_call_and_its_reply(stop_reason):
+    """Every other test here injects a fake, so none of them runs the `anthropic`
+    package this environment holds. This one builds its real client, pointed at a local
+    stub and never at the network, so a release of the package that changes how a call
+    is sent or how a reply is read fails here, on whichever version is installed."""
+    import anthropic
+
+    from kb_core.reply import MalformedReply
+
+    server, seen = _messages_stub(stop_reason, '{"a": 1}')
+    try:
+        real = anthropic.Anthropic(
+            api_key="test", base_url=f"http://127.0.0.1:{server.server_address[1]}",
+            max_retries=0)
+        client = AnthropicInferenceClient(model="claude-sonnet-5", max_tokens=64, client=real)
+        # Without a schema the text is returned whatever the stop reason.
+        assert client.complete("SYS", "USER") == '{"a": 1}'
+        if stop_reason == "max_tokens":
+            # With one, a reply cut at the token limit is incomplete JSON and is refused.
+            with pytest.raises(MalformedReply) as cut:
+                client.complete("SYS", "USER", schema={"type": "object"})
+            assert cut.value.cut_off
+        else:
+            assert client.complete("SYS", "USER", schema={"type": "object"}) == '{"a": 1}'
+        real.close()
+    finally:
+        server.shutdown()
+        server.server_close()
+    assert len(seen) == 2
+    sent = {"model": "claude-sonnet-5", "max_tokens": 64, "system": "SYS",
+            "messages": [{"role": "user", "content": "USER"}]}
+    assert {key: seen[0][key] for key in sent} == sent
+    assert seen[1]["system"].startswith("SYS") and '"type": "object"' in seen[1]["system"]
 
 
 def test_build_inference_client_defaults_to_local_http():

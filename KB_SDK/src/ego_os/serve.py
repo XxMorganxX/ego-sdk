@@ -25,23 +25,32 @@ what exits: a mistake in the config would be the same error printed every thirty
 for ever. So everything that would stop a child at start-up is checked here first, in this
 order, and the first failure is one line on stderr and exit status 1:
 
-1. The config and its sources, exactly as `kb config check` judges them. Every child
+1. The optional packages the selection needs. `consolidate` needs the `graph` extra;
+   `mcp` needs the `server` extra, and so does `ingest` when the receiver is on. A
+   service whose packages are not installed is never left out quietly: the start is
+   refused with the line every missing extra gives (`kb_core.extras.message`), which
+   names the requirement to install, followed by how to run without that service.
+2. The config and its sources, exactly as `kb config check` judges them. Every child
    loads the same file.
-2. The database URL: the variable the config reads it from must be set. No child falls
+3. The database URL: the variable the config reads it from must be set. No child falls
    back to an address built from other variables, because none is given the chance.
-3. The receiver's key, when the ingest daemon is selected and the receiver is on. The
+4. The receiver's key, when the ingest daemon is selected and the receiver is on. The
    daemon refuses a missing, short or placeholder key.
-4. The MCP listener's host, when the listener is selected. It is served without
+5. The MCP listener's host, when the listener is selected. It is served without
    authentication, and the MCP library checks the Host header of a request (what stops a
    web page in a browser on the same machine from reaching it) only for a listener bound
    to `127.0.0.1`, `localhost` or `::1`. Any other host is refused, another loopback
    address included.
-5. The ports of the listener and of the receiver: something already listening there
+6. The ports of the listener and of the receiver: something already listening there
    would make the child fail to bind.
-6. The inference routing file and the remote embedder's key variable. A daemon and the
-   listener both refuse to start with a routing file that does not validate or a key
-   variable that is unset.
-7. The policy file, which every child loads, and what a selected daemon reads from the
+7. The inference routing file and the key variable of its OpenAI-compatible endpoint. A
+   daemon and the listener both refuse to start with a routing file that does not
+   validate, and, while embedding is on, with the key variable of a remote embedder
+   unset. With the LLM passes on, the same variable unset is also refused when a
+   completion task routes to that endpoint: a daemon would stop at the first client it
+   builds. Off means nothing is asked, a key included: with the passes off no completion
+   provider is, and with embedding off no embedding provider is.
+8. The policy file, which every child loads, and what a selected daemon reads from the
    enrichment file and the prompt directory as it starts: the passes (ingest and
    reanalysis), the meaning judge's prompt (ingest, unless `KB_INSTANCE_MEANING_GATE` is
    `off`), and the concept and area labellers' prompts (consolidation). A prompt is
@@ -52,7 +61,7 @@ order, and the first failure is one line on stderr and exit status 1:
    that are some but not all of the ones a re-crawl reason needs (the daemon finishes
    with none and stops at start with only some). With the LLM passes off the ingest
    daemon reads neither its passes nor the meaning judge's prompt, and neither is checked.
-8. The config's `[preferences]`, when it sets any, exactly as an engine opened with it
+9. The config's `[preferences]`, when it sets any, exactly as an engine opened with it
    applies them when it builds its `KnowledgeBase`, which every child does: the
    categories are added to the policy's taxonomy, and each preference must have a place
    to render in the prompts the install sends. A preference with nowhere to render (a
@@ -68,19 +77,34 @@ endpoint and the status or the width; the key and the text are never in it.
 
 Then the database is opened and migrated, once, in this process. An unreachable database,
 a database the engine must not install itself in and a failed migration are refusals too,
-and the children start against a schema that is already current.
+and the children start against a schema that is already current. With `[database]
+migrate = "manual"` nothing is applied here or by any child: a schema that lacks a
+migration is a refusal that names the missing versions and `kb migrate`, the command
+that applies them, and no child is started.
 
 **What is only a warning.** An inference provider that is routed to and does not answer
 fails the tasks sent to it, which are retried; the services have other work, and the
 provider may simply come up later. So it is said on stderr and the start goes on. The
-question asked of a provider to learn whether it is there carries no text.
+question asked of a provider to learn whether it is there carries no text. With the LLM
+passes off the completion tasks are not counted: a provider that only they route to is
+not asked, and no line names them. With embedding off `embed` is not counted either: an
+install that never configured an embedder is told nothing about the local inference
+server its routing file still names.
+
+The `claude` command-line tool is a provider too, and has no address to try. With the LLM
+passes on and a completion task routed to `claude-cli`, the command is asked whether it is
+signed in (`claude auth status`, which sends nothing to a model), and one line names the
+tasks when it is not found, its sign-in cannot be read, it is signed out, or its sign-in
+ends within seven days. The line says how to sign in, and never holds a token or an
+address. It is a warning for the same reason: the tasks are retried, and signing in needs
+no restart. With the passes off the command is never run.
 
 **Each child's environment** is this process's own, with:
 
-- `KB_DATABASE_URL` set to the URL the config points at. The MCP server takes the owner's
-  database from that variable and otherwise builds an address on the local machine, so a
-  config that reads the URL from a variable of the host's own would send that one child
-  to another database. The daemons resolve the same URL either way.
+- `KB_DATABASE_URL` set to the URL the config points at, so that the URL this command
+  resolved, checked and migrated is the one every child opens. Each child would resolve
+  the same URL from the config file by itself; the variable is what every one of them
+  reads first.
 - `KB_CONFIG` set to the config file in use, so a child reads the file this command
   chose, the one in the working directory included; removed when there is no file.
 - `KB_SUPERVISOR=none`, which tells the health check that neither launchd nor systemd
@@ -122,13 +146,14 @@ import io
 import os
 import socket
 import sys
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import redirect_stderr
 
 import psycopg
 from psycopg.conninfo import conninfo_to_dict
 
 from ego_os.attach import listener_url
+from kb_core import extras
 from kb_core.config import (
     ConfigError,
     LoadedConfig,
@@ -137,10 +162,23 @@ from kb_core.config import (
     tenant_process,
 )
 from kb_core.config.cli import check_loaded, check_preferences_loaded
-from kb_core.db import SchemaRefusal
-from kb_core.engine import Engine, engine_env, policy_error_for
-from kb_core.inference_probe import PROBE_TIMEOUT, probe_remote_embed, unreachable_providers
-from kb_core.inference_routing import RoutingError, load_embedder_config
+from kb_core.db import SchemaRefusal, pending_migrations
+from kb_core.engine import Engine, engine_env, migrate_at_start, policy_error_for
+from kb_core.inference_probe import (
+    PROBE_TIMEOUT,
+    claude_cli_unready,
+    probe_remote_embed,
+    unreachable_providers,
+)
+from kb_core.inference_routing import (
+    COMPLETION,
+    TASKS,
+    RoutingError,
+    load_embedder_config,
+    load_openai_endpoint,
+    load_routing,
+)
+from kb_core.ingest.daemon import receiver_switch
 from kb_core.ingest.llm import load_passes, passes_for_phase
 from kb_core.ingest.receiver import InsecureSecretError, require_secret
 from kb_core.policy import PolicyError, load_policy
@@ -281,6 +319,8 @@ def start_up_checks(loaded: LoadedConfig, services: Sequence[str],
     one loopback connection per configured port."""
     config = loaded.config
 
+    _check_extras(services, loaded)
+
     try:
         check_loaded(loaded)
     except ConfigError as exc:
@@ -318,10 +358,12 @@ def start_up_checks(loaded: LoadedConfig, services: Sequence[str],
     # The routing as the children will read it: the file `[files] inference` names when
     # the config names one. Loading the embedder's settings validates the whole file
     # first, as a daemon does. Only the file and the key's presence are examined; no
-    # client is built here, and the embedder is never asked anything by this check.
+    # client is built here, and no provider is asked anything by this check.
     view = engine_env(config, env)
     try:
         embedder = load_embedder_config(view)
+        routes = load_routing(view)
+        endpoint = load_openai_endpoint(view)
     except RoutingError as exc:
         raise ServeRefusal(str(exc)) from exc
     except (OSError, ValueError) as exc:
@@ -329,10 +371,25 @@ def start_up_checks(loaded: LoadedConfig, services: Sequence[str],
         # directory, a file this process may not read. Each stops a daemon just the same.
         raise ServeRefusal("the inference routing file does not load "
                            f"({type(exc).__name__}: {exc})") from exc
+    # The embedder's key, asked for only while the install embeds. With embedding off no
+    # child builds an embedder, so none reads the variable and none would stop for it.
     key = embedder.api_key
-    if key is not None and not (key.resolve(view) or "").strip():
+    if (config.embedding.enabled and key is not None
+            and not (key.resolve(view) or "").strip()):
         raise ServeRefusal(f"the inference routing names {key.env_name} for the embedding "
                            "endpoint's key, and that variable is not set")
+    # The same endpoint's completion tasks, which run only with the LLM passes on. Off,
+    # nothing is asked of a completion provider, so its key is not asked for either.
+    completes = sorted(name for name, route in routes.items()
+                       if TASKS[name].kind == COMPLETION
+                       and route.provider == "openai-compatible")
+    key = endpoint.api_key if endpoint is not None else None
+    if (config.enrichment.llm_passes and completes and key is not None
+            and not (key.resolve(view) or "").strip()):
+        raise ServeRefusal(
+            f"the inference routing names {key.env_name} for the key of the "
+            f"openai-compatible endpoint, which {', '.join(completes)} route to, and "
+            "that variable is not set")
 
     _check_policy_and_prompts(services, view, loaded, env)
 
@@ -344,6 +401,39 @@ def start_up_checks(loaded: LoadedConfig, services: Sequence[str],
     except PolicyError as exc:
         raise ServeRefusal(str(exc)) from exc
     return dsn
+
+
+def _check_extras(services: Sequence[str], loaded: LoadedConfig) -> None:
+    """Refuse a selection that needs optional packages this install does not hold.
+
+    One refusal, for the first service found short, which also says when the selection
+    needs the other extra too and how to run without. A service is never dropped to make
+    the start succeed. For the receiver, "how to run without" is the switch that applies:
+    with no kb.toml the receiver is on by default and a variable turns it off, so the
+    line names the variable and not a config setting nobody wrote."""
+    short: list[tuple[str, str]] = []       # (extra, what needs it)
+    leave_out: list[str] = []               # how to run without each
+    if "consolidate" in services and extras.missing("graph"):
+        short.append(("graph", "the consolidate service of kb serve"))
+        leave_out.append("consolidate")
+    if "mcp" in services and extras.missing("server", "kb_mcp", "mcp"):
+        short.append(("server", "the mcp service of kb serve"))
+        leave_out.append("mcp")
+    without = [f"kb serve --except {','.join(leave_out)}"] if leave_out else []
+    if ("ingest" in services and loaded.config.ingest.receiver.enabled
+            and extras.missing("server", "fastapi", "starlette", "uvicorn")):
+        on, off = receiver_switch(loaded)
+        short.append(("server", f"the push receiver of kb serve ({on})"))
+        without.append(off)
+    if not short:
+        return
+    extra, feature = short[0]
+    line = extras.message(extra, feature)
+    also = sorted({other for other, _ in short} - {extra})
+    if also:
+        line += (f" This selection needs [{also[0]}] as well: 'ego-os[graph,server]' "
+                 f"holds both.")
+    raise ServeRefusal(f"{line} To run without: {' and '.join(without)}.")
 
 
 def _check_policy_and_prompts(services: Sequence[str], view: Mapping[str, str],
@@ -434,7 +524,23 @@ def _in_use(host: str, port: int) -> bool:
         return False
 
 
-def migrate_database(loaded: LoadedConfig, dsn: str, env: Mapping[str, str]) -> list[str]:
+def apply_migrations(engine: Engine) -> list[str]:
+    """What `kb migrate` runs on the engine it opened: every pending migration is
+    applied, whatever `[database] migrate` says, and the versions applied are returned.
+    Under `manual` this command is the step that applies them."""
+    return engine.migrate()
+
+
+def list_pending(engine: Engine) -> list[str]:
+    """What `kb migrate --list` runs on the engine it opened: the versions the database
+    lacks, in the order they would be applied. It reads and applies nothing."""
+    with engine.pool.connection() as conn:
+        return pending_migrations(conn, schema=engine.schema)
+
+
+def migrate_database(loaded: LoadedConfig, dsn: str, env: Mapping[str, str], *,
+                     action: Callable[[Engine], list[str]] = migrate_at_start,
+                     doing: str = "the migration") -> list[str]:
     """Apply the pending migrations in this process and return their names.
 
     Through the engine, like every process that migrates: the engine opens the
@@ -444,6 +550,13 @@ def migrate_database(loaded: LoadedConfig, dsn: str, env: Mapping[str, str]) -> 
     must not be installed into stops the command once instead of stopping every child
     again and again. The pool it opens holds one connection and is closed before this
     returns.
+
+    `action` is what is run on the opened engine, and its result is returned. Left out,
+    it is what every entry point does at start (`kb_core.engine.migrate_at_start`): the
+    migrations are applied, unless the config says `[database] migrate = "manual"`, and
+    then a schema that lacks one is a refusal naming what is missing. `kb migrate` passes
+    its own (`apply_migrations`, `list_pending`) and so shares every refusal below, word
+    for word. `doing` names the action in the one line a failure inside it is given.
 
     Raises `ServeRefusal` for a URL the driver cannot read, a database that does not
     answer, one the engine refuses to start in, and a migration that fails. The text
@@ -467,7 +580,7 @@ def migrate_database(loaded: LoadedConfig, dsn: str, env: Mapping[str, str]) -> 
     try:
         engine = Engine.open(loaded, dsn=dsn, max_size=1, env=env)
         try:
-            return engine.migrate()
+            return action(engine)
         finally:
             engine.close()
     except SchemaRefusal as exc:
@@ -478,7 +591,7 @@ def migrate_database(loaded: LoadedConfig, dsn: str, env: Mapping[str, str]) -> 
         raise ServeRefusal(
             f"the database {variable} names cannot be reached ({reason(exc)})") from exc
     except psycopg.Error as exc:
-        raise ServeRefusal(f"the migration failed in the database {variable} names "
+        raise ServeRefusal(f"{doing} failed in the database {variable} names "
                            f"({type(exc).__name__}: {reason(exc)})") from exc
 
 
@@ -506,8 +619,14 @@ def remote_embedder_check(loaded: LoadedConfig, env: Mapping[str, str], *,
 
 def inference_warnings(loaded: LoadedConfig, env: Mapping[str, str], *,
                        timeout: float = 5.0) -> list[str]:
-    """One line for each inference provider the routing sends a task to and that does
-    not answer: the local inference server, a remote embedder. Empty when all answer.
+    """One line for each inference provider the routing sends a task in use to and that
+    does not answer: the local inference server, an OpenAI-compatible endpoint. Empty
+    when all answer.
+
+    With `[enrichment] llm_passes = false` the completion tasks are not in use: a provider
+    that only they route to is not asked, and no line names them. With `[embedding]
+    enabled = false` the same holds for `embed`: the install has no embedder, so the
+    local inference server its routing names for `embed` is not asked and not named.
 
     Never a reason to stop. The routing was loaded by `start_up_checks`, so reading it
     again here does not fail; a provider is asked whether it is there with a request that
@@ -516,7 +635,49 @@ def inference_warnings(loaded: LoadedConfig, env: Mapping[str, str], *,
         f"the {found.provider} inference provider is unreachable at {found.target} "
         f"({found.detail}); tasks that need it: {', '.join(found.tasks)}; "
         "they fail until it answers"
-        for found in unreachable_providers(engine_env(loaded.config, env), timeout=timeout)
+        for found in unreachable_providers(
+            engine_env(loaded.config, env), timeout=timeout,
+            completions=loaded.config.enrichment.llm_passes,
+            embedding=loaded.config.embedding.enabled)
+    ]
+
+
+def claude_cli_warnings(loaded: LoadedConfig, env: Mapping[str, str], *,
+                        timeout: float = 5.0) -> list[str]:
+    """One line when the LLM passes are on, a completion task routes to `claude-cli`, and
+    the `claude` command is not found, cannot say whether it is signed in, is signed out,
+    or has a sign-in that ends within days. The line names every such task and the two
+    ways to sign in. Empty otherwise.
+
+    Two wordings, because they are two conditions. A command that is missing, cannot be
+    read or is signed out "is not ready", and its tasks "fail until it is". A command
+    that is signed in and gives an end of its sign-in within days "is signed in, with an
+    end in sight": its tasks run, and the line says so, and never that they fail.
+
+    Never a reason to stop, as for a provider that does not answer: the tasks fail and
+    are retried, and signing in needs no restart. With `[enrichment] llm_passes = false`
+    nothing is asked and the command is not run. It is found and run with `env`, the
+    environment the children are given, so the answer is about the `claude` they would
+    run; `claude auth status` sends no text to a model, and the line holds no credential
+    and no address."""
+    if not loaded.config.enrichment.llm_passes:
+        return []
+    found = claude_cli_unready(engine_env(loaded.config, env), timeout=timeout)
+    if found is None:
+        return []
+    tasks = ", ".join(found.tasks)
+    if found.serving:
+        return [
+            f"the {found.provider} inference provider is signed in, with an end in sight "
+            f"({found.detail}); tasks that run through it: {tasks}; they run until the "
+            "sign-in ends; sign in again before then with claude auth login, or set "
+            "CLAUDE_CODE_OAUTH_TOKEN from claude setup-token"
+        ]
+    return [
+        f"the {found.provider} inference provider is not ready ({found.detail}); "
+        f"tasks that need it: {tasks}; they fail until it is; "
+        "sign in with claude auth login, or set CLAUDE_CODE_OAUTH_TOKEN from "
+        "claude setup-token"
     ]
 
 
@@ -550,7 +711,7 @@ def main(config: str | None = None, *, only: str | None = None,
     except (ConfigError, ServeRefusal) as exc:
         _say(str(exc))
         return 1
-    for line in inference_warnings(loaded, env):
+    for line in (*inference_warnings(loaded, env), *claude_cli_warnings(loaded, env)):
         _say(f"warning: {line}")
 
     where = loaded.path if loaded.path is not None else "the environment (no kb.toml)"

@@ -1,0 +1,3 @@
+[kb-healthcheck] WARNINGS (1):
+  - provider claude-cli paused until <date> UTC (session limit reached) — enrichment deferring; resumes automatically
+[kb-healthcheck] ok — {"enrichment_failed": 0, "enrichment_retry_pending": 0, "enrichment_failed_last_1h": 0, "enrichment_failed_transient_last_1h": 0, "enrichment_failed_bad_reply_last_1h": 0, "active_concepts": 0, "placeholder_concepts": 0, "stale_processing": 0, "provider_pauses": [{"provider": "claude-cli", "until": "<date>", "reason": "session limit reached"}], "bad_replies": {"last_24h": [], "last_24h_total": 0, "notes_with_failed_pass": 0, "subjects_at_limit": {}, "brakes": []}, "inference": "ok", "claude_auth": {"level": "unused", "days_left": null}, "tenants": {}, "log_sizes_mb": {}}

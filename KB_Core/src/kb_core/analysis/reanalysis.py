@@ -10,12 +10,14 @@ RECRAWL_PASS_FOR_REASON. A node's own content is not one of those inputs: a cont
 is the enrichment lane's job (enriched_hash), not this crawl's.
 """
 
-import traceback
+import logging
 
 from kb_core.domain import AGENT_SOURCE
 from kb_core.ingest.inference import ProviderUnavailable
 from kb_core.knowledge_base import KnowledgeBase
 from kb_core.reply import MalformedReply
+
+_log = logging.getLogger(__name__)
 
 # Which recrawl pass each due-reason can change the answer of. extract_entities can only
 # assign ACTIVE types, so the active class vocabulary is its sole moving input; doc_kind is
@@ -47,8 +49,7 @@ class ReanalysisWorker:
         for prov in sorted(self._gate):
             until = self._kb.provider_paused(prov)
             if until is not None:
-                print(f"[reanalyzed] paused: {prov} until {until:%Y-%m-%d %H:%M%z}",
-                      flush=True)
+                _log.info(f"[reanalyzed] paused: {prov} until {until:%Y-%m-%d %H:%M%z}")
                 return True
         return False
 
@@ -109,18 +110,18 @@ class ReanalysisWorker:
                 self._kb.pause_provider(exc.provider, until=exc.until,
                                         reason=f"{type(exc).__name__}: {exc}")
                 self._gate.add(exc.provider)
-                print(f"[reanalyzed] {exc.provider} unavailable: {exc}; "
-                      f"{node.id} left due, batch stopped", flush=True)
+                _log.warning(f"[reanalyzed] {exc.provider} unavailable: {exc}; "
+                             f"{node.id} left due, batch stopped")
                 return processed, changed
             except Exception as exc:
                 # One node's failure must not abort the batch — but it must be SEEN:
                 # a bare swallow here turns any systemic breakage (dead CLI, schema
                 # drift, missing column) into an indistinguishable silent no-op.
-                print(f"[reanalyzed] analysis failed for {node.id}: {exc}", flush=True)
-                traceback.print_exc()
+                _log.warning(f"[reanalyzed] analysis failed for {node.id}: {exc}",
+                             exc_info=True)
                 ok = False
             if ok and bad is not None:
-                print(f"[reanalyzed] bad reply for {node.id}: {bad}", flush=True)
+                _log.warning(f"[reanalyzed] bad reply for {node.id}: {bad}")
                 ok = False
             if ok and self._kb.recrawl_fingerprint(node.id) != before:
                 changed += 1
@@ -156,8 +157,8 @@ class ReanalysisWorker:
             class_hash = self._kb.active_class_hash()
             kind_hash = self._kb.doc_kind_vocab_hash()
         except Exception as exc:
-            print(f"[reanalyzed] dependency hash failed; tick skipped: {exc}", flush=True)
-            traceback.print_exc()
+            _log.warning(f"[reanalyzed] dependency hash failed; tick skipped: {exc}",
+                         exc_info=True)
             self.last_changed = 0
             return 0
         due = self._kb.due_for_reanalysis(self._sources, class_hash=class_hash,

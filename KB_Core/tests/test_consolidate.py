@@ -146,12 +146,51 @@ def test_consolidation_clients_resolve_via_inference_toml(routing_toml):
         embedding_client.client, HTTPInferenceClient)
 
 
-def test_retired_concept_label_env_warns(routing_toml, capsys):
+def test_with_embedding_off_consolidation_builds_no_embedder(routing_toml, tmp_path):
+    """Embedding off is an install with no embedder: the second client is the marker for
+    that, never an embedder and never None (which a pass reads as "embed with the
+    labelling client"). A remote embedder's key variable is not read, so one that is
+    unset stops nothing."""
+    from kb_core.consolidate import NO_EMBEDDER, build_consolidation_clients
+    from kb_core.ingest.claude_cli_client import ClaudeCliInferenceClient
+    from tests.fake_embeddings import remote_routing
+
+    for value in ("0", "false", ""):
+        label_client, embedding_client = build_consolidation_clients(
+            {"KB_INFERENCE_ROUTING": routing_toml, "KB_EMBED_ENABLED": value})
+        assert isinstance(label_client, ClaudeCliInferenceClient)
+        assert embedding_client is NO_EMBEDDER
+
+    remote = remote_routing(tmp_path, "https://example.com/v1")
+    assert "KB_EMBED_API_KEY" in open(remote, encoding="utf-8").read()
+    _, embedding_client = build_consolidation_clients(
+        {"KB_INFERENCE_ROUTING": remote, "KB_EMBED_ENABLED": "0"})
+    assert embedding_client is NO_EMBEDDER
+
+
+def test_a_pass_with_no_embedder_keeps_its_concepts_and_counts_no_embed_failure(kb):
+    """The labelling client is never used as an embedder in its place, the concepts are
+    kept with no vector, and that is not a failure: nothing is counted or reported."""
+    from kb_core.consolidate import NO_EMBEDDER
+
+    _seed_two_projects(kb)
+    label_client = LabelOnlyClient()            # its embed() fails the test when called
+    r = run_once(kb, label_client, embedding_client=NO_EMBEDDER, min_memories=3)
+    assert r["kept"] == 2 and label_client.completions == 2
+    assert r["embed_failures"] == 0 and r["embed_error"] is None
+    concepts = kb.active_concepts()
+    assert sorted(c["name"] for c in concepts) == ["Alpha project", "Beta project"]
+    assert kb.concept_embeddings([c["id"] for c in concepts]) == {}
+
+
+def test_retired_concept_label_env_warns(routing_toml, engine_log):
     from kb_core.consolidate import build_consolidation_clients
 
     build_consolidation_clients({"KB_INFERENCE_ROUTING": routing_toml,
                                  "KB_CONCEPT_LABEL_PROVIDER": "anthropic"})
-    assert "KB_CONCEPT_LABEL_PROVIDER is set but no longer read" in capsys.readouterr().out
+    assert engine_log("kb_core.inference_routing") == [
+        ("WARNING", "WARNING: KB_CONCEPT_LABEL_PROVIDER is set but no longer read; routing "
+                    "lives in inference.toml")]
 
 
 def test_second_run_carries_concept_ids(kb):

@@ -45,8 +45,11 @@ def _clean_environment(monkeypatch, tmp_path):
 
 
 def _owner_file(tmp_path, body: str, files: str = ""):
+    """The owner's `kb.toml`, with the LLM passes on: left out they are off, and the
+    owner's preferences would then have nowhere to render."""
     path = tmp_path / "kb.toml"
-    path.write_text('[database]\nschema = "public"\n' + files + body, encoding="utf-8")
+    path.write_text('[database]\nschema = "public"\n' + files
+                    + "[enrichment]\nllm_passes = true\n" + body, encoding="utf-8")
     return path
 
 

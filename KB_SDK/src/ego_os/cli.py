@@ -1,12 +1,33 @@
 """The `kb` command: one entry point for a host that installed `ego-os`.
 
     kb --version
+    kb init [--config PATH] [--force] [--database-url-env NAME] [--llm {openai-compatible,anthropic,claude-code,none}] [--embed {openai-compatible,none}]
+    kb init [--url URL] [--key-env NAME] [--llm-model MODEL] [--embed-model MODEL] [--embed-dimensions N]
     kb config check [PATH] [--config PATH]
     kb config show  [PATH] [--config PATH] [--json] [--prompts] [--prompt NAME]
     kb sync SOURCE [--config PATH] [--no-prune] [--dry-run]
+    kb migrate [--config PATH] [--list]
+    kb usage [--config PATH] [--days N] [--json]
     kb mcp [--config PATH]
     kb mcp --attach [--url URL] [--wait SECONDS] [--config PATH]
     kb serve [--config PATH] [--only A,B] [--except A,B]
+
+`init` writes the config a new install starts from: a `kb.toml` and, when the install is
+to use a model, the `inference.toml` beside it. All of it is in `ego_os.init`. Its two
+lines above are one command; the second holds the options that describe an
+OpenAI-compatible endpoint. It reads no config, so its `--config` is its own and names the
+file to write. `--llm` and `--embed` say what runs the LLM passes and what embeds, and
+each is `none` when nothing is chosen; at a terminal the command asks for what no option
+gave. It names secrets and never holds one: the database URL and a key are written as the
+name of the variable that holds each. `--llm claude-code` runs the passes on the `claude`
+command the developer installed and signed in, for their own KB; a product or service
+that serves other people uses an API key. The command is asked whether it is signed in,
+and when it is not, or is not found, the files are written with the passes off, the two
+ways to sign in are printed, and the exit status is still 0. No token is asked for,
+written or printed. Exit status 0 when the files were written, 1 with
+one `kb init: ...` line when it refuses (a file that exists and no `--force`, an embedding
+model whose vectors are not 1024 wide, an endpoint that rejects the embed), 2 for a usage
+error. Nothing written below about which config a command reads applies to it.
 
 `config`, `sync` and `mcp` each hand over to a command that already exists and add no
 behaviour of their own: `config` is `python -m kb_core.config`, `sync` is `kb-mcp-sync`
@@ -21,8 +42,9 @@ itself in (`kb_core.db.SchemaRefusal`: a role that reaches the host's tables, a 
 extension it may not create) is not a mistake on the command line, so it is not a usage
 error, and it is not a fault in the program, so it is not a traceback. It is printed as
 `kb serve` prints it, the problem and then the fix under the command's name, and the
-exit status is 1. The older command, run under its own name, still stops with the
-refusal as its error.
+exit status is 1. So is a config that switches telemetry on where the OpenTelemetry API
+cannot be imported: one line naming `ego-os[telemetry]`, status 1, no usage text. The
+older command, run under its own name, still stops with the refusal as its error.
 
 `mcp --attach` is a different program under the same name: it starts no server and
 opens no database, and only relays the client on its standard streams to a listener that
@@ -35,6 +57,30 @@ it: it adopts no config, writes no variable and needs no URL.
 services. All of it is in `ego_os.serve`; what is decided here is only that a service
 name it does not know is a usage error, reported before anything is read.
 
+`migrate` applies the migrations the database lacks and prints each version it applied,
+one per line, or `nothing to apply`. It applies them whatever `[database] migrate` says:
+with `manual` no other command does, each refuses to start on a schema that lacks one, and
+this is the operator's step. `--list` prints what the database lacks, one version per
+line, or `none pending`, and applies nothing; its exit status is 0 either way. Exit
+status 1, with one message under `kb migrate:`, is a database that cannot be reached, one
+the engine must not install itself in, a migration that failed, or a config that
+switches telemetry on where the OpenTelemetry API cannot be imported; the message never
+holds the database URL. It opens the database as `kb serve` does before its children
+start (`ego_os.serve.migrate_database`), so the refusals are the same words.
+
+`usage` prints the token counts the engine recorded for its model and embedding calls
+(`kb_core.llm_usage`): one line per UTC day, provider, task and model of the last
+`--days` days (7 unless given), with the calls, the calls whose tokens the provider did
+not report, and the four kinds of token; then, per provider, today's total against its
+daily ceiling (`daily_tokens` in inference.toml) or `no ceiling`; then every provider
+pause in force, with its reason. `--json` prints the same as one JSON object. It reads
+and never writes: it applies no migration, and under `[database] migrate = "manual"` it
+refuses a schema that lacks one as every other command does. Exit status 1, with one
+message under `kb usage:`, is a database that cannot be reached or that has no
+`llm_usage` table yet (the message names migration `0065_llm_usage` and `kb migrate`),
+a routing file that cannot be read, and a config that switches telemetry on where the
+OpenTelemetry API cannot be imported; the message never holds the database URL.
+
 **Which config.** The path given on the command line, else the file `KB_CONFIG` names,
 else `kb.toml` in the working directory when there is one, else none (the environment and
 `sources.toml`, as an install without a `kb.toml` is configured). The working-directory
@@ -42,8 +88,9 @@ step is this command's alone and is decided by `kb_core.config.command_config_pa
 older commands still read a file only when it is named.
 
 **`--config` belongs to each subcommand** (`kb sync tickets --config kb.toml`). One parent
-parser carries the option and every subcommand lists it, so it is spelt and described the
-same everywhere.
+parser carries the option and every subcommand that reads a config lists it, so it is
+spelt and described the same everywhere. `kb init` has its own, which names the file it
+writes.
 
 **What this process writes into its own environment, and why.** `kb sync` and `kb mcp`
 are one-shot processes that end by calling an entry point which reads the process
@@ -57,20 +104,21 @@ those entry points already take it:
   a variable left in the shell, must not turn it into a second listener instead. A
   variable that is present outranks the file, which is what makes this hold.
 - `KB_DATABASE_URL` is set to the URL `[database] url` points at (`kb mcp`), when that
-  variable is not in the environment already. The MCP server never reads `[database] url`:
-  it takes the owner's database from `KB_DATABASE_URL` and, without it, from an address
-  it builds on the local machine. A config that names a variable of the host's own would
-  otherwise be synced into one database by `kb sync` and served from another by `kb mcp`.
-  `kb sync` needs no such write, because its entry point takes the URL as an argument.
+  variable is not in the environment already. The MCP server takes the owner's database
+  from the tenant registry, which reads `KB_DATABASE_URL` first, so the URL this command
+  resolved, and refused to start without, is the one served. (Started by itself with
+  `KB_CONFIG`, the server resolves the same URL from the file.) `kb sync` needs no such
+  write, because its entry point takes the URL as an argument.
 
 Nothing else is written, and `kb config` writes nothing: it passes the path as an
 argument. `kb serve` writes nothing either: it builds each child's environment as a new
-mapping and leaves its own alone.
+mapping and leaves its own alone. Nor do `kb migrate` and `kb usage`: each opens the
+engine itself, with the config it loaded, and hands over to no entry point.
 
-**The database URL is required.** `kb sync` and `kb mcp` both refuse, as a usage error
-naming the variable the config reads the URL from, when that variable is not set. Neither
-falls back to an address built from other variables; `kb-mcp` run under its own name
-still does.
+**The database URL is required.** `kb sync`, `kb migrate`, `kb usage` and `kb mcp` all
+refuse, as a usage error naming the variable the config reads the URL from, when that
+variable is not set. None of them falls back to an address built from other variables; `kb-mcp` run under
+its own name still does.
 
 **Imports.** Only the standard library is imported at the top. Each subcommand imports
 the code it runs when it runs, so a subcommand never pays for another's imports.
@@ -125,6 +173,58 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--version", action=_Version)
     commands = parser.add_subparsers(dest="command", required=True, metavar="COMMAND")
 
+    # The choices are the module's own tuples, so the parser, its help and the questions
+    # the command asks list the same names in the same order. Importing it costs nothing:
+    # it loads the standard library only.
+    from ego_os.init import CLAUDE_CODE_BOUNDARY, EMBED_CHOICES, LLM_CHOICES
+
+    init = commands.add_parser(
+        "init", help="write the kb.toml, and the inference routing, of a new install",
+        description="Write the config a new install starts from: a kb.toml and, when a "
+                    "model is chosen, the inference.toml beside it. A key, a token and "
+                    "the database URL are named by the variable that holds each and are "
+                    "never asked for, written or printed. Questions are asked only at a "
+                    "terminal, and only for what no option gave. Nothing is written "
+                    "unless both files validate; the database is not connected to. Exit "
+                    "1 for a file that already exists (without --force), an embedding "
+                    "model whose vectors are not 1024 wide, and an endpoint that rejects "
+                    "the embed.")
+    # Its own --config: this command reads no config, it writes one.
+    init.add_argument("--config", metavar="PATH", default=None,
+                      help="the kb.toml to write (default: kb.toml in the working "
+                           "directory); the routing file is written beside it, as "
+                           "inference.toml")
+    init.add_argument("--force", action="store_true",
+                      help="replace a kb.toml or an inference.toml that is already there")
+    init.add_argument("--database-url-env", metavar="NAME", default=None,
+                      help="the environment variable the database URL is read from "
+                           "(default KB_DATABASE_URL); the URL itself is never written")
+    init.add_argument("--llm", choices=LLM_CHOICES, default=None,
+                      metavar="{" + ",".join(LLM_CHOICES) + "}",
+                      help="what runs the LLM passes: an OpenAI-compatible endpoint, the "
+                           "Anthropic API (key in ANTHROPIC_API_KEY), claude-code (the "
+                           "claude command you installed and signed in; no token is "
+                           "asked for or written), or none (the default: no LLM pass "
+                           "runs). " + CLAUDE_CODE_BOUNDARY)
+    init.add_argument("--embed", choices=EMBED_CHOICES, default=None,
+                      metavar="{" + ",".join(EMBED_CHOICES) + "}",
+                      help="what embeds, for search by meaning: an OpenAI-compatible "
+                           "endpoint, or none (the default: search is by words)")
+    init.add_argument("--url", metavar="URL", default=None,
+                      help="the address of the OpenAI-compatible endpoint, such as "
+                           "https://example.com/v1; one endpoint serves --llm and --embed")
+    init.add_argument("--key-env", metavar="NAME", default=None,
+                      help="the environment variable that holds that endpoint's key; "
+                           "leave it out for an endpoint that needs none")
+    init.add_argument("--llm-model", metavar="MODEL", default=None,
+                      help="with --llm openai-compatible: the model that runs the passes")
+    init.add_argument("--embed-model", metavar="MODEL", default=None,
+                      help="with --embed openai-compatible: the embedding model")
+    init.add_argument("--embed-dimensions", metavar="N", type=int, default=None,
+                      help="the width of that model's vectors, when you know it; any "
+                           "width but 1024, the width of every vector column, is refused")
+    init.set_defaults(run=_init, parser=init)
+
     config = commands.add_parser(
         "config", help="check or print the config a command would run with",
         description="Check or print the engine config this environment resolves to.")
@@ -138,9 +238,11 @@ def _parser() -> argparse.ArgumentParser:
                        help="the same as --config; give one of the two")
     check.set_defaults(run=_config, parser=check)
     show = actions.add_parser(
-        "show", parents=[common], help="print every resolved value and where it came from",
-        description="Print every resolved value and where it came from. A secret is shown "
-                    "as its reference, never as its value.")
+        "show", parents=[common], help="print the resolved values and where each came from",
+        description="Print the resolved values and where each came from. A secret is shown "
+                    "as its reference, never as its value. A preference is printed once "
+                    "something sets it, enrichment.llm_passes when it is false and "
+                    "database.migrate when it is manual.")
     show.add_argument("path", nargs="?", metavar="PATH",
                       help="the same as --config; give one of the two")
     show.add_argument("--json", action="store_true", dest="as_json",
@@ -161,6 +263,35 @@ def _parser() -> argparse.ArgumentParser:
                       help="keep what the source no longer yields, whatever its setting")
     sync.add_argument("--dry-run", action="store_true", help="report what would change; write nothing")
     sync.set_defaults(run=_sync, parser=sync)
+
+    migrate = commands.add_parser(
+        "migrate", parents=[common],
+        help="apply the migrations the database lacks, or list them",
+        description="Apply the migrations the database lacks and print each one applied, "
+                    "whatever [database] migrate says. With migrate = \"manual\" no other "
+                    "command applies them: each refuses to start on a schema that lacks "
+                    "one, and this command is the operator's step. Exit 1 for a database "
+                    "that cannot be reached or must not be installed into, and for a "
+                    "migration that fails.")
+    migrate.add_argument("--list", action="store_true", dest="list_only",
+                         help="print the migrations the database lacks and apply nothing")
+    migrate.set_defaults(run=_migrate, parser=migrate)
+
+    usage = commands.add_parser(
+        "usage", parents=[common],
+        help="print the token counts recorded for the engine's model calls",
+        description="Print the tokens the engine's model and embedding calls used, as "
+                    "each provider reported them: one line per UTC day, provider, task "
+                    "and model, then today's total per provider against its daily "
+                    "ceiling, then every provider pause in force. A call whose tokens "
+                    "the provider did not report is counted as unknown and adds none. "
+                    "Reads only. Exit 1 for a database that cannot be reached or that "
+                    "lacks the llm_usage table (run kb migrate).")
+    usage.add_argument("--days", metavar="N", type=_days, default=7,
+                       help="how many UTC days to print, today included (default 7)")
+    usage.add_argument("--json", action="store_true", dest="as_json",
+                       help="print one JSON object instead of lines")
+    usage.set_defaults(run=_usage, parser=usage)
 
     mcp = commands.add_parser(
         "mcp", parents=[common],
@@ -207,13 +338,41 @@ def _seconds(text: str) -> float:
     return seconds
 
 
+def _days(text: str) -> int:
+    """The value of `--days`: a whole number of days, one or more."""
+    try:
+        days = int(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError("must be a whole number of days") from None
+    if days < 1:
+        raise argparse.ArgumentTypeError("must be a whole number of days, one or more")
+    return days
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """Run one `kb` subcommand and return its exit status.
 
     A usage error leaves through `SystemExit(2)`, as argparse reports one, and so do
     `--help` and `--version` with status 0."""
+    # Imported here: importing this module loads no part of the engine, and this one
+    # module of it holds the standard library only.
+    from kb_core import logs
+    logs.configure_entry_point()
     args = _parser().parse_args(argv)
     return args.run(args)
+
+
+# ---- kb init ----------------------------------------------------------------------------
+
+def _init(args: argparse.Namespace) -> int:
+    """`kb init`: write a new install's config. Everything is the command's own
+    (`ego_os.init.run`), its usage errors included; what is decided here is only that
+    questions are asked when the standard input is a terminal, and never otherwise."""
+    from pathlib import Path
+
+    from ego_os import init
+
+    return init.run(args, os.environ, Path.cwd(), init.terminal_ask())
 
 
 # ---- the config a command runs with -----------------------------------------------------
@@ -223,17 +382,25 @@ def _adopt_config(explicit: str | None, parser: argparse.ArgumentParser) -> Load
 
     The entry points `kb sync` and `kb mcp` hand over to read `KB_CONFIG` from the process
     environment, so the file chosen here is written there, as its resolved path. It is
-    loaded here first: a file that cannot be read or does not validate is a usage error
-    under this command's name, reported before anything else starts."""
-    from kb_core.config import ConfigError, command_config_path, load_config
-
-    try:
-        loaded = load_config(command_config_path(explicit))
-    except ConfigError as exc:
-        parser.error(str(exc))
+    loaded here first (`_load_config`): a file that cannot be read or does not validate
+    is a usage error under this command's name, reported before anything else starts."""
+    loaded = _load_config(explicit, parser)
     if loaded.path is not None:
         os.environ["KB_CONFIG"] = str(loaded.path)
     return loaded
+
+
+def _load_config(explicit: str | None, parser: argparse.ArgumentParser) -> LoadedConfig:
+    """Resolve and load the config this command runs with, writing nothing: the path
+    given, else the file `KB_CONFIG` names, else `kb.toml` in the working directory, else
+    none. A file that cannot be read or does not validate is a usage error under the
+    command's name."""
+    from kb_core.config import ConfigError, command_config_path, load_config
+
+    try:
+        return load_config(command_config_path(explicit))
+    except ConfigError as exc:
+        parser.error(str(exc))
 
 
 def _database_url(loaded: LoadedConfig, parser: argparse.ArgumentParser) -> str:
@@ -322,6 +489,144 @@ def _sync(args: argparse.Namespace) -> int:
         return 1
 
 
+# ---- kb migrate -------------------------------------------------------------------------
+
+def _migrate(args: argparse.Namespace) -> int:
+    """`kb migrate`: apply the migrations the database lacks, or with `--list` only name
+    them.
+
+    The config and the database URL are resolved as `kb sync` resolves them, and a file
+    that cannot be read or a URL variable that is not set is a usage error. Nothing is
+    written into the environment: no entry point is handed over to. The database
+    is opened by the function `kb serve` opens it with before its children start, so a
+    database that does not answer, one the engine refuses and a migration that fails are
+    each the one line that command gives, under this command's name, and exit status 1.
+    None of them holds the database URL.
+
+    Nothing here reads `[database] migrate`: this is the command an operator runs under
+    `manual`, and under `auto` it does what the next start would have done."""
+    loaded = _load_config(args.config, args.parser)
+    dsn = _database_url(loaded, args.parser)
+
+    from ego_os import serve
+    from kb_core import telemetry
+    from kb_core.config import ConfigError
+
+    action, doing, nothing = (
+        (serve.list_pending, "reading the pending migrations", "none pending")
+        if args.list_only else (serve.apply_migrations, "the migration", "nothing to apply"))
+    try:
+        versions = serve.migrate_database(loaded, dsn, os.environ, action=action, doing=doing)
+    except ConfigError as exc:
+        # A config no engine can be opened with: the same answer `kb sync` gives it.
+        if exc.field == telemetry.CONFIG_FIELD:   # a missing extra: one line, status 1
+            print(f"kb migrate: {exc}", file=sys.stderr, flush=True)
+            return 1
+        args.parser.error(str(exc))
+    except serve.ServeRefusal as exc:
+        print(f"kb migrate: {exc}", file=sys.stderr, flush=True)
+        return 1
+    for version in versions:
+        print(version)
+    if not versions:
+        print(nothing)
+    return 0
+
+
+# ---- kb usage ---------------------------------------------------------------------------
+
+def _usage(args: argparse.Namespace) -> int:
+    """`kb usage`: print the token counts the engine recorded, and where each provider
+    stands against its daily ceiling.
+
+    The config and the database URL are resolved as `kb migrate` resolves them, and the
+    database is opened by the same function, so a database that does not answer and one
+    the engine refuses are each the one line that command gives, under this command's
+    name, with exit status 1 and never the database URL. Nothing is applied: under
+    `[database] migrate = "manual"` a schema that lacks a migration is refused
+    (`kb_core.engine.require_migrated`), and under `auto` a database that has no
+    `llm_usage` table yet is answered with the migration that creates it.
+
+    The ceilings are read from the routing file this install's config names
+    (`kb_core.inference_routing.load_token_budgets`); a file that cannot be read is the
+    one line its error gives, and exit status 1.
+
+    The rows are read from the engine's pool with no `KnowledgeBase` built, so the
+    command prints nothing of its own on stderr when all is well."""
+    loaded = _load_config(args.config, args.parser)
+    dsn = _database_url(loaded, args.parser)
+
+    from ego_os import serve
+    from kb_core import llm_usage, telemetry
+    from kb_core.config import ConfigError
+    from kb_core.engine import Engine, require_migrated
+    from kb_core.inference_routing import RoutingError, load_token_budgets
+
+    found: list[dict] = []
+    ceilings: dict[str, int] = {}
+
+    def read(engine: Engine) -> list[str]:
+        require_migrated(engine)
+        ceilings.update(load_token_budgets(engine.env))
+        found.append(llm_usage.summary(engine.pool, args.days))
+        return []
+
+    try:
+        serve.migrate_database(loaded, dsn, os.environ, action=read,
+                               doing="reading the token counts")
+    except ConfigError as exc:
+        if exc.field == telemetry.CONFIG_FIELD:   # a missing extra: one line, status 1
+            print(f"kb usage: {exc}", file=sys.stderr, flush=True)
+            return 1
+        args.parser.error(str(exc))
+    except (serve.ServeRefusal, RoutingError) as exc:
+        print(f"kb usage: {exc}", file=sys.stderr, flush=True)
+        return 1
+    except llm_usage.UsageTableMissing as exc:
+        print(f"kb usage: {exc}; run kb migrate", file=sys.stderr, flush=True)
+        return 1
+
+    report = found[0]
+    paused = {pause["provider"]: pause for pause in report["pauses"]}
+    today = {total["provider"]: total for total in report["today_by_provider"]}
+    report["providers"] = [
+        {"provider": name,
+         "tokens_today": today.get(name, {}).get("tokens", 0),
+         "calls_today": today.get(name, {}).get("calls", 0),
+         "unknown_calls_today": today.get(name, {}).get("unknown_calls", 0),
+         "daily_tokens": ceilings.get(name),
+         "paused_until": paused.get(name, {}).get("until"),
+         "pause_reason": paused.get(name, {}).get("reason")}
+        for name in sorted({*today, *ceilings, *paused})]
+    del report["today_by_provider"], report["pauses"]
+
+    if args.as_json:
+        import json
+
+        print(json.dumps(report, indent=2))
+        return 0
+    for row in report["rows"]:
+        print(f"{row['day']} {row['provider']} {row['task']} {row['model'] or '-'} "
+              f"calls={row['calls']} unknown={row['unknown_calls']} "
+              f"input={row['input_tokens']} output={row['output_tokens']} "
+              f"cache_read={row['cache_read_tokens']} "
+              f"cache_write={row['cache_write_tokens']}")
+    if not report["rows"]:
+        days = report["days"]
+        print(f"no calls recorded in the last {days} day{'' if days == 1 else 's'}")
+    for provider in report["providers"]:
+        ceiling = provider["daily_tokens"]
+        tokens = (f"{provider['tokens_today']} tokens, no ceiling" if ceiling is None
+                  else f"{provider['tokens_today']} of {ceiling} tokens")
+        print(f"today {report['today']} UTC: {provider['provider']} {tokens} "
+              f"(calls={provider['calls_today']} unknown={provider['unknown_calls_today']})")
+    for provider in report["providers"]:
+        if provider["paused_until"] is not None:
+            print(f"paused: {provider['provider']} until {provider['paused_until']} "
+                  f"({provider['pause_reason']})")
+    return 0
+
+
 # ---- kb mcp -----------------------------------------------------------------------------
 
 def _mcp(args: argparse.Namespace) -> int:
@@ -332,13 +637,11 @@ def _mcp(args: argparse.Namespace) -> int:
     a transport variable left in the shell, must not apply to it.
 
     The database is the one the config points at. The server takes the owner's database
-    from the tenant registry, which reads `KB_DATABASE_URL` and without it builds an
-    address on the local machine from other variables; it passes that in code, where it
-    outranks `[database] url`. So a config that names a variable of the host's own would
-    be served from whatever answers at the built address, and migrated there. The URL is
-    resolved here and handed over in the variable the registry reads. With no URL to be
-    had the command refuses before the server starts; it never falls back to the built
-    address.
+    from the tenant registry, which reads `KB_DATABASE_URL` first and passes what it
+    finds in code. The URL is resolved here and handed over in that variable, so the one
+    this command checked is the one served. With no URL to be had the command refuses
+    with a usage error before the server starts; neither it nor the server falls back to
+    an address built from other variables when the config names where the URL is.
 
     With `--attach` none of this happens: see `_attach`."""
     if args.attach:
@@ -348,6 +651,8 @@ def _mcp(args: argparse.Namespace) -> int:
             args.parser.error(f"{option} belongs to --attach; without --attach this "
                               "command starts the stdio server, which connects to no "
                               "listener")
+    if _lacks_server("kb mcp", "kb_mcp", "mcp"):
+        return 1
 
     loaded = _adopt_config(args.config, args.parser)
     dsn = _database_url(loaded, args.parser)
@@ -361,6 +666,20 @@ def _mcp(args: argparse.Namespace) -> int:
     return 0
 
 
+def _lacks_server(command: str, *modules: str) -> bool:
+    """Whether the MCP packages `command` needs are not installed; when they are not, the
+    one line every missing extra gives is printed on stderr. Checked before the command
+    reads anything, so an install without the server extra answers with what to install
+    and never with a traceback from an import."""
+    from kb_core import extras
+
+    if not extras.missing("server", *modules):
+        return False
+    # The line opens with the command's name, so it is not put in front a second time.
+    print(extras.message("server", command), file=sys.stderr, flush=True)
+    return True
+
+
 def _attach(args: argparse.Namespace) -> int:
     """`kb mcp --attach`: relay the client on the standard streams to a running listener.
 
@@ -369,6 +688,9 @@ def _attach(args: argparse.Namespace) -> int:
     command resolves. An address that cannot be had (a URL that is not one, a config that
     cannot be read) is a usage error. The config is read and nothing more: it is not
     adopted into the environment, and the database URL it names is never looked at."""
+    if _lacks_server("kb mcp --attach", "mcp"):
+        return 1
+
     from ego_os import attach
 
     try:

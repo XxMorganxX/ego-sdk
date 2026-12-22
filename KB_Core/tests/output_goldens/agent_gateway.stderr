@@ -1,0 +1,4 @@
+<date> kb-gateway WARNING denied POST /v1/notes: bad timestamp
+WARNING: <tmp>/tenants.toml reload failed, keeping previous registry: [tenant.acme]: agent_secret must be a string of at least 32 characters
+<date> kb-gateway WARNING denied POST /v1/notes: bad timestamp
+<date> kb-gateway INFO manifest tenant=acme generation=3 ids=0

@@ -6,8 +6,20 @@ authors = [{ name = "The ego-OS Authors" }]
 readme = "README.md"
 description = "Retrieval strategies behind one contract, over the ego-OS engine (kb_core)"
 requires-python = ">=3.11"
+# The Python versions a CI pass runs the suites on (scripts/ci/python.sh and
+# scripts/ci/python-compat.sh). A test holds this list to those passes.
+classifiers = [
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+]
 dependencies = [
-    "ego-os-core",
+    # The five packages (ego-os, ego-os-core, ego-os-connectors, ego-os-retrieval,
+    # ego-os-mcp) are released together at one version and pin each other exactly; in a
+    # checkout the path sources below are used instead.
+    "ego-os-core==0.1.0",
 ]
 
 [project.urls]

@@ -11,7 +11,7 @@ from dataclasses import dataclass
 
 import jwt as _jwt
 
-log = logging.getLogger("kb-core.cf-access")
+log = logging.getLogger(__name__)
 
 
 class AuthRejected(Exception):

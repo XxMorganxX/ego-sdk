@@ -69,10 +69,20 @@ def _prompt_names() -> list[str]:
 
 
 def test_the_guide_s_block_is_a_config_that_passes_check(tmp_path, capsys):
+    """Beside the line the guide says a `kb.toml` with preferences needs: the LLM passes
+    on. Without that line the same block is refused, and the guide lists the refusal."""
     path = tmp_path / "kb.toml"
-    path.write_text('[database]\nschema = "public"\n' + _guide_block(), encoding="utf-8")
+    on = "[enrichment]\nllm_passes = true\n"
+    assert "`[enrichment] llm_passes = true`" in _folded(_guide())
+    path.write_text('[database]\nschema = "public"\n' + on + _guide_block(), encoding="utf-8")
     assert main(["check", str(path)]) == 0, capsys.readouterr().err
     assert load_config(path, env={}).config.preferences == example_preferences()
+
+    path.write_text('[database]\nschema = "public"\n' + _guide_block(), encoding="utf-8")
+    assert main(["check", str(path)]) == 1
+    refusal = "has nowhere to render: [enrichment] llm_passes = false sends no prompt"
+    assert refusal in capsys.readouterr().err
+    assert f"**`{refusal}`.**" in _folded(_guide())
 
 
 def test_the_guide_s_python_builds_the_same_preferences():
@@ -85,6 +95,9 @@ def test_the_guide_s_python_builds_the_same_preferences():
     exec(compile(source, str(GUIDE), "exec"), namespace)
     assert namespace["preferences"] == example_preferences()
     assert namespace["config"].preferences == example_preferences()
+    # Built in code the passes are off unless the config says so, and a preference then
+    # has nowhere to render: the guide's config turns them on.
+    assert namespace["config"].enrichment.llm_passes is True
 
 
 def test_the_example_file_s_commented_block_is_the_same_block():

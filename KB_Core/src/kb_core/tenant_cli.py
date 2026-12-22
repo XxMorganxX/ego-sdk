@@ -16,6 +16,7 @@ from psycopg import sql
 from psycopg.conninfo import conninfo_to_dict
 from psycopg.rows import dict_row
 
+from kb_core import logs
 from kb_core.backup import default_backup_dir
 from kb_core.config import ConfigError
 from kb_core.config.loader import config_path, database_target
@@ -480,6 +481,7 @@ def cmd_rotate_db_password(args) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
+    logs.configure_entry_point()
     ap = argparse.ArgumentParser(prog="kb-tenant", description="Provision and manage tenants")
     sub = ap.add_subparsers(dest="cmd", required=True)
     c = sub.add_parser("create")

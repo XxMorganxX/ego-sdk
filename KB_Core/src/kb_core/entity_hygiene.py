@@ -10,9 +10,10 @@ at apply time — nothing about which categories are "junk" is hard-coded here.
 from __future__ import annotations
 
 import argparse
-import os
 
-from kb_core.engine import Engine
+from kb_core import logs
+from kb_core.config import database_url
+from kb_core.engine import start_schema, open_or_exit
 from kb_core.entities import MENTIONS, class_name_typo_of
 from kb_core.knowledge_base import KnowledgeBase
 
@@ -230,6 +231,7 @@ def _parse_merge_arg(value: str) -> "tuple[str, str]":
 
 
 def main() -> None:
+    logs.configure_entry_point()
     p = argparse.ArgumentParser(
         description="One-time entity-layer cleanup: fold typo class names, block named junk "
                     "categories, backfill structural kinds. Default previews; --apply commits.")
@@ -242,12 +244,13 @@ def main() -> None:
                    help="tombstone a named junk category (repeatable)")
     args = p.parse_args()
 
-    db_url = os.environ.get("KB_DATABASE_URL")
+    # KB_DATABASE_URL, or the variable the kb.toml names when KB_CONFIG points at one.
+    db_url, variable = database_url()
     if not db_url:
-        raise SystemExit("KB_DATABASE_URL is required")
+        raise SystemExit(f"{variable} is required")
 
-    engine = Engine.open(dsn=db_url)
-    engine.migrate()
+    engine = open_or_exit("kb-entity-hygiene", dsn=db_url)
+    start_schema(engine, "kb-entity-hygiene")
     kb = engine.kb
 
     plan = plan_hygiene(kb, merge=args.merge_class, block=args.block_class)

@@ -11,6 +11,7 @@ enricher always runs against the local KB_Inference server regardless of this se
 
 import json
 
+from kb_core import llm_usage
 from kb_core.ingest.inference import InferenceError
 
 DEFAULT_MODEL = "claude-sonnet-5"
@@ -26,6 +27,9 @@ class AnthropicInferenceClient:
     """
 
     provider = "anthropic"
+    # Where `llm_usage.report` records this client's replies; the router sets it on the
+    # clients it builds. None: nothing is recorded.
+    usage_sink = None
 
     def __init__(self, *, model: str = DEFAULT_MODEL, max_tokens: int = DEFAULT_MAX_TOKENS,
                  api_key: "str | None" = None, client=None) -> None:
@@ -56,6 +60,11 @@ class AnthropicInferenceClient:
         reply that stopped at the token limit (`stop_reason == "max_tokens"`) is incomplete JSON
         and is refused as `MalformedReply.cut()`, which is not retried: the same input is cut
         the same way.
+
+        The reply's `usage` (input, output, cache read and cache write tokens) is reported
+        to `kb_core.llm_usage.report` as soon as the reply is in hand, before a cut-off
+        one is refused: it was billed. A reply with no usage that can be read is recorded
+        as a call of unknown cost and returned all the same.
         """
         system = system_prompt
         if schema is not None:
@@ -72,6 +81,8 @@ class AnthropicInferenceClient:
             raise
         except Exception as exc:
             raise InferenceError(f"anthropic inference call failed: {exc}") from exc
+        llm_usage.report(self, kind=llm_usage.COMPLETION,
+                         usage=llm_usage.from_anthropic(getattr(resp, "usage", None)))
         if schema is not None and getattr(resp, "stop_reason", None) == "max_tokens":
             from kb_core.reply import MalformedReply   # kb_core.reply imports the inference module
             raise MalformedReply.cut()

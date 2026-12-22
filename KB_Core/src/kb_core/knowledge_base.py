@@ -4,9 +4,9 @@ import contextlib
 import dataclasses
 import hashlib
 import json
+import logging
 import math
 import re
-import sys
 import threading
 from collections.abc import Callable, Iterable
 from contextlib import contextmanager, nullcontext
@@ -21,8 +21,10 @@ from psycopg_pool import ConnectionPool
 
 from kb_core import db_browse
 from kb_core import library_export
+from kb_core import llm_usage
 from kb_core import reply_record
 from kb_core import skills
+from kb_core import telemetry
 from kb_core.doc_kind import DEFAULT_DOC_KIND_SUPPORT
 from kb_core.domain import AGENT_SOURCE, Edge, Entity, Node, NodePatch, NodeRecord, SearchResult
 from kb_core.embedding import ConfidenceThresholds, EmbeddingIdentity
@@ -35,6 +37,7 @@ from kb_core.entities import (
 )
 from kb_core.aging import age_params, age_sql
 from kb_core.identity import content_hash, node_id
+from kb_core.inference_limits import budget_key
 from kb_core.importance import (
     NodeStats, ModifierRegistry, default_modifier_registry, compute_importance,
     effective_importance,
@@ -47,6 +50,8 @@ from kb_core.registry import TypeRegistry
 from kb_core.reply import BRAKE_PAUSE, MalformedReply
 from kb_core.retrieval_heat import retrieval_heatmap as _retrieval_heatmap
 from kb_core.validation import sanitize_text, validate, ValidationError
+
+_log = logging.getLogger(__name__)
 
 
 class PathConflict(ValueError):
@@ -1145,6 +1150,7 @@ class KnowledgeBase:
                 self._iterative_scan = False
         return self._iterative_scan
 
+    @telemetry.retrieval("engine")
     def search(self, query: str, *, under: str | None = None, source: str | None = None,
                type: str | None = None, tags: list[str] | None = None,
                kind: str | None = None,
@@ -2543,13 +2549,13 @@ class KnowledgeBase:
 
         A database that already holds vectors and records no embedder dates from before
         embedders were recorded, when only the local embedder could make them. The local
-        embedder therefore adopts those vectors as its own, with one line on stderr. Any
+        embedder therefore adopts those vectors as its own, and logs one line. Any
         other provider is refused there, writer and reader alike, and nothing is recorded:
         recording it would label the local model's vectors as another model's, and every
         later search would compare the two without a word.
 
         A match and a refusal are remembered for the life of this object, so the usual
-        call costs no query, and a refusal is raised on every call but printed once.
+        call costs no query, and a refusal is raised on every call but logged once.
         "Nothing recorded yet" is not remembered: a reader looks the row up again on each
         call until a writer has recorded it."""
         from kb_core.ingest.inference import EmbeddingIdentityMismatch
@@ -2611,9 +2617,9 @@ class KnowledgeBase:
                                   f"record; adopted them as {configured}")
                     elif landed:
                         notice = f"recorded this database's embedder as {configured}"
-        # Printed only once the insert is committed, so the line is never ahead of the row.
+        # Logged only once the insert is committed, so the line is never ahead of the row.
         if notice is not None:
-            print(f"[kb] embedding: {notice}", file=sys.stderr, flush=True)
+            _log.info(f"[kb] embedding: {notice}")
 
         if refusal is None:
             if stored is None:
@@ -2634,9 +2640,9 @@ class KnowledgeBase:
         if refusal is None:
             return
         # Two threads may both reach here for one identity; only the one that settled it
-        # prints, so a refusal that meets every note is on stderr once and not per note.
+        # logs it, so a refusal that meets every note is logged once and not per note.
         if first:
-            print(f"[kb] embedding: {refusal}", file=sys.stderr, flush=True)
+            _log.error(f"[kb] embedding: {refusal}")
         raise EmbeddingIdentityMismatch(refusal)
 
     def set_embedding(self, id: UUID, vector: "list[float]", *, embedded_hash: str) -> None:
@@ -2935,24 +2941,29 @@ class KnowledgeBase:
         """Record that `provider` is refusing calls until `until` (default: the
         re-probe interval from now). GREATEST keeps the LATER of old and new `until`,
         so concurrent worker threads deferring the same outage can never shorten a
-        pause already in force."""
+        pause already in force, and the stored reason is the one of the pause that
+        lasts longer: when a short outage is recorded during a longer pause, the row
+        goes on saying why the provider is still paused.
+
+        The statement is `llm_usage.PROVIDER_PAUSE_SQL`, which a token ceiling writes
+        its pause with too: one writer, so one rule for two pauses that overlap."""
         with self._pool.connection() as conn:
             conn.execute(
-                """INSERT INTO provider_pause (provider, until, reason)
-                   VALUES (%(p)s, coalesce(%(u)s, now() + %(dflt)s), %(r)s)
-                   ON CONFLICT (provider) DO UPDATE SET
-                       until = GREATEST(provider_pause.until, EXCLUDED.until),
-                       reason = EXCLUDED.reason, updated_at = now()""",
-                {"p": provider, "u": until, "dflt": self._DEFAULT_PROVIDER_PAUSE,
+                llm_usage.PROVIDER_PAUSE_SQL,
+                {"p": budget_key(provider), "u": until,
+                 "dflt": self._DEFAULT_PROVIDER_PAUSE,
                  "r": reason})
 
     def provider_paused(self, provider: str) -> "datetime | None":
         """The pause expiry for `provider` if one is in force, else None. Expired rows
-        are dead by definition — nothing deletes them; the next pause overwrites."""
+        are dead by definition — nothing deletes them; the next pause overwrites.
+
+        `claude-p` is an alias of `claude-cli`: both names ask about, and write, the one
+        row (`inference_limits.budget_key`), the one a token ceiling pauses."""
         with self._pool.connection() as conn:
             row = conn.execute(
                 "SELECT until FROM provider_pause WHERE provider = %s AND until > now()",
-                (provider,)).fetchone()
+                (budget_key(provider),)).fetchone()
         return row["until"] if row else None
 
     def active_pauses(self) -> "list[dict]":
@@ -2961,6 +2972,25 @@ class KnowledgeBase:
             return conn.execute(
                 "SELECT provider, until, reason FROM provider_pause "
                 "WHERE until > now() ORDER BY provider").fetchall()
+
+    # ---- token counts (kb_core.llm_usage) ----------------------------------
+    def record_llm_usage(self, *, provider: str, task: str, model: str,
+                         usage: "llm_usage.Usage | None",
+                         ceiling: "int | None" = None) -> None:
+        """Count one model or embedding reply in this database's `llm_usage` table, and
+        pause `provider` when `ceiling` is given and its day has reached it. What makes a
+        `KnowledgeBase` (and a tenant proxy, which resolves to the database the calling
+        thread serves) the place a router's clients record to: `InferenceRouter(env,
+        usage=kb)`. Never raises (`llm_usage.record`)."""
+        llm_usage.record(self._pool, provider=provider, task=task, model=model,
+                         usage=usage, ceiling=ceiling)
+
+    def llm_usage_summary(self, days: int = 7) -> dict:
+        """The recorded token counts of the last `days` UTC days, today's total per
+        provider and the pauses in force: what `kb usage` prints
+        (`llm_usage.summary`). Raises `llm_usage.UsageTableMissing` on a database that
+        has not applied migration 0065."""
+        return llm_usage.summary(self._pool, days)
 
     # ---- bad model replies (kb_core.reply_record) ---------------------------
     # One ingest_log row per reply that could not be used, and, for the three calls that
@@ -5102,12 +5132,12 @@ class KnowledgeBase:
                 ids[u["key"]] = row["id"]
                 conn.execute("DELETE FROM concept_members WHERE concept_id = %s",
                              (row["id"],))
-                for node_id, kind, score in u["members"]:
+                for member_id, kind, score in u["members"]:
                     conn.execute(
                         "INSERT INTO concept_members "
                         "(concept_id, node_id, member_kind, score) "
                         "VALUES (%s, %s::uuid, %s, %s)",
-                        (row["id"], str(node_id), kind, score))
+                        (row["id"], str(member_id), kind, score))
             # Parent links resolve here, once every SURVIVING key has an id. A non-empty
             # parent_key that resolves to nothing means run_once dropped that parent this
             # pass -- its label came back incoherent, or its previous concept was
@@ -7430,7 +7460,7 @@ class KnowledgeBase:
         `<left id>:<right id>`, on the client's route, `""` for a client without one) in
         llm_call_attempts, a bad reply is also logged against the left entity, and the pass
         goes on to the next pair; the pairs skipped on a failed call that was not a bad
-        reply are printed once per sweep, as a count and the error type names, also when
+        reply are logged once per sweep, as a count and the error type names, also when
         an error then ends the pass. Only the call and the reading of its reply are the
         pair's try: an error while building the entity views, the pair evidence or the
         prompt leaves the method and counts against no pair. A pair held back by its
@@ -7503,9 +7533,8 @@ class KnowledgeBase:
                 # has only its counter row, so say once per sweep how many pairs it skipped.
                 # Counts and type names only, never a message, a pair or an entity.
                 kinds = ", ".join(sorted(failed))
-                print(f"[kb] merge judge: skipped {sum(failed.values())} pair(s) on a failed "
-                      f"call ({kinds}); each counts as one of the pair's tries",
-                      file=sys.stderr, flush=True)
+                _log.warning(f"[kb] merge judge: skipped {sum(failed.values())} pair(s) on a failed "
+                             f"call ({kinds}); each counts as one of the pair's tries")
         return {"staged": staged, "blocked": blocked}
 
     # ---- entity descriptions (background describe step) -----------------------

@@ -12,10 +12,12 @@ import signal
 import sys
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
+import psycopg
 import pytest
 
-from tests import processes
+from tests import conftest, processes
 from tests.processes import clean_env, running, stop
 
 # A supervisor that will not leave: it starts one child in a session of its own, writes
@@ -96,3 +98,68 @@ def test_a_supervisor_killed_outright_does_not_leave_its_children(tmp_path):
         assert stop(run, signal.SIGKILL) == -signal.SIGKILL
 
         assert _gone(child)
+
+
+# --- dropping a scratch database --------------------------------------------------------
+
+class _Server:
+    """Stands in for the server a drop connects to: it refuses the first `refusals`
+    drops with `error`, and counts every attempt."""
+
+    def __init__(self, refusals: int, error: Exception) -> None:
+        self.refusals, self.error, self.attempts = refusals, error, 0
+
+    def connect(self, *_args, **_kwargs) -> "_Server":
+        return self
+
+    def __enter__(self) -> "_Server":
+        return self
+
+    def __exit__(self, *_exc) -> None:
+        return None
+
+    def execute(self, _statement) -> None:
+        self.attempts += 1
+        if self.attempts <= self.refusals:
+            raise self.error
+
+
+_WORKER_IN_THE_WAY = psycopg.errors.InsufficientPrivilege(
+    "permission denied to terminate process\nDETAIL:  Only roles with privileges of the "
+    "role whose process is being terminated may terminate this process.")
+
+
+def _drop_on(server: _Server, monkeypatch) -> list[float]:
+    """Run `drop_database` against the stand-in with a clock that only moves when the
+    drop sleeps; returns the sleeps it took."""
+    slept: list[float] = []
+    monkeypatch.setattr(conftest.psycopg, "connect", server.connect)
+    monkeypatch.setattr(conftest, "time", SimpleNamespace(monotonic=lambda: sum(slept),
+                                                         sleep=slept.append))
+    conftest.drop_database("kb_sdk_test_orchard_1")
+    return slept
+
+
+def test_a_drop_waits_for_a_session_it_may_not_end(monkeypatch):
+    """A role that is not a superuser cannot end the server's autovacuum worker, so a
+    forced drop is refused while one is in the database. The worker leaves by itself:
+    the drop is tried again, and a test whose body passed does not fail in teardown."""
+    server = _Server(2, _WORKER_IN_THE_WAY)
+    assert _drop_on(server, monkeypatch) == [1.0, 1.0]
+    assert server.attempts == 3
+
+
+def test_a_drop_gives_up_when_the_session_stays(monkeypatch):
+    server = _Server(10**6, _WORKER_IN_THE_WAY)
+    with pytest.raises(psycopg.errors.InsufficientPrivilege):
+        _drop_on(server, monkeypatch)
+    assert server.attempts == int(conftest.DROP_PATIENCE) + 1
+
+
+def test_a_drop_raises_any_other_refusal_at_once(monkeypatch):
+    """Only the one refusal is waited out. A database that belongs to another role will
+    not become droppable, and the fixture's skip must not take half a minute."""
+    server = _Server(1, psycopg.errors.InsufficientPrivilege("must be owner of database"))
+    with pytest.raises(psycopg.errors.InsufficientPrivilege):
+        _drop_on(server, monkeypatch)
+    assert server.attempts == 1

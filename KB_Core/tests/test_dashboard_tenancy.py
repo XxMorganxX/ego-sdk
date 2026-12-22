@@ -140,7 +140,15 @@ def test_websocket_upgrade_is_gated_and_relays_the_identitys_database(two):
             t.join(timeout=5)
 
 
-def test_owner_only_routes_are_403_for_tenants(two):
+def test_owner_only_routes_are_403_for_tenants(two, monkeypatch):
+    import dashboard.api.app as appmod
+
+    # The owner's request at the end reaches the sign-in check, which runs `claude auth
+    # status`. A canned answer stands in for it: no test runs the `claude` on PATH.
+    monkeypatch.setattr(appmod, "claude_auth_status",
+                        lambda: {"level": "ok", "logged_in": True, "days_left": 20.0,
+                                 "expires_at": "2026-09-07T19:32:44+00:00",
+                                 "email": "m@example.com"})
     client, *_ = two
     pw = {**H("b@example.com"), "X-DB-Password": "pw"}
     for method, path, kwargs in [
@@ -465,3 +473,217 @@ def test_main_refuses_with_the_config_reason_when_the_registry_does_not_load_eit
     err = capsys.readouterr().err.strip().splitlines()
     assert len(err) == 1 and err[0].startswith("refusing to start the dashboard API: ")
     assert "database.colour" in err[0]
+
+
+# ---- [database] migrate = "manual": the owner's schema is checked once, at start ---------
+
+def _manual_owner_main(monkeypatch, tmp_path, owner_url, *, tenant=False, setting="manual",
+                       url_variable=None):
+    """main() with an owner kb.toml that says `[database] migrate = <setting>` (no key at
+    all for ""), the owner's database at `owner_url`, and a registry with or without an
+    enabled tenant. Returns the module and the list create_app's keywords and uvicorn's
+    start go into.
+
+    With `url_variable` the kb.toml reads the URL from that variable, which holds
+    `owner_url`, the engine's own variable is not set, and the registry reads the
+    process environment as the real one does."""
+    import dashboard.api.app as A
+    for key in ("KB_TENANT", *_EXPOSURE_KEYS):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("KB_DASHBOARD_AUTH", "cf-access")
+    path = tmp_path / "kb.toml"
+    line = f'migrate = "{setting}"\n' if setting else ""
+    if url_variable is None:
+        monkeypatch.setenv("KB_DATABASE_URL", owner_url)
+        registry_env = {"KB_DATABASE_URL": owner_url}
+    else:
+        monkeypatch.delenv("KB_DATABASE_URL", raising=False)
+        monkeypatch.setenv(url_variable, owner_url)
+        # The address the registry builds without a URL is on this port of the local
+        # machine: a fallback to it fails here instead of reaching a developer's server.
+        monkeypatch.setenv("DB_HOST_PORT", "1")
+        line = f'url = {{ env = "{url_variable}" }}\n{line}'
+        registry_env = None
+    path.write_text(f'[database]\nschema = "public"\n{line}')
+    monkeypatch.setenv("KB_CONFIG", str(path))
+
+    def registry():
+        owner = Tenant("owner", frozenset({"m@example.com"}),
+                       database=owner_url.rsplit("/", 1)[1])
+        tenants = {}
+        if tenant:
+            tenants["b"] = Tenant("b", frozenset({"b@example.com"}), database="kb_t_b",
+                                  agent_secret="b" * 64, **tenant_login())
+        return Registry(owner, tenants, env=registry_env)
+
+    seen: list = []
+    monkeypatch.setattr(A, "load_registry", registry)
+    monkeypatch.setattr(A, "_dashboard_verifier", lambda env: _FakeVerifier())
+    monkeypatch.setattr(A, "TenantPools", lambda reg: SimpleNamespace(close=lambda: None))
+    monkeypatch.setattr(A, "create_app", lambda *a, **k: seen.append(k) or "app")
+    monkeypatch.setattr("uvicorn.run", lambda *a, **k: seen.append("started"))
+    return A, seen
+
+
+def _stale_url(stale_db) -> str:
+    from tests.schema_db import database_name
+    return TEST_DATABASE_URL.rsplit("/", 1)[0] + "/" + database_name(stale_db.url)
+
+
+def _applied(url: str) -> set:
+    from kb_core.db import applied_versions, connect
+    with connect(url) as conn:
+        return applied_versions(conn, "public")
+
+
+def test_main_under_manual_refuses_a_stale_owner_schema_and_applies_nothing(
+        monkeypatch, capsys, tmp_path, stale_db):
+    """No enabled tenant: one line that names the missing migrations and the command,
+    exit status 1, no app built, and `schema_migrations` as it was."""
+    from kb_core.db import MigrationsPending
+    url = _stale_url(stale_db)
+    before = _applied(url)
+    A, seen = _manual_owner_main(monkeypatch, tmp_path, url)
+    with pytest.raises(SystemExit) as exc:
+        A.main()
+    assert exc.value.code == 1 and seen == []
+    out, err = capsys.readouterr()
+    assert err.splitlines() == ["refusing to start the dashboard API: "
+                                + str(MigrationsPending(stale_db.missing, "public"))]
+    assert url not in err and out == ""
+    assert _applied(url) == before
+
+
+def test_main_under_manual_checks_the_database_the_owners_kb_toml_names(
+        monkeypatch, capsys, tmp_path, stale_db):
+    """The owner's kb.toml reads the URL from a variable of the host's own and the
+    engine's variable is not set. The start check opens that database and refuses its
+    stale schema. It used to look at the address the registry builds on the local
+    machine, find nothing it could open there, and start."""
+    from kb_core.db import MigrationsPending
+    url = _stale_url(stale_db)
+    before = _applied(url)
+    A, seen = _manual_owner_main(monkeypatch, tmp_path, url,
+                                 url_variable="ORCHARD_KB_DATABASE_URL")
+    with pytest.raises(SystemExit) as exc:
+        A.main()
+    assert exc.value.code == 1 and seen == []
+    out, err = capsys.readouterr()
+    assert err.splitlines() == ["refusing to start the dashboard API: "
+                                + str(MigrationsPending(stale_db.missing, "public"))]
+    assert url not in err and out == ""
+    assert _applied(url) == before
+
+
+@pytest.mark.parametrize("setting", ["manual", "auto", ""],
+                         ids=["manual", "auto", "left-out"])
+def test_main_refuses_to_start_when_nothing_sets_the_variable_the_kb_toml_names(
+        monkeypatch, capsys, tmp_path, setting):
+    """The owner's kb.toml reads the URL from a variable of the host's own, and neither
+    that variable nor the engine's is set. With no enabled tenant the API does not start:
+    one line that names the variable, exit status 1, no app built and no engine opened.
+    It used to start, whatever `migrate` said, and fail every owner request."""
+    A, seen = _manual_owner_main(monkeypatch, tmp_path, TEST_DATABASE_URL, setting=setting,
+                                 url_variable="ORCHARD_KB_DATABASE_URL")
+    monkeypatch.delenv("ORCHARD_KB_DATABASE_URL")
+    monkeypatch.setattr(A.Engine, "open",
+                        lambda *a, **k: pytest.fail("opened the owner's engine"))
+    with pytest.raises(SystemExit) as exc:
+        A.main()
+    assert exc.value.code == 1 and seen == []
+    out, err = capsys.readouterr()
+    (line,) = err.splitlines()
+    assert line.startswith("refusing to start the dashboard API: the kb.toml this process "
+                           "reads takes the database URL from ORCHARD_KB_DATABASE_URL, "
+                           "which is not set")
+    assert "localhost" not in line and out == ""
+
+
+def test_main_serves_the_tenants_when_nothing_sets_the_variable_the_kb_toml_names(
+        monkeypatch, capsys, tmp_path):
+    """The same fault with an enabled tenant: the API starts for the tenants, by the rule
+    a kb.toml that does not load follows, and every owner request is answered with the
+    line that names the variable. The owner's schema is not asked about: there is no
+    database to ask."""
+    A, seen = _manual_owner_main(monkeypatch, tmp_path, TEST_DATABASE_URL, tenant=True,
+                                 url_variable="ORCHARD_KB_DATABASE_URL")
+    monkeypatch.delenv("ORCHARD_KB_DATABASE_URL")
+    monkeypatch.setattr(A, "_owner_migrations_pending",
+                        lambda *a, **k: pytest.fail("checked the owner's schema"))
+    A.main()
+    assert seen[-1] == "started"
+    refusal = seen[0]["owner_refusal"]
+    assert refusal.startswith("the kb.toml this process reads takes the database URL from "
+                              "ORCHARD_KB_DATABASE_URL, which is not set")
+    err = capsys.readouterr().err.strip().splitlines()
+    assert len(err) == 1 and "tenants only" in err[0] and err[0].endswith(refusal)
+
+
+def test_main_with_the_kb_toml_s_variable_set_resolves_the_owner_s_address_and_starts(
+        monkeypatch, capsys, tmp_path, kb):
+    """The other side of the two tests above: with the variable set, on `auto`, the start
+    is what it was. Nothing is opened and nothing is said."""
+    A, seen = _manual_owner_main(monkeypatch, tmp_path, TEST_DATABASE_URL, setting="auto",
+                                 url_variable="ORCHARD_KB_DATABASE_URL")
+    monkeypatch.setattr(A.Engine, "open",
+                        lambda *a, **k: pytest.fail("opened the owner's engine"))
+    A.main()
+    assert seen[-1] == "started" and seen[0]["owner_refusal"] is None
+    assert capsys.readouterr().err == ""
+
+
+def test_main_under_manual_serves_the_tenants_and_refuses_the_owner(
+        monkeypatch, capsys, tmp_path, stale_db):
+    """With an enabled tenant the API starts for the tenants, by the rule a kb.toml that
+    does not load follows, and every owner request is answered with the line."""
+    from kb_core.db import MigrationsPending
+    url = _stale_url(stale_db)
+    before = _applied(url)
+    A, seen = _manual_owner_main(monkeypatch, tmp_path, url, tenant=True)
+    A.main()
+    line = str(MigrationsPending(stale_db.missing, "public"))
+    assert seen[-1] == "started" and seen[0]["owner_refusal"] == line
+    err = capsys.readouterr().err.strip().splitlines()
+    assert len(err) == 1 and "tenants only" in err[0] and err[0].endswith(line)
+    assert _applied(url) == before
+
+
+def test_main_under_manual_starts_on_a_current_owner_schema(monkeypatch, capsys, tmp_path,
+                                                            kb):
+    A, seen = _manual_owner_main(monkeypatch, tmp_path, TEST_DATABASE_URL)
+    A.main()
+    assert seen[-1] == "started" and seen[0]["owner_refusal"] is None
+    assert capsys.readouterr().err == ""
+
+
+@pytest.mark.parametrize("setting", ["", "auto"], ids=["left-out", "auto"])
+def test_main_without_manual_opens_nothing_at_start(monkeypatch, capsys, tmp_path, stale_db,
+                                                    setting):
+    """Under `auto`, and for a kb.toml that leaves the key out, the start is what it was:
+    the owner's engine is not opened here and nothing is asked of its database."""
+    url = _stale_url(stale_db)
+    before = _applied(url)
+    A, seen = _manual_owner_main(monkeypatch, tmp_path, url, setting=setting)
+    monkeypatch.setattr(A, "_owner_migrations_pending",
+                        lambda *a, **k: pytest.fail("checked the owner's schema"))
+    monkeypatch.setattr(A.Engine, "open",
+                        lambda *a, **k: pytest.fail("opened the owner's engine"))
+    A.main()
+    assert seen[-1] == "started" and seen[0]["owner_refusal"] is None
+    assert capsys.readouterr().err == "" and _applied(url) == before
+
+
+def test_main_under_manual_leaves_any_other_owner_fault_to_the_first_request(
+        monkeypatch, capsys, tmp_path, stale_db):
+    """The start check answers one question. An owner database that cannot be opened at
+    all is not its to report: the API starts, and the owner's first request meets the
+    fault as it did before the check existed."""
+    A, seen = _manual_owner_main(monkeypatch, tmp_path, _stale_url(stale_db))
+
+    def unreachable(*a, **k):
+        raise psycopg.OperationalError("connection refused")
+
+    monkeypatch.setattr(A.Engine, "open", unreachable)
+    A.main()
+    assert seen[-1] == "started" and seen[0]["owner_refusal"] is None
+    assert capsys.readouterr().err == ""

@@ -26,7 +26,10 @@ Local clients are never gated here: two daemons `isinstance`-check
 local health preflight. `[provider.local].concurrency` is rejected at config load.
 """
 
+import logging
 import threading
+
+_log = logging.getLogger(__name__)
 
 # `claude-p` is an alias for `claude-cli` (see _CLAUDE_CLI in inference_routing). Both must
 # draw on one budget, or a config using the alias silently gets a second pool.
@@ -107,9 +110,9 @@ class ProviderLimiter:
                     # First registration wins: rebinding would let a second config widen a
                     # cap the first one set, and threads already holding permits from the
                     # old semaphore would release into the new one.
-                    print(f"WARNING: inference concurrency for {key!r} already set to "
-                          f"{existing}; ignoring new limit {limit} (first registration "
-                          "wins for the life of the process)", flush=True)
+                    _log.warning(f"WARNING: inference concurrency for {key!r} already set to "
+                                 f"{existing}; ignoring new limit {limit} (first registration "
+                                 "wins for the life of the process)")
 
     def wrap(self, provider: str, client):
         """`client` gated if THIS instance's config capped its provider, otherwise `client`

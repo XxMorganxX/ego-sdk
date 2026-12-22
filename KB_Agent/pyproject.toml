@@ -6,6 +6,15 @@ authors = [{ name = "The ego-OS Authors" }]
 readme = "README.md"
 description = "ego-OS tenant agent: pushes your vault and runs your enrichment on your own Claude login"
 requires-python = ">=3.11"
+# The Python versions a CI pass runs the suites on (scripts/ci/python.sh and
+# scripts/ci/python-compat.sh). A test holds this list to those passes.
+classifiers = [
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+]
 # The agent imports one module from outside itself: the note stamper, which lives in
 # ego-os-connectors. ego-os-core stays listed because the connectors are built on it.
 dependencies = [

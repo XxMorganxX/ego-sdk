@@ -71,6 +71,60 @@ jobs:
           cache-dependency-glob: "**/uv.lock"
       - run: scripts/ci/python.sh
 
+  python-compat:
+    name: pytest — Python 3.11 lowest, 3.12 locked, 3.14 highest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    # Three passes over every package take most of an hour. A branch with an open
+    # pull request would pay for them twice (once for its push, once for the pull
+    # request), so a push runs this job on main only. main's push still produces the
+    # check kb-publish reads.
+    if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main'
+    services:
+      postgres:
+        image: pgvector/pgvector:pg16@sha256:7b822b0aac60967beb1ea5e576b8602c94c300a157d187f385ae3e0da199b90a
+        env:
+          POSTGRES_USER: kb
+          POSTGRES_PASSWORD: kb
+          POSTGRES_DB: kb_mcp_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U kb"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      KB_TEST_DATABASE_URL: postgresql://kb:kb@localhost:5432/kb_mcp_test
+      # A second tenant database for the hybrid-tenancy isolation tests (tenant A and B
+      # must be two real databases); the script creates it.
+      KB_TEST_DATABASE_URL_B: postgresql://kb:kb@localhost:5432/kb_mcp_test_b
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@caf0cab7a618c569241d31dcd442f54681755d39 # v3.2.4
+        with:
+          enable-cache: true
+          cache-dependency-glob: "**/uv.lock"
+      - run: scripts/ci/python-compat.sh
+
+  typecheck:
+    name: mypy — example host on the built wheels
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      UV_PYTHON: "3.13"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@caf0cab7a618c569241d31dcd442f54681755d39 # v3.2.4
+        with:
+          enable-cache: true
+          cache-dependency-glob: "**/uv.lock"
+      - run: scripts/ci/typecheck.sh
+
   kb-inference:
     name: pytest — KB_Inference
     runs-on: ubuntu-24.04

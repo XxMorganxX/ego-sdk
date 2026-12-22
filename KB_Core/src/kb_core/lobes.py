@@ -23,8 +23,16 @@ from __future__ import annotations
 import itertools
 import math
 
-import igraph
-import leidenalg
+from kb_core import extras
+
+# The clustering packages come with the graph extra. Without them this module still
+# imports, so its constants and pure helpers stay usable, and any use of either package
+# raises the one-line MissingExtra.
+try:
+    import igraph
+    import leidenalg
+except ModuleNotFoundError as error:
+    igraph = leidenalg = extras.stand_in("graph", "concept clustering", error)
 
 from kb_core.concepts import MEMORY
 from kb_core.reply import parse_reply

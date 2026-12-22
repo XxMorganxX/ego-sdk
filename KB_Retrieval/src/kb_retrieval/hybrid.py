@@ -12,6 +12,7 @@ probe; this module owns the rule.
 
 import time
 
+from kb_core import telemetry
 from kb_core.knowledge_base import (HYBRID_ARM_POOL, or_fallback_eligible,
                                     search_confidence)
 
@@ -114,6 +115,7 @@ class HybridStrategy:
             ordered, fused, fts, knn, fts_q = self.flat_pool(q, conn)
         return self._flat_replay(q, ordered, fused, fts, knn, fts_q, degraded), degraded
 
+    @telemetry.retrieval("hybrid")
     def search(self, q: Query) -> RetrievalResult:
         t0 = time.perf_counter()
         filters = {f: getattr(q, f) for f in FILTER_FIELDS}

@@ -8,6 +8,7 @@ from kb_core.config.loader import (
     command_config_path,
     config_path,
     database_target,
+    database_url,
     load_config,
     require_supported,
     tenant_process,
@@ -26,6 +27,7 @@ from kb_core.config.models import (
     Receiver,
     Secret,
     Source,
+    Telemetry,
     config_error,
 )
 from kb_core.config.preferences import (
@@ -63,10 +65,12 @@ __all__ = [
     "Receiver",
     "Secret",
     "Source",
+    "Telemetry",
     "command_config_path",
     "config_error",
     "config_path",
     "database_target",
+    "database_url",
     "format_duration",
     "load_config",
     "parse_duration",

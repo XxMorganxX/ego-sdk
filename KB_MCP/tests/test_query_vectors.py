@@ -187,14 +187,21 @@ def test_the_server_never_reads_the_inference_url_itself():
     assert not hasattr(srv, "HTTPInferenceClient")
 
 
-def test_building_the_embedder_prints_nothing_on_stdout(capsys):
+def test_building_the_embedder_prints_nothing_on_stdout(capsys, engine_log):
     # Under the stdio transport stdout is the protocol stream. The router warns about a
-    # retired routing variable with print(); that line must reach stderr instead.
+    # retired routing variable in a log record, which this command writes to the stream
+    # the line was always printed on, stdout; while the embedder is built that is stderr.
+    # Here nothing is printed and the warning is the record. That the command keeps the
+    # line off its stdout is held by the stdio scenario of the output goldens
+    # (KB_SDK/tests/test_entry_point_output.py).
     emb, qe = embedders_from_env({"KB_INFERENCE_URL": "http://127.0.0.1:9",
                                   "KB_INFERENCE_PROVIDER": "local"})
     assert callable(emb) and callable(qe)
-    out, err = capsys.readouterr()
-    assert out == "" and "KB_INFERENCE_PROVIDER is set but no longer read" in err
+    out, _err = capsys.readouterr()
+    assert out == ""
+    assert engine_log("kb_core.inference_routing") == [
+        ("WARNING", "WARNING: KB_INFERENCE_PROVIDER is set but no longer read; routing "
+                    "lives in inference.toml")]
 
 
 def test_main_builds_the_embedder_from_the_engines_environment_for_each_tenants_database(

@@ -3,11 +3,17 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
 
 ROOT = Path(__file__).resolve().parent.parent
+# The environment that runs these tests, which holds the engine under test. Under
+# `uv run` it is this package's own `.venv`; a suite run from an environment built
+# somewhere else (scripts/ci/python-compat.sh) has no `.venv` here at all, and where one
+# is left over from other work it holds another interpreter and other dependencies.
+ENV = Path(sys.prefix)
 
 
 def test_kb_dev_supervises_concept_consolidation():
@@ -65,7 +71,7 @@ def test_kb_svc_exposes_quiesced_cursor_adoption_command():
     block = script.split("adopt-cursors)", 1)[1].split(";;", 1)[0]
     assert "wait_for_db" in block
     assert 'KB_DATABASE_URL="$DBURL"' in block
-    assert "kb-mcp-reanalyzed --adopt-only" in block
+    assert 'run "$VENV/bin/python" "$VENV/bin/kb-mcp-reanalyzed" --adopt-only' in block
 
 
 def test_kb_svc_mcp_public_requires_an_auth_mode():
@@ -207,11 +213,14 @@ TENANT_SECRET = "t" * 64
 
 
 def _fixture_repo(tmp_path: Path) -> Path:
-    """A KB_Core stand-in: the owner's .env and policy.toml, a one-tenant registry, and the
-    real venv (so `python -m kb_core.tenants env` runs the code under test)."""
+    """A KB_Core stand-in: the owner's .env and policy.toml, a one-tenant registry, and as
+    its `.venv` the environment these tests run in (so `python -m kb_core.tenants env` runs
+    the code under test, on the interpreter and the dependencies under test)."""
+    assert (ENV / "bin" / "python").exists(), \
+        f"these tests need an environment with bin/python; {ENV} has none"
     repo = tmp_path / "KB_Core"
     repo.mkdir()
-    (repo / ".venv").symlink_to(ROOT / ".venv")
+    (repo / ".venv").symlink_to(ENV)
     (repo / ".env").write_text(
         "KB_APP_USER=kb_app\n"
         f"KB_APP_PASSWORD={SECRET_PW}\n"
@@ -273,6 +282,20 @@ def test_the_dry_run_guard_refuses_a_script_without_its_hooks():
 
 def _env_lines(out: str) -> dict[str, str]:
     return dict(line.split("=", 1) for line in out.splitlines() if "=" in line)
+
+
+def test_the_fixture_repo_runs_the_interpreter_and_the_engine_under_test(tmp_path):
+    """The tenant lookup below is run by `.venv/bin/python` of the fixture repo. That has
+    to be the interpreter running this test with the engine it imports: a fixture that
+    pointed at this package's own `.venv` failed where there was none, and where one was
+    left over it ran the lookup on another Python without saying so."""
+    import kb_core
+    repo = _fixture_repo(tmp_path)
+    out = subprocess.run(
+        [str(repo / ".venv" / "bin" / "python"), "-c",
+         "import sys, kb_core; print(*sys.version_info); print(kb_core.__file__)"],
+        capture_output=True, text=True, check=True, timeout=60, cwd=tmp_path).stdout
+    assert out.splitlines() == [" ".join(map(str, sys.version_info)), kb_core.__file__]
 
 
 @pytest.mark.parametrize("svc", ["ingest", "reanalyze", "resolve", "consolidate"])
@@ -358,6 +381,103 @@ def test_kb_svc_dry_run_absolute_or_unset_routing_path_is_left_alone(tmp_path):
     assert env["KB_INFERENCE_ROUTING"] == "/etc/kb/inference.toml"
 
 
+# --- KB_VENV: the services run from an installed engine -------------------------------
+
+_ENGINE_SERVICES = {
+    "backend": "kb-dashboard-api", "ingest": "kb-mcp-ingestd", "reanalyze": "kb-mcp-reanalyzed",
+    "adopt-cursors": "kb-mcp-reanalyzed", "resolve": "kb-mcp-entity-resolved",
+    "consolidate": "kb-mcp-consolidated", "mcp": "kb-mcp", "mcp-public": "kb-mcp",
+    "agent-gateway": "kb-agent-gateway", "backup": "kb-backup", "healthcheck": "kb-healthcheck",
+}
+_PUBLIC_MCP_ENV = "KB_MCP_PUBLIC_AUTH=cf-access\nKB_MCP_PUBLIC_HOSTNAME=kb.example.com\n"
+
+
+def _installed_engine(tmp_path: Path, *, entries=tuple(_ENGINE_SERVICES.values())) -> Path:
+    """A stand-in for an environment that holds an installed engine: its interpreter and
+    the entry points named, as executable files. Nothing in it is ever run by a dry run."""
+    bin_dir = tmp_path / "installed" / "bin"
+    bin_dir.mkdir(parents=True)
+    for name in ("python", *entries):
+        (bin_dir / name).write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        (bin_dir / name).chmod(0o755)
+    return bin_dir.parent
+
+
+@pytest.mark.parametrize("svc,entry", sorted(_ENGINE_SERVICES.items()))
+def test_kb_svc_dry_run_runs_every_engine_service_from_kb_venv(tmp_path, svc, entry):
+    repo = _fixture_repo(tmp_path)
+    venv = _installed_engine(tmp_path)
+    with (repo / ".env").open("a", encoding="utf-8") as f:
+        f.write(f"KB_VENV={venv}\n" + _PUBLIC_MCP_ENV)
+    res = _dry_run(repo, svc)
+    env = _env_lines(res.stdout)
+    assert env["KB_VENV"] == str(venv)
+    assert env["EXEC"].startswith(f"{venv}/bin/python {venv}/bin/{entry}")
+    assert ".venv" not in env["EXEC"]                 # never the checkout's own environment
+    assert "skipping uv" not in res.stderr            # and nothing is installed from here
+
+
+@pytest.mark.parametrize("svc,entry", sorted(_ENGINE_SERVICES.items()))
+def test_kb_svc_dry_run_without_kb_venv_runs_the_checkouts_environment(tmp_path, svc, entry):
+    repo = _fixture_repo(tmp_path)
+    with (repo / ".env").open("a", encoding="utf-8") as f:
+        f.write(_PUBLIC_MCP_ENV)
+    env = _env_lines(_dry_run(repo, svc).stdout)
+    assert "KB_VENV" not in env
+    assert env["EXEC"].startswith(f".venv/bin/python .venv/bin/{entry}")
+
+
+def test_kb_svc_dry_run_relative_kb_venv_resolves_against_kb_core(tmp_path):
+    """mcp runs after `cd $KB_MCP_DIR`: a relative value must name the same environment
+    there as for the daemons, which run from KB_Core."""
+    repo = _fixture_repo(tmp_path)
+    venv = _installed_engine(repo)                    # <repo>/installed
+    with (repo / ".env").open("a", encoding="utf-8") as f:
+        f.write("KB_VENV=installed\n")
+    for svc in ("mcp", "ingest"):
+        env = _env_lines(_dry_run(repo, svc).stdout)
+        assert env["KB_VENV"] == str(venv)
+        assert env["EXEC"].startswith(f"{venv}/bin/python {venv}/bin/")
+
+
+def test_kb_svc_dry_run_tenant_lookup_uses_kb_venv(tmp_path):
+    """The tenant lookup runs the engine too (`python -m kb_core.tenants env`), so it uses
+    the same interpreter as the service it configures: here the real environment, reached
+    through KB_VENV while the checkout's own `.venv` is absent."""
+    repo = _fixture_repo(tmp_path)
+    (repo / ".venv").unlink()
+    with (repo / ".env").open("a", encoding="utf-8") as f:
+        f.write(f"KB_VENV={ENV}\n")
+    env = _env_lines(_dry_run(repo, "ingest", tenant="alice").stdout)
+    assert env["KB_DATABASE_URL"] == "postgresql://kb_t_alice:***@localhost:5433/kb_t_alice"
+    assert env["EXEC"].startswith(f"{ENV}/bin/python {ENV}/bin/kb-mcp-ingestd")
+
+
+def test_kb_svc_refuses_a_kb_venv_that_lacks_the_command(tmp_path):
+    """An environment this script did not build is never filled in from here, and a service
+    never falls back to the checkout's: it says what is missing and does not start. Read
+    from the script text and from a dry run, which reports the same line without exiting."""
+    script = (ROOT / "scripts" / "kb-svc.sh").read_text(encoding="utf-8")
+    need = script.split("need_entry() {", 1)[1].split("\n}\n", 1)[0]
+    assert 'if [[ -z "${KB_VENV:-}" ]]; then uv sync; return; fi' in need
+    assert need.rstrip().endswith("dry_run || exit 1")
+    assert need.index("uv sync") < need.index("refusing to start")
+    repo = _fixture_repo(tmp_path)
+    venv = _installed_engine(tmp_path, entries=())    # an interpreter and nothing else
+    with (repo / ".env").open("a", encoding="utf-8") as f:
+        f.write(f"KB_VENV={venv}\n")
+    res = _dry_run(repo, "backend")
+    assert f"refusing to start: {venv}/bin/kb-dashboard-api is missing" in res.stderr
+    assert "skipping uv" not in res.stderr
+
+
+def test_kb_dev_lists_tenants_with_the_engines_interpreter():
+    script = (ROOT / "scripts" / "kb-dev.sh").read_text(encoding="utf-8")
+    block = script.split("tenant_slugs() {", 1)[1].split("\n}\n", 1)[0]
+    assert 'local py="${KB_VENV:-.venv}/bin/python"' in block
+    assert '"$py" - "${1:-}" <<' in block
+
+
 def test_kb_svc_tenant_block_reads_the_lookup_as_an_assignment():
     """Structural half that behaviour cannot show: the lookup is an assignment (set -e sees
     its exit status) and the owner's values are cleared before the tenant's are read."""
@@ -414,7 +534,8 @@ def test_kb_svc_has_gateway_and_backup_blocks():
     gw = script.split("agent-gateway)", 1)[1].split(";;", 1)[0]
     assert "wait_for_db" in gw and "kb-agent-gateway" in gw and 'KB_GATEWAY_PORT="${KB_GATEWAY_PORT:-8040}"' in gw
     bk = script.split("backup)", 1)[1].split(";;", 1)[0]
-    assert "kb-backup run" in bk and 'KB_DATABASE_URL="$DBURL"' in bk
+    assert 'run "$VENV/bin/python" "$VENV/bin/kb-backup" run' in bk
+    assert 'KB_DATABASE_URL="$DBURL"' in bk
 
 
 def test_kb_dev_writes_tenant_plists_and_supervises_new_services():

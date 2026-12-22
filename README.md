@@ -9,12 +9,14 @@ over MCP.
 ## Install
 
 ```bash
-uv add "ego-os @ git+https://github.com/XxMorganxX/ego-sdk.git#subdirectory=KB_SDK"
+uv add "ego-os[graph,server] @ git+https://github.com/XxMorganxX/ego-sdk.git#subdirectory=KB_SDK"
 ```
 
 `ego-os` is the only name to ask for: uv takes its sibling packages from the same
 commit, so they always match, and pip does not follow the paths that tie them together,
-so do not install from a git URL with pip. The details are in
+so do not install from a git URL with pip. The two extras add concept clustering
+(`graph`) and everything that serves HTTP, the MCP server among it (`server`); without
+them the install is the headless engine. The details are in
 [`KB_SDK/README.md`](KB_SDK/README.md).
 
 ## Quickstart
@@ -62,6 +64,8 @@ Each CI job runs one script, and running it here runs the same check:
 ```sh
 scripts/ci/lint.sh
 scripts/ci/python.sh
+scripts/ci/python-compat.sh
+scripts/ci/typecheck.sh
 scripts/ci/kb-inference.sh
 scripts/ci/evals-tests.sh
 scripts/ci/gitleaks.sh
@@ -76,14 +80,28 @@ virtual environments.
 ego-OS is licensed under the [Apache License 2.0](LICENSE); see also [NOTICE](NOTICE).
 
 ego-OS's own code is Apache-2.0, but some Python dependencies it installs use copyleft
-licenses (as declared in each package's own metadata):
+licenses (as declared in each package's own metadata). Which ones depends on the extras
+an install names (see "Installing" in [`KB_SDK/README.md`](KB_SDK/README.md#installing)):
 
-| Package | License | Used for |
-|---|---|---|
-| `leidenalg` | GPL-3.0-or-later | concept clustering (Leiden communities) |
-| `igraph` (python-igraph) | GPL (the wheel's metadata says only "GPL" and ships the GPL v2 text) | graph structure for concept clustering |
-| `html2text` | GPL-3.0-or-later | declared in `KB_Core/pyproject.toml`; nothing in this repository imports it today |
-| `psycopg`, `psycopg-binary`, `psycopg-pool` | LGPL-3.0-only | Postgres driver and pool |
+- **Without extras** an install holds no GPL-licensed package. Its copyleft dependencies
+  are the weak-copyleft ones below: psycopg (LGPL) and `certifi` (MPL-2.0).
+- **`graph`** adds two GPL-licensed packages, igraph and leidenalg, which cluster
+  memories into concepts. A host that cannot accept the GPL leaves this extra out, and
+  goes without concept and lobe clustering (`kb-consolidate`, `kb-mcp-consolidated`,
+  the `consolidate` service of `kb serve`).
+- **`server`** adds only permissively licensed packages (MIT, BSD-3-Clause or
+  Apache-2.0): FastAPI, Starlette, uvicorn and what its `standard` extra brings, and the
+  MCP server with the `mcp` library.
+
+A test reads the license every installed package declares and fails when an install
+without extras holds a GPL-licensed one, or when this table no longer names a copyleft
+package an install holds.
+
+| Package | License | Installed by | Used for |
+|---|---|---|---|
+| `leidenalg` | GPL-3.0-or-later | `ego-os[graph]` | concept clustering (Leiden communities) |
+| `igraph` (python-igraph) | GPL (the wheel's metadata says only "GPL" and ships the GPL v2 text) | `ego-os[graph]` | graph structure for concept clustering |
+| `psycopg`, `psycopg-binary`, `psycopg-pool` | LGPL-3.0-only | every install | Postgres driver and pool |
 
 `certifi` (MPL-2.0) and `orjson` (partly MPL-2.0) arrive transitively. Nothing is
 vendored: all of it installs from PyPI. If you redistribute ego-OS in a bundled form (an

@@ -30,6 +30,34 @@ def test_cli_apply_then_list(kb, monkeypatch, capsys):
     assert "applied run" in out and "5 members" in out
 
 
+def test_cli_list_runs_without_the_clustering_packages(kb, monkeypatch, capsys):
+    """--list reads the layer a pass stored and runs none, so an install without the
+    graph extra can still print it; a pass in that install stops with the one line."""
+    import pytest
+
+    from kb_core import extras
+    from kb_core.consolidate_cli import main
+    from tests.test_consolidate import _seed_two_projects
+    _seed_two_projects(kb)
+    monkeypatch.setenv("KB_DATABASE_URL", TEST_DATABASE_URL)
+    monkeypatch.setattr(sys, "argv", ["kb-consolidate", "--no-label", "--apply"])
+    main()
+    capsys.readouterr()
+
+    # As where the packages are not installed: neither can be found.
+    monkeypatch.setitem(sys.modules, "igraph", None)
+    monkeypatch.setitem(sys.modules, "leidenalg", None)
+    assert extras.missing("graph") == ["igraph", "leidenalg"]
+    monkeypatch.setattr(sys, "argv", ["kb-consolidate", "--list"])
+    main()
+    assert "5 members" in capsys.readouterr().out
+
+    monkeypatch.setattr(sys, "argv", ["kb-consolidate", "--no-label"])
+    with pytest.raises(SystemExit) as stopped:
+        main()
+    assert stopped.value.code == extras.message("graph", "kb-consolidate")
+
+
 def test_cli_default_uses_split_label_and_embedding_clients(kb, monkeypatch, capsys):
     from tests.test_consolidate import EmbeddingOnlyClient, LabelOnlyClient, _seed_two_projects
     _seed_two_projects(kb)

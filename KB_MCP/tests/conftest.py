@@ -31,6 +31,53 @@ def pytest_configure(config):
             raise pytest.UsageError(refusal)
 
 
+# What stands where the real `claude` would be found. It never answers: being run at all
+# is the fault, so it records the call and exits with a status no real command uses.
+_CLAUDE_TRIPWIRE = """#!/bin/sh
+echo "claude $*" >> "$(dirname "$0")/calls.log"
+exit 97
+"""
+
+
+@pytest.fixture(scope="session")
+def claude_tripwire(tmp_path_factory):
+    """The path of an executable named `claude`, in a directory of its own, that records
+    every time it is run in `calls.log` beside it. One per session."""
+    directory = tmp_path_factory.mktemp("claude-tripwire")
+    stub = directory / "claude"
+    stub.write_text(_CLAUDE_TRIPWIRE)
+    stub.chmod(0o755)
+    (directory / "calls.log").write_text("")
+    return stub
+
+
+@pytest.fixture(autouse=True)
+def _no_real_claude(claude_tripwire, monkeypatch):
+    """No test runs the `claude` installed on this machine: it is somebody's signed-in,
+    paid login. The tripwire's directory is first on PATH for every test, so the bare
+    name resolves to it both for the sign-in check and for the provider's default binary,
+    and a test during which it was run fails, naming the calls.
+
+    A test that needs a `claude` brings its own: a runner, KB_CLAUDE_CLI_BIN, or an
+    environment mapping with its own PATH. KB_CLAUDE_CLI_BIN is deliberately not set
+    here: it would not cover code that runs the bare name. It is removed, though: a
+    shell that exported it would otherwise name the command for every test that reads
+    the process environment, and that command would be run with nothing recorded here.
+    A test that needs the variable sets it itself, after this."""
+    log = claude_tripwire.with_name("calls.log")
+    before = len(log.read_text())
+    monkeypatch.setenv(
+        "PATH", f"{claude_tripwire.parent}{os.pathsep}{os.environ.get('PATH', '')}")
+    monkeypatch.delenv("KB_CLAUDE_CLI_BIN", raising=False)
+    yield
+    calls = log.read_text()[before:]
+    if calls:
+        pytest.fail("this test ran the `claude` found on PATH, which outside the suite is "
+                    "a real, signed-in command line. Give the test its own stub (a runner, "
+                    "KB_CLAUDE_CLI_BIN, or an environment with its own PATH). Calls:\n"
+                    + calls)
+
+
 @pytest.fixture(autouse=True)
 def _no_ambient_kb_config(monkeypatch):
     """No test reads a developer's own kb.toml: Engine.open() and the daemons look at
@@ -80,3 +127,135 @@ def kb(pool):
 # so there is no path left in this process that builds a real inference client from
 # a forgotten `judge=`. KB_Retrieval/tests/conftest.py's identical fixture was
 # removed in the same deletion for the same reason.
+
+
+# ---- the engine's log ------------------------------------------------------------------------
+#
+# Library code logs and never prints (kb_core.logs). Under pytest a log record goes to the
+# logging plugin's handler on the root logger: not to capsys, and not to Python's
+# last-resort handler. So a test says which of three things it is about:
+#
+# 1. A test that runs a command's `main()` reads capsys as before: `main()` sets up the
+#    command's logging, which writes each line to the stream it was always printed to.
+# 2. A test that calls a helper of a command's module directly takes `entry_point_logging`
+#    and reads capsys as before.
+# 3. A test of library code reads `caplog`: the logger's name, the level, the message.
+#
+# A test that some text is NOT written takes `never_logged`: a capsys assertion alone
+# would pass on nothing, because the line it guards against no longer goes there.
+
+import logging
+import traceback
+
+from kb_core import logs
+
+
+def _engine_loggers() -> list:
+    names = [name for name in logging.root.manager.loggerDict
+             if any(name == root or name.startswith(root + ".") for root in logs.ENGINE_ROOTS)]
+    return [logging.getLogger(name) for name in {*logs.ENGINE_ROOTS, *names}]
+
+
+@pytest.fixture(autouse=True)
+def _engine_logging_restored():
+    """Every engine logger has, after each test, the handlers, level and propagate flag it
+    had before it. A test that ran a command's `main()` set that command's logging up for
+    the whole process; left in place, a later test would look for its records in caplog
+    and find none, because a logger that writes its own lines does not propagate."""
+    before = {logger.name: (list(logger.handlers), logger.level, logger.propagate)
+              for logger in _engine_loggers()}
+    yield
+    logs._applied.clear()
+    for logger in _engine_loggers():
+        handlers, level, propagate = before.get(logger.name, ([], logging.NOTSET, True))
+        logger.handlers[:] = handlers
+        logger.setLevel(level)
+        logger.propagate = propagate
+
+
+@pytest.fixture
+def entry_point_logging(_engine_logging_restored):
+    """The engine's log as a shipped command sets it up with neither `KB_LOG_FORMAT` nor
+    `KB_LOG_LEVEL`: each line is written to the stream it was always printed to, so capsys
+    holds it. For a test that calls a helper of a command's module without its `main()`."""
+    logs.configure_entry_point(env={})
+
+
+@pytest.fixture
+def engine_log(caplog, _engine_logging_restored):
+    """`engine_log(name)`: the (level name, message) of every record the logger `name` has
+    written since this fixture was set up, in order. Every level is kept (the root logger
+    is at DEBUG for the test), so "one WARNING and nothing else" can be asserted as
+    equality. `caplog.clear()` forgets what was written up to there."""
+    caplog.set_level(logging.DEBUG)
+
+    def records(name: str) -> list:
+        return [(record.levelname, record.getMessage())
+                for record in caplog.records if record.name == name]
+
+    return records
+
+
+@pytest.fixture
+def never_logged(caplog, capsys, _engine_logging_restored):
+    """`never_logged(*texts)`: none of `texts` was written anywhere, and nothing at all was
+    printed. Request it before the code under test runs.
+
+    Every record of every logger is kept from the moment the fixture is set up (the root
+    logger at DEBUG, and no command's logging in the way). The call asserts that no
+    record carries one of the texts in its message or in the text of its exception, that
+    neither captured stream does, and that both streams are empty: library code prints
+    nothing, so a test that expects output of its own reads it before calling this.
+    Returns the records, for a test that goes on to say what was logged."""
+    caplog.set_level(logging.DEBUG)
+
+    def check(*texts: str) -> list:
+        quiet = [logger.name for logger in _engine_loggers()
+                 if not logger.propagate or logger.level > logging.DEBUG]
+        assert not quiet, f"records of {quiet} would not have been captured"
+        for record in caplog.records:
+            written = record.getMessage()
+            if record.exc_info:
+                written += "\n" + "".join(traceback.format_exception(*record.exc_info))
+            if record.exc_text:
+                written += "\n" + record.exc_text
+            for text in texts:
+                assert text not in written, (
+                    f"{text!r} was logged by {record.name} at {record.levelname}: {written}")
+        captured = capsys.readouterr()
+        for text in texts:
+            assert text not in captured.out and text not in captured.err, captured
+        assert captured.out == "" and captured.err == "", captured
+        return list(caplog.records)
+
+    return check
+
+
+@pytest.fixture
+def never_written(caplog, capsys, _engine_logging_restored):
+    """`never_written(*texts)`: none of `texts` was written by a command that ran in this
+    test, on either stream or in any log record. Request it before the command runs.
+
+    A command's `main()` writes its own answer and the engine's older lines to the two
+    streams, which capsys holds; every other record goes to the logging plugin, which
+    keeps it from the moment this fixture is set up (the root logger at DEBUG). The call
+    asserts that none of the texts is in either place and returns what capsys held, so
+    the test goes on to say what the command did write."""
+    caplog.set_level(logging.DEBUG)
+
+    def check(*texts: str):
+        for record in caplog.records:
+            written = record.getMessage()
+            if record.exc_info:
+                written += "\n" + "".join(traceback.format_exception(*record.exc_info))
+            if record.exc_text:
+                written += "\n" + record.exc_text
+            for text in texts:
+                assert text not in written, (
+                    f"{text!r} was logged by {record.name} at {record.levelname}: {written}")
+        captured = capsys.readouterr()
+        for text in texts:
+            assert text not in captured.out and text not in captured.err, captured
+        return captured
+
+    return check

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import logging
 import os
 import re
 import sys
@@ -17,8 +18,11 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from types import MappingProxyType
 
+from kb_core import logs
 from kb_core.entities import (KINDS, MAX_CLASS_DESCRIPTION_LEN, is_valid_class_name,
                               normalize_entity_name)
+
+_log = logging.getLogger(__name__)
 
 DEFAULT_PATH = "policy.toml"
 ENV_PATH = "KB_POLICY_CONFIG"
@@ -430,7 +434,7 @@ def load_policy(env: Mapping[str, str] | None = None, path: str | None = None, *
             how = "the path argument" if path else ENV_PATH
             raise PolicyError(f"policy file not found: {resolved} (set by {how}) — copy "
                               "policy.toml.example or unset it for the shipped defaults") from None
-        print("policy: shipped defaults (no policy.toml)", file=sys.stderr, flush=True)
+        _log.info("policy: shipped defaults (no policy.toml)")
         return DEFAULT_POLICY
     except tomllib.TOMLDecodeError as exc:
         raise PolicyError(f"{resolved}: not valid TOML: {exc}") from None
@@ -440,6 +444,7 @@ def load_policy(env: Mapping[str, str] | None = None, path: str | None = None, *
 # ---- kb-policy CLI ---------------------------------------------------------------------
 
 def main(argv: Sequence[str] | None = None) -> int:
+    logs.configure_entry_point()
     p = argparse.ArgumentParser(prog="kb-policy",
                                 description="Show or validate the per-install policy.")
     sub = p.add_subparsers(dest="cmd", required=True)

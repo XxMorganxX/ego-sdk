@@ -32,6 +32,7 @@ import kb_mcp.server
 from kb_core.ingest.receiver import signed_headers
 from tests.fake_embeddings import fake_embeddings
 from tests.hosts import SECRET, write_host
+from tests.stub_claude import write_stub_claude
 from tests.processes import free_port, running, stop, wait_for_port
 
 KB = [sys.executable, "-m", "ego_os"]
@@ -183,9 +184,15 @@ def test_serve_pulls_drains_and_embeds_then_stops_cleanly(tmp_path, database):
                 "SELECT count(*) FROM pg_stat_activity "
                 "WHERE datname = current_database() AND pid <> pg_backend_pid()").fetchone()[0]
 
+    # This host has the LLM passes on and the engine's routing, which sends them to the
+    # `claude` command: a signed-in stand-in is first on its PATH, so the start has
+    # nothing to warn about. The host's enrichment file has no pass, so it is only ever
+    # asked whether it is signed in.
+    claude = write_stub_claude(tmp_path / "claude", replies=False)
     with fake_embeddings() as fake:
         env = write_host(host, database, mcp_port=mcp_port, receiver_port=receiver_port,
-                         sources=("tickets", "orders"), KB_INFERENCE_URL=fake.url)
+                         sources=("tickets", "orders"), KB_INFERENCE_URL=fake.url,
+                         PATH=f"{claude.directory}:/usr/bin:/bin")
         with running([*KB, "serve", "--config", "kb.toml", "--only", "ingest,mcp"],
                      env=env, cwd=host) as run:
             wait_for_port(mcp_port, run)
@@ -206,8 +213,10 @@ def test_serve_pulls_drains_and_embeds_then_stops_cleanly(tmp_path, database):
 
             _until(lambda: embedded("orders") == 1, run, "the pushed order was embedded")
 
-            # The embedder answered the start-up question, so nothing was warned about.
+            # The embedder answered the start-up question and the `claude` command said
+            # it is signed in, so nothing was warned about.
             assert "kb serve: warning" not in run.errors()
+            assert [call["mode"] for call in claude.calls()] == ["auth status"]
             # This host names an enrichment file of its own with no prompt beside it, and
             # leaves the meaning gate on. The ingest daemon read the gate's prompt from
             # the ones shipped with the engine and was never started a second time.
@@ -292,10 +301,15 @@ def test_serve_with_no_selection_starts_all_five_services(tmp_path, database):
                 "SELECT count(*) FROM pg_stat_activity "
                 "WHERE datname = current_database() AND pid <> pg_backend_pid()").fetchone()[0]
 
+    # The passes are on and routed to the `claude` command, so a signed-in stand-in is
+    # first on the host's PATH. No pass is declared and both periods are long: it is asked
+    # whether it is signed in, once, and never for a completion.
+    claude = write_stub_claude(tmp_path / "claude", replies=False)
     with fake_embeddings() as fake:
         env = write_host(host, database, mcp_port=mcp_port, sources=("tickets",),
                          KB_INFERENCE_URL=fake.url, KB_ENTITY_RESOLVE_INTERVAL="3600",
-                         KB_CONSOLIDATE_POLL="3600", KB_CONSOLIDATE_INTERVAL="86400")
+                         KB_CONSOLIDATE_POLL="3600", KB_CONSOLIDATE_INTERVAL="86400",
+                         PATH=f"{claude.directory}:/usr/bin:/bin")
         with running([*KB, "serve", "--config", "kb.toml"], env=env, cwd=host) as run:
             _until(lambda: "[entity-resolved] up" in run.output(), run,
                    "the entity daemon came up")
@@ -313,6 +327,7 @@ def test_serve_with_no_selection_starts_all_five_services(tmp_path, database):
             assert output.count("finished (exit 0)") == 1
             assert "[kb-serve] restarting" not in output
             assert "kb serve: warning" not in run.errors()
+            assert [call["mode"] for call in claude.calls()] == ["auth status"]
 
             assert stop(run) == 0, run.output() + run.errors()
         assert _refuses(mcp_port)
@@ -332,7 +347,9 @@ def test_the_first_run_of_the_quickstart_needs_no_model(tmp_path, database):
     shipped with the engine are the ones loaded; a source with `enrich = false`; the
     meaning gate as shipped; no model command on the search path and no inference server.
     The two services stay up, what is pulled is stored, a search by words finds it through
-    the listener, and the one thing warned about is the embedder nobody runs."""
+    the listener, and two things are warned about, because this host's `kb.toml` has
+    both switches on: the embedder nobody runs, and the `claude` command nobody
+    installed."""
     host = tmp_path / "host"
     port = free_port()
     env = write_host(host, database, mcp_port=port, sources=("tickets",), enrich=False,
@@ -372,8 +389,10 @@ def test_the_first_run_of_the_quickstart_needs_no_model(tmp_path, database):
         assert "finished (exit 0)" not in run.output()
         warnings = [line for line in run.errors().splitlines()
                     if line.startswith("kb serve: warning")]
-        assert len(warnings) == 1, run.errors()
+        assert len(warnings) == 2, run.errors()
         assert "embed" in warnings[0] and "unreachable" in warnings[0]
+        assert ("the claude-cli inference provider is not ready (claude was not found on "
+                "PATH)") in warnings[1]
 
         assert stop(run) == 0, run.output() + run.errors()
     assert _refuses(port)

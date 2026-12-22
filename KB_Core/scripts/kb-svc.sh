@@ -91,6 +91,35 @@ print_env() {
   printf 'EXEC=%s\n' "$*"
 }
 
+# --- An installed engine -------------------------------------------------------
+# KB_VENV (KB_Core/.env) names a virtualenv that holds an installed engine: a release, or
+# the engine's repository at a pinned commit. The Python services below then run from it,
+# not from this checkout's own environments (KB_Core/.venv and KB_MCP/.venv, which are
+# editable installs of the source beside this script). Unset, nothing changes.
+# A relative value resolves against KB_Core. Nothing here installs into it: building it is
+# the install's own step, so a service whose command it does not hold refuses to start
+# instead of falling back to the checkout. The inference server and the frontend keep
+# their own directories either way.
+# An installed engine carries its own routing file, passes, prompts and schemas, but reads
+# them only where the working directory holds none, and most services run from KB_Core,
+# whose copies are found first. Name the installed ones with KB_INFERENCE_ROUTING and
+# KB_ENRICHMENT_CONFIG when the code and those files must come from the same install.
+VENV=.venv
+if [[ -n "${KB_VENV:-}" ]]; then
+  [[ "$KB_VENV" == /* ]] || KB_VENV="$KB_REPO/$KB_VENV"
+  export KB_VENV
+  VENV="$KB_VENV"
+fi
+# need_entry <name>: the command a service is about to run exists. The checkout's own
+# environment is built on first use, as it always was; KB_VENV is never built from here.
+need_entry() {
+  [[ -x "$VENV/bin/$1" ]] && return 0
+  if [[ -z "${KB_VENV:-}" ]]; then uv sync; return; fi
+  printf '[kb-svc] %s\n' "refusing to start: $KB_VENV/bin/$1 is missing" \
+    "  KB_VENV names an environment this script never installs into: build it, or unset KB_VENV" >&2
+  dry_run || exit 1
+}
+
 # Services connect as the APP role, never as the cluster's bootstrap superuser.
 # POSTGRES_USER/POSTGRES_PASSWORD stay reserved for docker-compose bootstrap and
 # break-glass psql: `kb` is the initdb role and Postgres refuses to strip SUPERUSER
@@ -113,7 +142,7 @@ DBURL="postgresql://${PGUSER}:${PGPASS}@localhost:${PGPORT}/${PGDB}"
 # listen (no push receiver) and have no local vault: notes arrive through the gateway.
 KB_TENANT="${KB_TENANT:-owner}"
 if [[ "$KB_TENANT" != "owner" ]]; then
-  [[ -x .venv/bin/python ]] || uv sync
+  need_entry python
   # Resolve first, as an assignment, so an unknown slug (exit 2) aborts under set -e
   # instead of being swallowed by a process substitution — and clear the owner's values
   # .env may have exported, so a failed or partial lookup can never leave a tenant
@@ -121,7 +150,7 @@ if [[ "$KB_TENANT" != "owner" ]]; then
   # KB_POLICY_CONFIG (the tenant's registry file, else the shipped policy.tenant.toml), and
   # load_policy() refuses the ./policy.toml fallback under KB_TENANT, so the owner's
   # policy.toml and prompts.local/ in this cwd are unreachable either way.
-  tenant_env="$(.venv/bin/python -m kb_core.tenants env "$KB_TENANT")"
+  tenant_env="$("$VENV/bin/python" -m kb_core.tenants env "$KB_TENANT")"
   unset KB_DATABASE_URL KB_VAULT_LAYER KB_POLICY_CONFIG
   while IFS= read -r line; do
     [[ -n "$line" ]] && export "$line"
@@ -222,13 +251,13 @@ svc="${1:-}"
 case "$svc" in
   backend)
     wait_for_db
-    [[ -x .venv/bin/kb-dashboard-api ]] || uv sync
+    need_entry kb-dashboard-api
     # KB_INFERENCE_URL like every other service: /healthz and concept curation
     # (curate_parse) otherwise fall back to :8001, which after a KB_INFERENCE_PORT move is
     # some other install's server.
     export KB_DATABASE_URL="$DBURL" KB_DB_VIEWER_PASSWORD="${KB_DB_VIEWER_PASSWORD:-}" \
            KB_INFERENCE_URL="http://127.0.0.1:$INFERENCE_PORT"
-    run .venv/bin/python .venv/bin/kb-dashboard-api
+    run "$VENV/bin/python" "$VENV/bin/kb-dashboard-api"
     ;;
   frontend)
     cd "$KB_FRONTEND"
@@ -266,7 +295,7 @@ case "$svc" in
     ;;
   ingest)
     wait_for_db
-    [[ -x .venv/bin/kb-mcp-ingestd ]] || uv sync
+    need_entry kb-mcp-ingestd
     # No default: an unset KB_INGEST_SECRET must fail loudly, never fall back to a
     # known key (anyone who could reach :8030 could then forge an ingest event).
     # Only when the push receiver runs: tenant daemons (KB_INGEST_RECEIVER=0) never
@@ -288,34 +317,34 @@ case "$svc" in
            KB_INGEST_PORT="$INGEST_PORT" \
            KB_INFERENCE_URL="http://127.0.0.1:$INFERENCE_PORT" \
            KB_INFERENCE_TIMEOUT="${KB_INFERENCE_TIMEOUT:-600}"
-    run .venv/bin/python .venv/bin/kb-mcp-ingestd
+    run "$VENV/bin/python" "$VENV/bin/kb-mcp-ingestd"
     ;;
   reanalyze)
     wait_for_db
-    [[ -x .venv/bin/kb-mcp-reanalyzed ]] || uv sync
+    need_entry kb-mcp-reanalyzed
     export KB_DATABASE_URL="$DBURL" \
            KB_OBSIDIAN_VAULT="${KB_OBSIDIAN_VAULT:-}" \
            KB_INFERENCE_URL="http://127.0.0.1:$INFERENCE_PORT" \
            KB_INFERENCE_TIMEOUT="${KB_INFERENCE_TIMEOUT:-600}"
-    run .venv/bin/python .venv/bin/kb-mcp-reanalyzed
+    run "$VENV/bin/python" "$VENV/bin/kb-mcp-reanalyzed"
     ;;
   adopt-cursors)
     # One-shot deployment command. Run only while `kb-dev stop` keeps every vocabulary
     # writer down: the daemon applies pending migrations, adopts legacy cursors, then exits.
     wait_for_db
-    [[ -x .venv/bin/kb-mcp-reanalyzed ]] || uv sync
+    need_entry kb-mcp-reanalyzed
     export KB_DATABASE_URL="$DBURL"
-    run .venv/bin/python .venv/bin/kb-mcp-reanalyzed --adopt-only
+    run "$VENV/bin/python" "$VENV/bin/kb-mcp-reanalyzed" --adopt-only
     ;;
   resolve)
     # Entity-resolve loop: describes blank entities, re-embeds dirty ones, stages
     # near-duplicate merge suggestions. Talks to the local inference server only.
     wait_for_db
-    [[ -x .venv/bin/kb-mcp-entity-resolved ]] || uv sync
+    need_entry kb-mcp-entity-resolved
     export KB_DATABASE_URL="$DBURL" \
            KB_INFERENCE_URL="http://127.0.0.1:$INFERENCE_PORT" \
            KB_INFERENCE_TIMEOUT="${KB_INFERENCE_TIMEOUT:-600}"
-    run .venv/bin/python .venv/bin/kb-mcp-entity-resolved
+    run "$VENV/bin/python" "$VENV/bin/kb-mcp-entity-resolved"
     ;;
   consolidate)
     # Global concept consolidation: clusters live memories together with their active entity
@@ -323,11 +352,11 @@ case "$svc" in
     # (KB_CONSOLIDATE_POLL, default 60s) and fires once writes go quiet and enrichment has
     # drained; KB_CONSOLIDATE_INTERVAL (default: daily) survives as a max-staleness backstop.
     wait_for_db
-    [[ -x .venv/bin/kb-mcp-consolidated ]] || uv sync
+    need_entry kb-mcp-consolidated
     export KB_DATABASE_URL="$DBURL" \
            KB_INFERENCE_URL="http://127.0.0.1:$INFERENCE_PORT" \
            KB_INFERENCE_TIMEOUT="${KB_INFERENCE_TIMEOUT:-600}"
-    run .venv/bin/python .venv/bin/kb-mcp-consolidated
+    run "$VENV/bin/python" "$VENV/bin/kb-mcp-consolidated"
     ;;
   mcp)
     # The MCP transport (../KB_MCP): the agent-facing tool surface, served as MCP
@@ -335,7 +364,7 @@ case "$svc" in
     # main()). Its own uv project + venv; python exec'd directly per the TCC note.
     wait_for_db
     cd "$KB_MCP_DIR"
-    [[ -x .venv/bin/kb-mcp ]] || uv sync
+    need_entry kb-mcp
     # .env is sourced with set -a: if it ever exported KB_MCP_AUTH directly, the
     # LOCAL listener would start rejecting local clients. The durable var is
     # KB_MCP_PUBLIC_AUTH, mapped only in the mcp-public case; unset the process var here
@@ -351,7 +380,7 @@ case "$svc" in
            KB_MCP_HOST="${KB_MCP_HOST:-127.0.0.1}" \
            KB_MCP_PORT="$MCP_PORT" \
            KB_INFERENCE_URL="http://127.0.0.1:$INFERENCE_PORT"
-    run .venv/bin/python .venv/bin/kb-mcp
+    run "$VENV/bin/python" "$VENV/bin/kb-mcp"
     ;;
   mcp-public)
     # The PUBLIC MCP listener: same kb-mcp entrypoint as `mcp`, but on :3100 with
@@ -360,7 +389,7 @@ case "$svc" in
     # :3000 must never be exposed. Refuse to start without an auth mode.
     wait_for_db
     cd "$KB_MCP_DIR"
-    [[ -x .venv/bin/kb-mcp ]] || uv sync
+    need_entry kb-mcp
     if [[ -z "${KB_MCP_PUBLIC_AUTH:-}" ]]; then
       log "refusing to start mcp-public: KB_MCP_PUBLIC_AUTH is unset"
       log "  cf-access:       set KB_MCP_PUBLIC_AUTH=cf-access + KB_CF_ACCESS_TEAM_DOMAIN/_AUD/_EMAILS"
@@ -382,33 +411,33 @@ case "$svc" in
            KB_MCP_AUTH="$KB_MCP_PUBLIC_AUTH" \
            KB_MCP_PUBLIC_HOSTNAME="$KB_MCP_PUBLIC_HOSTNAME" \
            KB_INFERENCE_URL="http://127.0.0.1:$INFERENCE_PORT"
-    run .venv/bin/python .venv/bin/kb-mcp
+    run "$VENV/bin/python" "$VENV/bin/kb-mcp"
     ;;
   agent-gateway)
     # The only network surface a tenant's kb-agent talks to (behind the tunnel on its own
     # hostname + Access service tokens). Opens one pool per tenant from tenants.toml.
     wait_for_db
-    [[ -x .venv/bin/kb-agent-gateway ]] || uv sync
+    need_entry kb-agent-gateway
     export KB_DATABASE_URL="$DBURL" \
            KB_GATEWAY_PORT="${KB_GATEWAY_PORT:-8040}"
-    run .venv/bin/python .venv/bin/kb-agent-gateway
+    run "$VENV/bin/python" "$VENV/bin/kb-agent-gateway"
     ;;
   backup)
     # Nightly encrypted per-database dumps (StartInterval); one-shot like healthcheck.
     wait_for_db
-    [[ -x .venv/bin/kb-backup ]] || uv sync
+    need_entry kb-backup
     export KB_DATABASE_URL="$DBURL"
-    run .venv/bin/python .venv/bin/kb-backup run
+    run "$VENV/bin/python" "$VENV/bin/kb-backup" run
     ;;
   healthcheck)
     # Periodic health probe + alerting. One-shot on a StartInterval: prints a
     # report, alerts on problems, writes healthcheck-status.json, rotates oversized logs,
     # then exits. No wait_for_db — a down DB is itself worth alerting on, and the probe times
     # out gracefully. Run as a bash child (interpreter direct, stub as arg), per the TCC note.
-    [[ -x .venv/bin/kb-healthcheck ]] || uv sync
+    need_entry kb-healthcheck
     export KB_DATABASE_URL="$DBURL" \
            KB_INFERENCE_URL="http://127.0.0.1:$INFERENCE_PORT"
-    run .venv/bin/python .venv/bin/kb-healthcheck --rotate
+    run "$VENV/bin/python" "$VENV/bin/kb-healthcheck" --rotate
     ;;
   *)
     ext_fn="kb_svc_${svc//-/_}"

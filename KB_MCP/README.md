@@ -12,8 +12,8 @@ All of it is one module, `src/kb_mcp/server.py` (`build_server` registers the to
 ## Tools
 
 The server registers 32 tools: 18 read and 14 write. The table with one line per tool is
-in the [root README](../README.md#what-your-agent-can-do). Each tool's full contract is
-its docstring in `server.py`, which is also the description agents see.
+in the [root README](../README.md), under "What your agent can do". Each tool's full
+contract is its docstring in `server.py`, which is also the description agents see.
 
 - **Search:** `search_memories`, `search_graph`, `expand`
 - **Read:** `get_memory`, `list_memories`, `find_entity`, `get_entity`,
@@ -52,6 +52,17 @@ A few behaviours apply to every tool:
 - **Tracing.** Search and read calls are recorded (`mcp_trace`) for the dashboard's
   retrieval pages; payload sizes are measured in bytes.
 
+## How agents learn to search
+
+[`searching-the-kb`](src/kb_mcp/skills/searching-the-kb/SKILL.md) is a skill file with the
+order of tool calls for each kind of question (one note, a dated list, a person over time,
+who is connected to what, a catch-up, the latest state, current goals) and what to do with
+the answer. The server puts its body in the MCP server instructions, so a client gets it when it
+connects, before its first call, on both listeners. That file is the only copy to edit. A
+client that ignores server instructions does not see it: give that client the file itself.
+[`evals/mcp_surface`](../evals/mcp_surface/README.md#session-runs) has the runner that
+measures a change to it.
+
 ## Two listeners
 
 | | `mcp` (local) | `mcp-public` |
@@ -78,8 +89,8 @@ refuses to start until that listener is configured.
 
 ## Running it
 
-As part of the stack, `kb-run` starts `mcp` (see the root
-[Quickstart](../README.md#quickstart-your-own-notes)). Register it with Claude Code:
+As part of the stack, `kb-run` starts `mcp` (see the Quickstart of the root
+[README](../README.md)). Register it with Claude Code:
 
 ```bash
 claude mcp add --transport http kb-mcp http://127.0.0.1:3000/mcp

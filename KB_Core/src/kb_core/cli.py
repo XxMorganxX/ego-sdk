@@ -17,6 +17,14 @@ it is checked against cannot be read). It is found before
 the database is opened, printed as one line under the command's name, and the exit
 status is 1, as `kb serve` and `kb config check` answer it. A config that sets no
 preference is not checked, and nothing more is read for it.
+
+Nor is `[telemetry] enabled = true` where the `telemetry` extra is not installed: one
+line under the command's name, before the database is opened, and exit status 1, as
+every command that needs a missing extra stops.
+
+The migrations are applied before the pull, unless the config says `[database] migrate =
+"manual"`. Then nothing is applied, and a schema that lacks a migration is one line under
+the command's name, naming what is missing and `kb migrate`, with exit status 1.
 """
 
 import argparse
@@ -24,9 +32,11 @@ import os
 import sys
 from collections import ChainMap
 
+from kb_core import logs, telemetry
 from kb_core.config import ConfigError, load_config
 from kb_core.config.cli import check_preferences_loaded
-from kb_core.engine import Engine
+from kb_core.db import MigrationsPending
+from kb_core.engine import Engine, migrate_at_start
 from kb_core.policy import PolicyError
 
 # The source synced when none is named, and the variable `--vault` stands in for: the
@@ -57,6 +67,7 @@ def main(argv: list[str] | None = None, *, prog: str = "kb-mcp-sync",
     `--database-url`), so a refusal made here names what its operator typed and shows the
     options that command takes, not these. As anywhere in argparse, a `%` in `usage` is
     written `%%`."""
+    logs.configure_entry_point()
     parser = argparse.ArgumentParser(prog=prog, usage=usage)
     parser.add_argument("--source", default=_DEFAULT_SOURCE)
     parser.add_argument("--vault", default=None)
@@ -88,7 +99,12 @@ def main(argv: list[str] | None = None, *, prog: str = "kb-mcp-sync",
             parser.error("provide --vault or set KB_OBSIDIAN_VAULT")
         parser.error(_not_configured(args.source, names))
     if not args.database_url:
-        parser.error("provide --database-url or set KB_DATABASE_URL")
+        # No URL on the command line and no KB_DATABASE_URL: the config says which
+        # variable holds it. That is the engine's own unless a kb.toml names another.
+        url = loaded.config.database.url
+        args.database_url = url.resolve(env)
+        if not args.database_url:
+            parser.error(f"provide --database-url or set {url.env_name or 'KB_DATABASE_URL'}")
     # The preference check the engine makes when it first builds its `KnowledgeBase`,
     # made here before anything is opened or migrated, as `kb serve` and
     # `kb config check` make it. A config that sets no preference returns at once,
@@ -104,6 +120,11 @@ def main(argv: list[str] | None = None, *, prog: str = "kb-mcp-sync",
     try:
         engine = Engine.open(loaded, dsn=args.database_url, env=env)
     except ConfigError as exc:
+        if exc.field == telemetry.CONFIG_FIELD:
+            # A missing extra, not a usage error: one line and status 1, as every command
+            # that needs an extra stops (kb_core.extras).
+            print(f"{prog}: {exc}", file=sys.stderr, flush=True)
+            return 1
         parser.error(str(exc))
     try:
         # The sources are built before anything is migrated: a connector that cannot be
@@ -118,7 +139,13 @@ def main(argv: list[str] | None = None, *, prog: str = "kb-mcp-sync",
             parser.error(_not_configured(args.source, names))
         if configured.mode != "pull":
             parser.error(f"source {args.source!r} is a push source; it has nothing to pull")
-        engine.migrate()
+        # Applied here unless the config says `[database] migrate = "manual"`: then a
+        # schema that lacks a migration is one line and nothing is synced.
+        try:
+            migrate_at_start(engine)
+        except MigrationsPending as exc:
+            print(f"{prog}: {exc}", file=sys.stderr, flush=True)
+            return 1
         # Without --no-prune the source's configured setting applies, not a blanket "on".
         result = engine.sync(args.source, prune=False if args.no_prune else None,
                              dry_run=args.dry_run)

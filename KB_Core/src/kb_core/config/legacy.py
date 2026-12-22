@@ -161,12 +161,17 @@ def legacy_values(env: Mapping[str, str] | None = None) -> tuple[dict, dict[str,
     value came from: `env:<NAME>` when the variable is present (even when it is empty),
     `default` otherwise.
 
-    The defaults are the old readers' defaults, which differ from the models' in two
-    places: the receiver is on unless switched off, and the schema is `public`, where every
-    existing install's tables are."""
+    The defaults are the old readers' defaults, which differ from the models' in three
+    places: the receiver is on unless switched off, the schema is `public`, where every
+    existing install's tables are, and the LLM passes are on. The third is the old
+    readers' default because an install with no `kb.toml` ran its passes before the
+    switch existed and no variable sets it: the model's own default, off, is for an
+    install that writes a `kb.toml` or builds its config in code."""
     env = os.environ if env is None else env
-    data: dict = {"database": {"schema": "public", "mode": "managed"}}
-    provenance = {"database.schema": "default", "database.mode": "default"}
+    data: dict = {"database": {"schema": "public", "mode": "managed"},
+                  "enrichment": {"llm_passes": True}}
+    provenance = {"database.schema": "default", "database.mode": "default",
+                  "enrichment.llm_passes": "default"}
     for variable in (*PROCESS_VARIABLES, *_LEGACY_ONLY_VARIABLES):
         _put(data, variable.leaf, read_variable(variable, env))
         provenance[variable.field] = f"env:{variable.name}" if variable.name in env else "default"

@@ -190,14 +190,17 @@ def test_show_prints_every_leaf_with_its_provenance(monkeypatch, tmp_path, capsy
     assert f'source.orders.every = "1m"  [file:{EXAMPLE.resolve()}]' in lines
     assert "source.orders.enabled = true  [default]" in lines
     assert f'database.url = "<secret:env KB_DATABASE_URL>"  [file:{EXAMPLE.resolve()}]' in lines
-    # Every leaf the loader recorded, except a preference nothing set and the LLM-pass
-    # switch while it is on, has its line, and nothing else is printed. The example sets
-    # no preference and leaves the switch on.
+    # Every leaf the loader recorded, except a preference nothing set, the LLM-pass
+    # switch while it is on, the migrate setting while it is `auto` and the telemetry
+    # switch while it is off, has its line, and nothing else is printed. The example sets
+    # no preference, leaves the switch on and writes neither the migrate key nor the
+    # telemetry one (its [telemetry] table is a comment).
     loaded = load_config(EXAMPLE)
+    assert not loaded.config.telemetry.enabled
     assert [line.split(" = ")[0] for line in lines[1:]] == \
         [leaf for leaf in loaded.provenance
          if not leaf.startswith("preferences.")
-         and leaf != "enrichment.llm_passes"]
+         and leaf not in ("enrichment.llm_passes", "database.migrate", "telemetry.enabled")]
 
 
 def test_show_names_the_variable_that_decides_a_files_path(monkeypatch, tmp_path, capsys):
@@ -487,22 +490,68 @@ def test_show_reports_an_error_as_check_does(tmp_path, capsys):
         assert captured.err.startswith("kb config: database.colour: ") and captured.out == ""
 
 
-# ---- the LLM-pass switch ----------------------------------------------------------------
+# ---- who applies the migrations ---------------------------------------------------------
 
-def test_show_prints_the_llm_pass_switch_only_when_it_is_off(tmp_path, capsys):
-    """Left out or written as `true`, the switch adds nothing to `show`, so an install that
-    does not use it prints what it printed before the key existed. Off, it is one line."""
+def test_show_prints_the_migrate_setting_only_when_it_is_manual(tmp_path, capsys):
+    """Left out or written as `auto`, the key adds nothing to `show`, so an install that
+    does not use it prints what it printed before the key existed. `manual` is one line,
+    after the other `[database]` keys, and `check` accepts both."""
     p = tmp_path / "kb.toml"
     base = '[database]\nschema = "public"\n'
     p.write_text(base)
     assert main(["show", str(p)]) == 0
     before = capsys.readouterr().out
-    assert "llm_passes" not in before
-    p.write_text(base + "[enrichment]\nllm_passes = true\n")
+    assert "database.migrate" not in before
+    p.write_text(base + 'migrate = "auto"\n')
     assert main(["show", str(p)]) == 0
     assert capsys.readouterr().out == before
     assert main(["show", str(p), "--json"]) == 0
+    assert "database.migrate" not in json.loads(capsys.readouterr().out)["values"]
+    assert main(["check", str(p)]) == 0
+    capsys.readouterr()
+
+    p.write_text(base + 'migrate = "manual"\n')
+    assert main(["show", str(p)]) == 0
+    lines = capsys.readouterr().out.splitlines()
+    shown = f'database.migrate = "manual"  [file:{p.resolve()}]'
+    assert shown in lines
+    assert lines[lines.index(shown) - 1].startswith("database.mode = ")
+    assert [line for line in lines if "database.migrate" not in line] == before.splitlines()
+    assert main(["show", str(p), "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["values"]["database.migrate"] == {
+        "value": "manual", "source": f"file:{p.resolve()}"}
+    assert main(["check", str(p)]) == 0
+    capsys.readouterr()
+
+    p.write_text(base + 'migrate = "sometimes"\n')
+    assert main(["check", str(p)]) == 1
+    assert capsys.readouterr().err.startswith("kb config: database.migrate: ")
+
+
+# ---- the LLM-pass switch ----------------------------------------------------------------
+
+def test_show_prints_the_llm_pass_switch_only_when_it_is_off(tmp_path, capsys):
+    """Written as `true`, the switch adds nothing to `show`. Off, it is one line that says
+    where the value came from: the file that wrote `false`, or the default of a file that
+    left the key out. An install with no `kb.toml` has the passes on and prints what it
+    printed before the key existed."""
+    p = tmp_path / "kb.toml"
+    base = '[database]\nschema = "public"\n'
+    p.write_text(base + "[enrichment]\nllm_passes = true\n")
+    assert main(["show", str(p)]) == 0
+    before = capsys.readouterr().out
+    assert "llm_passes" not in before
+    assert main(["show", str(p), "--json"]) == 0
     assert "enrichment.llm_passes" not in json.loads(capsys.readouterr().out)["values"]
+
+    p.write_text(base)
+    assert main(["show", str(p)]) == 0
+    lines = capsys.readouterr().out.splitlines()
+    assert "enrichment.llm_passes = false  [default]" in lines
+    assert [line for line in lines if "llm_passes" not in line] == before.splitlines()
+
+    assert main(["show"]) == 0                          # no kb.toml: the passes are on
+    assert "llm_passes" not in capsys.readouterr().out
 
     p.write_text(base + "[enrichment]\nllm_passes = false\n")
     assert main(["show", str(p)]) == 0
@@ -573,7 +622,7 @@ def test_describe_gives_each_leaf_in_model_order_as_plain_data():
     assert [leaf for leaf, _, _ in rows] == \
         [leaf for leaf in loaded.provenance
          if not leaf.startswith("preferences.")
-         and leaf != "enrichment.llm_passes"]
+         and leaf not in ("enrichment.llm_passes", "database.migrate", "telemetry.enabled")]
     by_leaf = {leaf: (value, origin) for leaf, value, origin in rows}
     assert by_leaf["database.url"] == ("<secret:env KB_DATABASE_URL>", "default")
     assert by_leaf["database.schema"] == ("public", "code")

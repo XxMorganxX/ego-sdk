@@ -1,0 +1,110 @@
+usage: kb-consolidate [-h] [--apply] [--no-label] [--list] [--knn-k KNN_K]
+                      [--min-sim MIN_SIM] [--resolution RESOLUTION]
+                      [--min-size MIN_SIZE] [--split-cohesion SPLIT_COHESION]
+                      [--entity-share ENTITY_SHARE] [--hub-share HUB_SHARE]
+                      [--min-coherence-lift MIN_COHERENCE_LIFT]
+                      [--entity-alpha ENTITY_ALPHA] [--no-lobes]
+                      [--lobe-resolution LOBE_RESOLUTION]
+                      [--lobe-label-share LOBE_LABEL_SHARE]
+                      [--lobe-label-k LOBE_LABEL_K]
+                      [--lobe-min-cohesion LOBE_MIN_COHESION]
+                      [--lobe-cold-start] [--lobe-hysteresis LOBE_HYSTERESIS]
+                      [--lobe-recluster-drift LOBE_RECLUSTER_DRIFT]
+                      [--lobe-revive-days LOBE_REVIVE_DAYS] [--lobe-recluster]
+                      [--cold-start] [--hysteresis HYSTERESIS]
+                      [--revive-days REVIVE_DAYS] [--no-label-reuse]
+                      [--relabel-overlap RELABEL_OVERLAP]
+                      [--hold-days HOLD_DAYS] [--strikes STRIKES] [--relabel]
+
+Discover + label concept communities over the KB. Default previews; --apply
+commits.
+
+options:
+  -h, --help            show this help message and exit
+  --apply               persist (else dry-run preview)
+  --no-label            skip the LLM labeler (placeholder names from top
+                        entities; a cluster with no entity is left out)
+  --list                print active concepts and exit
+  --knn-k KNN_K
+  --min-sim MIN_SIM
+  --resolution RESOLUTION
+  --min-size MIN_SIZE
+  --split-cohesion SPLIT_COHESION
+                        a sub-community becomes a level-1 child only if this
+                        fraction of the edge weight touching it stays internal
+  --entity-share ENTITY_SHARE
+                        an entity joins every concept holding >= this share of
+                        its mention weight
+  --hub-share HUB_SHARE
+                        FALLBACK frequency cap, used only when --min-
+                        coherence-lift is disabled: entities mentioned in more
+                        than this share of memories are excluded from
+                        clustering (graph stopwords, retrieval untouched); <=
+                        0 disables the cap
+  --min-coherence-lift MIN_COHERENCE_LIFT
+                        an entity is a clustering stopword when its memories
+                        are less alike than this multiple of the corpus-
+                        average memory pair (1.0 = must beat chance). Judges
+                        what --hub-share only proxies for; <= 0 falls back to
+                        the frequency cap
+  --entity-alpha ENTITY_ALPHA
+                        explicit entity:embedding mixing ratio -- scales every
+                        mention edge, leaves kNN edges alone. 1.0 (default) is
+                        the historical behaviour, whose 25/75 weight split was
+                        never chosen but fell out of the damping curve
+  --no-lobes            skip concept lobes (clusters of top-level concepts);
+                        the lobe tables and each concept's lobe are left as
+                        they are
+  --lobe-resolution LOBE_RESOLUTION
+                        Leiden resolution over the concept graph; higher gives
+                        more, smaller lobes
+  --lobe-label-share LOBE_LABEL_SHARE
+                        share of concept-to-concept link weight taken from
+                        label embeddings (the rest comes from memory links)
+  --lobe-label-k LOBE_LABEL_K
+                        label-embedding neighbours each concept keeps
+  --lobe-min-cohesion LOBE_MIN_COHESION
+                        a candidate lobe is kept only when at least this share
+                        of the link weight touching its concepts stays inside
+                        it; its concepts are otherwise left without a lobe. 0
+                        keeps every group of two or more
+  --lobe-cold-start     partition lobes from scratch instead of starting each
+                        carried concept in its previous lobe
+  --lobe-hysteresis LOBE_HYSTERESIS
+                        a re-cluster replaces the previous lobes only when its
+                        quality is better by more than this share; 0 always
+                        replaces
+  --lobe-recluster-drift LOBE_RECLUSTER_DRIFT
+                        re-cluster lobes only once this share of top-level
+                        concepts (by memories) is new or gone since the last
+                        re-cluster; below it new concepts are placed into the
+                        existing lobes. 0 re-clusters every pass
+  --lobe-revive-days LOBE_REVIVE_DAYS
+                        a lobe retired within this many days whose cluster re-
+                        forms comes back as itself; 0 never revives
+  --lobe-recluster      force a full lobe re-cluster on this pass, whatever
+                        the drift
+  --cold-start          find the concept partition from scratch instead of
+                        starting Leiden from the partition the last pass
+                        stored
+  --hysteresis HYSTERESIS
+                        a re-optimised concept partition replaces the kept one
+                        only when its quality is better by more than this
+                        share; 0 takes any improvement
+  --revive-days REVIVE_DAYS
+                        a concept retired within this many days whose cluster
+                        re-forms comes back as itself; 0 never revives
+  --no-label-reuse      judge and label every community on every pass, even
+                        one whose membership has not changed
+  --relabel-overlap RELABEL_OVERLAP
+                        a carried cluster keeps its stored label (no labeller
+                        call) while its memories overlap the set the label was
+                        judged on by at least this Jaccard
+  --hold-days HOLD_DAYS
+                        a cluster judged incoherent is discarded without a new
+                        judgment while it re-forms within this many days; 0
+                        forgets the verdict
+  --strikes STRIKES     consecutive incoherent verdicts that retire a coherent
+                        concept; 1 retires it on the first
+  --relabel             judge and label every unlocked community on this pass,
+                        whatever its overlap (held clusters included)

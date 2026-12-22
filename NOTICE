@@ -6,8 +6,8 @@ This product is licensed under the Apache License, Version 2.0 (see LICENSE).
 Apart from the icon path data credited below, ego-OS does not vendor or
 redistribute third-party code. Its dependencies are
 installed separately from PyPI and npm and carry their own licenses; some of the
-Python dependencies are GPL- or LGPL-licensed. See "Third-party licenses" in
-README.md for the list.
+Python dependencies are LGPL-licensed, and the ones the optional "graph" extra
+installs are GPL-licensed. See "License" in README.md for the list.
 
 Third-party assets: the dashboard (KB_Frontend) bundles the Inter and JetBrains
 Mono typefaces, installed from npm as @fontsource/inter and

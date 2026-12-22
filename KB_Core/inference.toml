@@ -3,10 +3,18 @@
 # otherwise (kb_core/inference_routing.py holds the registration table and the
 # validation). Providers: local (KB_Inference/Gemma) | claude-cli (claude -p,
 # subscription) | anthropic (Messages API, metered — needs ANTHROPIC_API_KEY) |
-# openai-compatible (a remote /embeddings endpoint; embed only — note text is sent to it).
+# openai-compatible (a remote endpoint that answers /chat/completions and /embeddings: it
+# serves completion tasks, the embedder or both from one block — text is sent to it).
 # A claude-cli task may also set `effort` (low | medium | high | xhigh | max): how much the
 # model reasons before it answers. Unset, the CLI's default for that model applies.
 # Daemons read this at start: `kb-dev` restart to apply a change.
+#
+# This file is the routing of an install that names none of its own. It sends every
+# completion task to the claude CLI, so it serves an install that has the LLM passes on
+# and that CLI installed and signed in. An install with a kb.toml has the passes off
+# until its [enrichment] llm_passes says true, and the completion routes below are not
+# used while they are off; such an install usually names a routing file of its own
+# ([files] inference in kb.toml) instead of editing this one.
 
 [provider.claude-cli]
 model = "claude-haiku-4-5-20251001"  # default for the tasks with no override below:
@@ -26,6 +34,19 @@ concurrency = 8               # per-PROCESS ceiling on concurrent `claude -p` ca
 [provider.anthropic]
 model = "claude-sonnet-5"
 
+# Token counts and a daily ceiling. Every call is counted per UTC day, provider, task and
+# model, as the provider reports it (`kb usage` prints the table). Two optional provider
+# keys act on that, and neither is set here:
+#   count_tokens = true     [provider.claude-cli] only. Run `claude -p` with
+#                           --output-format json, so that it reports its tokens. Unset,
+#                           the command line is unchanged and each call is recorded with
+#                           its tokens unknown.
+#   daily_tokens = 2000000  a ceiling on the tokens the provider reports in one UTC day.
+#                           Once reached, the provider is paused until the next 00:00 UTC
+#                           and enrichment waits. For claude-cli it turns count_tokens
+#                           on. Refused for local and agent, which report no count.
+# Guide: docs/operations.md, "LLM spend".
+
 # [provider.local] takes no model: the local model is whatever KB_Inference
 # serves (OLLAMA_MODEL, swapped via kb-model.sh) — routing never chooses it.
 
@@ -44,6 +65,42 @@ model = "claude-sonnet-5"
 # model      = "example-embed"
 # api_key    = { env = "KB_EMBED_API_KEY" }
 # dimensions = 1024
+
+# One endpoint and one key for everything. The same block serves completion tasks too.
+# completion_model is the model of every completion task routed there (a task may name
+# another with its own `model` line); it takes no `effort` and no `timeout`. With
+# [task.embed] routed elsewhere, model and dimensions may be left out. To use it, put the
+# lines below in place of the [provider.*] and [task.*] blocks of this file, or better,
+# in a routing file of your own:
+#
+# [provider.openai-compatible]
+# url              = "https://example.com/v1"
+# api_key          = { env = "KB_LLM_API_KEY" }
+# completion_model = "example-chat"
+# model            = "example-embed"
+# dimensions       = 1024
+# [task.entity_gate]
+# provider = "openai-compatible"
+# [task.discover_classes]
+# provider = "openai-compatible"
+# [task.classify_memory]
+# provider = "openai-compatible"
+# [task.extract_entities]
+# provider = "openai-compatible"
+# [task.doc_kind]
+# provider = "openai-compatible"
+# [task.describe_entity]
+# provider = "openai-compatible"
+# [task.merge_judge]
+# provider = "openai-compatible"
+# [task.meaning_gate]
+# provider = "openai-compatible"
+# [task.concept_label]
+# provider = "openai-compatible"
+# [task.curate_parse]
+# provider = "openai-compatible"
+# [task.embed]
+# provider = "openai-compatible"
 
 [task.entity_gate]
 provider = "claude-cli"
@@ -90,3 +147,8 @@ provider = "local"            # The embedder is chosen once per database. The da
                               # records which one made its vectors and refuses any other,
                               # so changing this on a populated database is not supported.
                               # "local" is the default and keeps note text on this machine.
+                              # It is the local inference server, a separate program. An
+                              # install that has a kb.toml embeds nothing, and asks this
+                              # provider nothing, until the file says [embedding]
+                              # enabled = true; an install without one embeds unless
+                              # KB_EMBED_ENABLED turns it off.

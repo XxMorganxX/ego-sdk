@@ -23,10 +23,11 @@ service's environment answers for that service.
   this install sends (an overlay, an inline pass prompt or a policy taxonomy took its
   place, or `[enrichment] llm_passes = false` leaves it no prompt at all) is refused, so a
   file that passes is one the engine builds its `KnowledgeBase` with.
-- **`show`** prints every resolved value with where it came from. It says what was
+- **`show`** prints the resolved values with where each came from. It says what was
   resolved, supported or not, and needs no connector to import to do it: it is how a file
   is read that `check` has just turned down. A preference is printed once something gives
-  it a value, and `enrichment.llm_passes` once it is false.
+  it a value, `enrichment.llm_passes` once it is false, `database.migrate` once it is
+  `manual`, and `telemetry.enabled` once it is true.
 - **`show --prompts`** adds, after the values, the size of every system prompt as it is
   sent (with the reply schema sentence where the client appends one), the file each came
   from, and the prompt overlay files in use, which the preference limits do not reach.
@@ -84,6 +85,7 @@ from typing import (
 from pydantic import AliasChoices, BaseModel
 from pydantic.fields import FieldInfo
 
+from kb_core import logs
 from kb_core.config.loader import LoadedConfig, load_config, require_supported, with_origin
 from kb_core.config.models import ConfigError, EngineConfig, Secret
 from kb_core.config.preferences import Preferences
@@ -117,22 +119,37 @@ _PREFERENCES = "preferences."
 # The provenance key of the LLM-pass switch.
 _LLM_PASSES = "enrichment.llm_passes"
 
+# The provenance key of the setting that says who applies the migrations.
+_MIGRATE = "database.migrate"
+
+# The provenance key of the telemetry switch.
+_TELEMETRY = "telemetry.enabled"
+
 
 def shown_leaves(loaded: LoadedConfig) -> list[str]:
     """The leaves `show` prints, in model order: every leaf the loader recorded
-    provenance for, except a preference that nothing set and the LLM-pass switch while it
-    is on.
+    provenance for, except a preference that nothing set, the LLM-pass switch while it
+    is on, the migrate setting while it is `auto` and the telemetry switch while it is
+    off.
 
     A preference is printed as an ordinary leaf once a file, a variable or code gives it a
     value. One that is still its default is left out, so an install that sets none prints
     exactly what it printed before preferences existed. The switch is printed only when it
-    is off, for the same reason: an install that leaves it on, by leaving it out or by
-    writing `true`, prints what it printed before the key existed.
+    is off: an install with no `kb.toml`, whose passes are on, prints what it printed
+    before the key existed, and so does a file that writes `true`. A file that leaves the
+    key out has the passes off, and its line says so. The migrate setting
+    follows the same rule: it is printed only when it is `manual`, so an install that
+    leaves it out, or writes `auto`, prints what it printed before the key existed. So
+    does the telemetry switch: it is printed only when it is on.
     `LoadedConfig.provenance` still carries every leaf."""
     passes_on = loaded.config.enrichment.llm_passes
+    migrate_auto = loaded.config.database.migrate == "auto"
+    telemetry_off = not loaded.config.telemetry.enabled
     return [leaf for leaf, origin in loaded.provenance.items()
             if not (leaf.startswith(_PREFERENCES) and origin == "default")
-            and not (leaf == _LLM_PASSES and passes_on)]
+            and not (leaf == _LLM_PASSES and passes_on)
+            and not (leaf == _MIGRATE and migrate_auto)
+            and not (leaf == _TELEMETRY and telemetry_off)]
 
 
 def describe(loaded: LoadedConfig) -> list[tuple[str, object, str]]:
@@ -524,8 +541,11 @@ def _parser(prog: str = _PROG) -> argparse.ArgumentParser:
         description="Validate the config and every enabled source, constructing nothing.")
     check.add_argument("path", nargs="?", help=path_help)
     show = commands.add_parser(
-        "show", help="print every resolved value and where it came from",
-        description="Print every resolved value and where it came from. A secret is "
+        "show", help="print the resolved values and where each came from",
+        description="Print the resolved values and where each came from: a preference "
+                    "once something sets it, enrichment.llm_passes when it is false, "
+                    "database.migrate when it is manual and telemetry.enabled when it "
+                    "is true. A secret is "
                     "shown as its reference. A source option is shown as written when "
                     "its connector's Options model declares it and does not type it as "
                     "a secret; otherwise its text is shown as <secret> or <hidden>.")
@@ -548,6 +568,7 @@ def main(argv: list[str] | None = None, *, prog: str = _PROG) -> int:
     `prog` is the name the usage text gives the command. Another command that runs this
     one under its own name passes it, so the help its operator reads names what they
     typed."""
+    logs.configure_entry_point()
     args = _parser(prog).parse_args(argv)
     one_prompt = getattr(args, "prompt", None)
     if one_prompt is not None and (args.as_json or args.prompts):

@@ -906,7 +906,7 @@ def test_curate_parse_grounds_separate_by_concept_type(client, kb, monkeypatch):
                 "warnings": []})
 
     monkeypatch.setattr("dashboard.api.app.InferenceRouter",
-                        lambda env: _RouterStub(_Fake()))
+                        lambda env, usage=None: _RouterStub(_Fake()))
     out = client.post("/api/concepts/curate/parse",
                       json={"text": "these are unrelated"}).json()
     assert len(out["ops"]) == 1 and out["ops"][0]["op"] == "separate"
@@ -933,7 +933,7 @@ def test_curate_parse_grounds_ops_and_fails_closed(client, kb, monkeypatch):
                 "warnings": []})
 
     monkeypatch.setattr("dashboard.api.app.InferenceRouter",
-                        lambda env: _RouterStub(_Fake()))
+                        lambda env, usage=None: _RouterStub(_Fake()))
     out = client.post("/api/concepts/curate/parse", json={"text": "split ollama"}).json()
     assert out["ops"] == []                              # all three ops ungrounded -> dropped
     assert len(out["warnings"]) == 3
@@ -943,7 +943,7 @@ def test_curate_parse_grounds_ops_and_fails_closed(client, kb, monkeypatch):
             raise RuntimeError("inference down")
 
     monkeypatch.setattr("dashboard.api.app.InferenceRouter",
-                        lambda env: _RouterStub(_Down()))
+                        lambda env, usage=None: _RouterStub(_Down()))
     resp = client.post("/api/concepts/curate/parse", json={"text": "anything"})
     assert resp.status_code == 503                       # fail closed, nothing written
 
@@ -964,12 +964,19 @@ def test_curate_parse_is_routed_by_the_owner_engine_s_environment(kb, tmp_path, 
             return '{"ops": [], "warnings": []}'
 
     envs: list = []
-    monkeypatch.setattr("dashboard.api.app.InferenceRouter",
-                        lambda env: envs.append(env) or _RouterStub(_Nothing()))
+    sinks: list = []
+    monkeypatch.setattr(
+        "dashboard.api.app.InferenceRouter",
+        lambda env, usage=None: (envs.append(env), sinks.append(usage))
+        and _RouterStub(_Nothing()))
 
     bare = TestClient(create_app(kb))
     assert bare.post("/api/concepts/curate/parse", json={"text": "tidy up"}).status_code == 200
     assert len(envs) == 1 and envs[0] is os.environ
+    # The call's tokens are counted through the dashboard's own view of the database:
+    # the proxy that resolves to the tenant each request is bound to.
+    from kb_core.tenancy import TenantKBProxy
+    assert len(sinks) == 1 and isinstance(sinks[0], TenantKBProxy)
 
     routing = relocate_routing(tmp_path, monkeypatch)
     monkeypatch.setenv("KB_DATABASE_URL", TEST_DATABASE_URL)
@@ -996,7 +1003,7 @@ def test_curate_parse_returns_503_on_malformed_model_output(client, kb, monkeypa
             return "not json at all"
 
     monkeypatch.setattr("dashboard.api.app.InferenceRouter",
-                        lambda env: _RouterStub(_Garbage()))
+                        lambda env, usage=None: _RouterStub(_Garbage()))
     resp = client.post("/api/concepts/curate/parse", json={"text": "rename it"})
     assert resp.status_code == 503
     assert resp.json() == {"detail": "inference unavailable"}
@@ -1006,7 +1013,7 @@ def test_curate_parse_returns_503_on_malformed_model_output(client, kb, monkeypa
             return _json.dumps({"ops": [{"op": "frobnicate"}]})
 
     monkeypatch.setattr("dashboard.api.app.InferenceRouter",
-                        lambda env: _RouterStub(_Hallucinated()))
+                        lambda env, usage=None: _RouterStub(_Hallucinated()))
     resp = client.post("/api/concepts/curate/parse", json={"text": "rename it"})
     assert resp.status_code == 503
 
@@ -1027,7 +1034,7 @@ def test_a_bad_curation_reply_is_a_503_and_one_recorded_row(client, kb, monkeypa
 
     fake = _Scripted()
     monkeypatch.setattr("dashboard.api.app.InferenceRouter",
-                        lambda env: _RouterStub(fake))
+                        lambda env, usage=None: _RouterStub(fake))
 
     def parse(reply):
         fake.reply = reply
@@ -1075,7 +1082,7 @@ def test_ten_bad_curation_replies_in_a_row_pause_nothing_and_leave_the_daemons_s
 
     fake = _Routed()
     monkeypatch.setattr("dashboard.api.app.InferenceRouter",
-                        lambda env: _RouterStub(fake))
+                        lambda env, usage=None: _RouterStub(fake))
 
     def daemon_bad() -> MalformedReply:
         with _pytest.raises(MalformedReply) as info:
@@ -1855,7 +1862,7 @@ def test_unset_or_strong_db_viewer_passwords_pass(value):
     assert appmod.db_viewer_password_problem(value) is None
 
 
-def test_main_keeps_the_gate_locked_with_a_weak_password(kb, capsys):
+def test_main_keeps_the_gate_locked_with_a_weak_password(kb, capsys, entry_point_logging):
     """A weak value is not used: the gated endpoints answer exactly as when unset (503)."""
     import dashboard.api.app as appmod
     assert appmod._db_viewer_password({"KB_DB_VIEWER_PASSWORD": "change-me"}) is None

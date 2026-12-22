@@ -1,0 +1,22 @@
+usage: kb-reset-entities [-h] [--database-url DATABASE_URL] [--dry-run] [-y]
+                         [--no-backup] [--no-requeue]
+                         [--backup-dir BACKUP_DIR]
+                         [--db-container DB_CONTAINER]
+
+Wipe the derived entity layer and flag memories for re-enrichment.
+
+options:
+  -h, --help            show this help message and exit
+  --database-url DATABASE_URL
+  --dry-run             show what would be removed, then exit without changing
+                        anything
+  -y, --yes             skip the interactive confirmation (for scripted use)
+  --no-backup           skip the pre-wipe pg_dump backup (NOT recommended)
+  --no-requeue          wipe only; don't flag memories 'pending' for re-
+                        enrichment
+  --backup-dir BACKUP_DIR
+                        directory for the pre-wipe dump (default: ./backups)
+  --db-container DB_CONTAINER
+                        docker container to dump from when pg_dump isn't on
+                        PATH (default: <KB_COMPOSE_PROJECT>_db, i.e.
+                        kb_mcp_db)

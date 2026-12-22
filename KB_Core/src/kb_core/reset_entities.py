@@ -25,9 +25,11 @@ from datetime import datetime
 from psycopg.conninfo import conninfo_to_dict
 from psycopg_pool import ConnectionPool
 
+from kb_core import logs
 from kb_core.backup import pg_child
-from kb_core.db import PUBLIC_SCHEMA
-from kb_core.engine import Engine
+from kb_core.config import database_url
+from kb_core.db import PUBLIC_SCHEMA, MigrationsPending
+from kb_core.engine import require_migrated, open_or_exit
 from kb_core.entities import ENTITY_SOURCE
 
 # The entity layer (removed) vs. memories (preserved) — shown before any change.
@@ -94,6 +96,7 @@ def _backup(dsn: str, *, out_dir: str, container: str, schema: str = PUBLIC_SCHE
 
 
 def main(argv: "list[str] | None" = None) -> int:
+    logs.configure_entry_point()
     p = argparse.ArgumentParser(
         prog="kb-reset-entities",
         description="Wipe the derived entity layer and flag memories for re-enrichment.")
@@ -115,13 +118,24 @@ def main(argv: "list[str] | None" = None) -> int:
     args = p.parse_args(argv)
 
     if not args.database_url:
-        p.error("provide --database-url or set KB_DATABASE_URL")
+        # No URL on the command line and no KB_DATABASE_URL: the kb.toml this process
+        # reads, when KB_CONFIG names one, says which variable holds it.
+        args.database_url, variable = database_url()
+        if not args.database_url:
+            p.error(f"provide --database-url or set {variable}")
 
     # No migrate. The KnowledgeBase (and the policy it loads) is not built until after the
     # counts, the confirmation and the backup: the engine builds it on first use.
-    engine = Engine.open(dsn=args.database_url)
+    engine = open_or_exit("kb-reset-entities", dsn=args.database_url)
     pool = engine.pool
     try:
+        # Still no migrate. Under `[database] migrate = "manual"` a schema that lacks a
+        # migration is refused before anything is counted; otherwise this does nothing.
+        try:
+            require_migrated(engine)
+        except MigrationsPending as exc:
+            print(f"kb-reset-entities: {exc}", file=sys.stderr, flush=True)
+            return 1
         before = _counts(pool)
         print("Entity layer to remove (memories are preserved):")
         for key in _REMOVED:

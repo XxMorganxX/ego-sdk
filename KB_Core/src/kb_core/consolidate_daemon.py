@@ -13,24 +13,29 @@ the churn gate would have held — that is the point of the button. Consolidatio
 single-writer (this process), so a dashboard rebuild can never interleave with a churn pass.
 """
 import contextlib
+import logging
 import os
 import time
 from datetime import datetime, timezone
 
 import psycopg
 
+from kb_core import extras
+from kb_core import logs
 from kb_core.concept_judge import SYSTEM_FILE as CONCEPT_SYSTEM_FILE
 from kb_core.concepts import HYSTERESIS as CONCEPT_HYSTERESIS
 from kb_core.consolidate import (CONCEPT_HOLD_DAYS, CONCEPT_REVIVE_DAYS, CONCEPT_STRIKES,
                                  RELABEL_OVERLAP, build_consolidation_clients, env_flag,
                                  run_once, should_consolidate)
 from kb_core.db import connect
-from kb_core.engine import Engine, require_llm_passes
+from kb_core.engine import open_or_exit, require_llm_passes, start_schema
 from kb_core.ingest.inference import ProviderUnavailable
 from kb_core.knowledge_base import ConsolidationBusy, KnowledgeBase
 from kb_core.lobes import (HYSTERESIS, LOBE_SYSTEM_FILE, MIN_COHESION,
                            RECLUSTER_DRIFT, REVIVE_DAYS)
 from kb_core.tenancy import daemon_policy
+
+_log = logging.getLogger("kb_core.consolidate_daemon")
 
 _WAKE_CHANNEL = "kb_consolidate"
 
@@ -73,11 +78,16 @@ def _pause_delay(until, poll: float) -> float:
 
 
 def main() -> None:
+    # Before a database is opened and before the loop: the loop below survives any
+    # failed pass, so without the clustering packages it would fail every pass and
+    # keep running. It stops here instead, with one line.
+    logs.configure_entry_point()
+    extras.require_or_exit("graph", "kb-mcp-consolidated")
     env = os.environ
     policy = daemon_policy(env)          # tenant mode: the registry's, never ./policy.toml
-    engine = Engine.open(policy=policy, env=env)
+    engine = open_or_exit("consolidated", policy=policy, env=env)
     require_llm_passes(engine, "consolidated")   # before anything is migrated or written
-    engine.migrate()
+    start_schema(engine, "consolidated")
     kb, pool = engine.kb, engine.pool
     # From here on, the environment as the engine's config sees it: the same mapping
     # unless a kb.toml relocates a default file or switches embedding off.
@@ -128,26 +138,25 @@ def main() -> None:
     # Skipped when a CLI pass holds the advisory lock (see sweep_orphaned_concept_runs).
     swept = kb.sweep_orphaned_concept_runs()
     if swept:
-        print(f"[consolidated] swept {swept} orphaned running run(s)", flush=True)
+        _log.info(f"[consolidated] swept {swept} orphaned running run(s)")
 
-    print(f"[consolidated] up — knn_k={knn_k} min_sim={min_sim} "
-          f"resolution={resolution} min_size={min_size} "
-          f"entity_share={entity_share} hub_share={hub_share} "
-          f"min_coherence_lift={min_lift} entity_alpha={entity_alpha} "
-          f"lobes={lobes} lobe_resolution={lobe_resolution} "
-          f"lobe_label_share={lobe_label_share} lobe_label_k={lobe_label_k} "
-          f"lobe_min_cohesion={lobe_min_cohesion} "
-          f"lobe_warm_start={lobe_warm_start} "
-          f"lobe_hysteresis={lobe_hysteresis} "
-          f"lobe_recluster_drift={lobe_recluster_drift} "
-          f"lobe_revive_days={lobe_revive_days} "
-          f"warm_start={warm_start} hysteresis={hysteresis} "
-          f"revive_days={revive_days:g} label_reuse={label_reuse} "
-          f"relabel_overlap={relabel_overlap} hold_days={hold_days:g} "
-          f"strikes={strikes} "
-          f"poll={poll:g}s quiet={quiet:g}s "
-          f"backstop={period:g}s wake={_WAKE_CHANNEL}",
-          flush=True)
+    _log.info(f"[consolidated] up — knn_k={knn_k} min_sim={min_sim} "
+              f"resolution={resolution} min_size={min_size} "
+              f"entity_share={entity_share} hub_share={hub_share} "
+              f"min_coherence_lift={min_lift} entity_alpha={entity_alpha} "
+              f"lobes={lobes} lobe_resolution={lobe_resolution} "
+              f"lobe_label_share={lobe_label_share} lobe_label_k={lobe_label_k} "
+              f"lobe_min_cohesion={lobe_min_cohesion} "
+              f"lobe_warm_start={lobe_warm_start} "
+              f"lobe_hysteresis={lobe_hysteresis} "
+              f"lobe_recluster_drift={lobe_recluster_drift} "
+              f"lobe_revive_days={lobe_revive_days} "
+              f"warm_start={warm_start} hysteresis={hysteresis} "
+              f"revive_days={revive_days:g} label_reuse={label_reuse} "
+              f"relabel_overlap={relabel_overlap} hold_days={hold_days:g} "
+              f"strikes={strikes} "
+              f"poll={poll:g}s quiet={quiet:g}s "
+              f"backstop={period:g}s wake={_WAKE_CHANNEL}")
     last_reason = None
     fail_streak = 0
     listen = None
@@ -175,8 +184,8 @@ def main() -> None:
                     fire, reason = False, f"{label_provider} paused"
                     delay = _pause_delay(paused, poll)
                 if reason != last_reason:
-                    print(f"[consolidated] state: {reason}"
-                          f"{'' if fire else ' — holding'}", flush=True)
+                    _log.info(f"[consolidated] state: {reason}"
+                              f"{'' if fire else ' — holding'}")
                     last_reason = reason
                 if fire:
                     r = run_once(kb, label_client, embedding_client=embedding_client,
@@ -207,44 +216,43 @@ def main() -> None:
                         hub_bit += f" gate=coherence>={min_lift}"
                     elif hub_share is not None:
                         hub_bit += f" gate=hub_share:{hub_share}"
-                    print(f"[consolidated] run {r.get('run_id')}: "
-                          f"communities={r['communities']} kept={r['kept']} "
-                          f"created={r['created']} updated={r['updated']} "
-                          f"retired={r['retired']} discarded={r['discarded']} "
-                          f"{hub_bit} "
-                          f"label_failures={r.get('label_failures', 0)} "
-                          f"embed_failures={r.get('embed_failures', 0)}", flush=True)
-                    print(f"[consolidated] stability revived={r.get('concepts_revived')} "
-                          f"labels_reused={r.get('labels_reused')} "
-                          f"label_calls={r.get('label_calls')} "
-                          f"held_incoherent={r.get('held_incoherent')} "
-                          f"strikes={r.get('concept_strikes')} "
-                          f"struck_out={r.get('struck_out')} "
-                          f"partition_kept={r.get('partition_kept')}", flush=True)
+                    _log.info(f"[consolidated] run {r.get('run_id')}: "
+                              f"communities={r['communities']} kept={r['kept']} "
+                              f"created={r['created']} updated={r['updated']} "
+                              f"retired={r['retired']} discarded={r['discarded']} "
+                              f"{hub_bit} "
+                              f"label_failures={r.get('label_failures', 0)} "
+                              f"embed_failures={r.get('embed_failures', 0)}")
+                    _log.info(f"[consolidated] stability revived={r.get('concepts_revived')} "
+                              f"labels_reused={r.get('labels_reused')} "
+                              f"label_calls={r.get('label_calls')} "
+                              f"held_incoherent={r.get('held_incoherent')} "
+                              f"strikes={r.get('concept_strikes')} "
+                              f"struck_out={r.get('struck_out')} "
+                              f"partition_kept={r.get('partition_kept')}")
                     if r.get("label_failures"):
-                        print(f"[consolidated] WARNING: {r['label_failures']} concept-label "
-                              f"call(s) failed — those names fell back to placeholders. "
-                              f"first error: {r.get('label_error')}", flush=True)
+                        _log.warning(f"[consolidated] WARNING: {r['label_failures']} concept-label "
+                                     f"call(s) failed — those names fell back to placeholders. "
+                                     f"first error: {r.get('label_error')}")
                     if r.get("embed_failures"):
-                        print(f"[consolidated] WARNING: {r['embed_failures']} concept "
-                              f"embedding(s) failed — those concepts are unreachable by the "
-                              f"label-cosine retrieval arm until the next run. "
-                              f"first error: {r.get('embed_error')}", flush=True)
+                        _log.warning(f"[consolidated] WARNING: {r['embed_failures']} concept "
+                                     f"embedding(s) failed — those concepts are unreachable by the "
+                                     f"label-cosine retrieval arm until the next run. "
+                                     f"first error: {r.get('embed_error')}")
                     if lobes and r.get("lobe_error"):
-                        print(f"[consolidated] WARNING: lobe step failed, concepts kept "
-                              f"their lobes: {r['lobe_error']}", flush=True)
+                        _log.warning(f"[consolidated] WARNING: lobe step failed, concepts kept "
+                                     f"their lobes: {r['lobe_error']}")
                     elif lobes and "lobes" in r:
-                        print(f"[consolidated] lobes={r.get('lobes')} "
-                              f"new={r.get('lobes_new')} "
-                              f"retired={r.get('lobes_retired')} "
-                              f"rejected={r.get('lobes_rejected')} "
-                              f"unassigned={r.get('concepts_unassigned')} "
-                              f"revived={r.get('lobes_revived')} "
-                              f"reclustered={r.get('lobe_reclustered')} "
-                              f"drift={r.get('lobe_drift')} "
-                              f"placed={r.get('lobes_placed')} "
-                              f"label_failures={r.get('lobe_label_failures', 0)}",
-                              flush=True)
+                        _log.info(f"[consolidated] lobes={r.get('lobes')} "
+                                  f"new={r.get('lobes_new')} "
+                                  f"retired={r.get('lobes_retired')} "
+                                  f"rejected={r.get('lobes_rejected')} "
+                                  f"unassigned={r.get('concepts_unassigned')} "
+                                  f"revived={r.get('lobes_revived')} "
+                                  f"reclustered={r.get('lobe_reclustered')} "
+                                  f"drift={r.get('lobe_drift')} "
+                                  f"placed={r.get('lobes_placed')} "
+                                  f"label_failures={r.get('lobe_label_failures', 0)}")
                     last_reason = None       # next hold state logs afresh after a run
                 fail_streak = 0
             except ConsolidationBusy as exc:
@@ -252,7 +260,7 @@ def main() -> None:
                 # the click survives to the next poll instead of dying on someone
                 # else's run; this is not a failure, so no backoff.
                 kb.release_consolidation_requests(claimed)
-                print(f"[consolidated] deferring: {exc}", flush=True)
+                _log.info(f"[consolidated] deferring: {exc}")
                 last_reason = None
             except ProviderUnavailable as exc:
                 # The labeler's provider is down (tenant agent offline, claude-cli out of
@@ -262,28 +270,26 @@ def main() -> None:
                 kb.release_consolidation_requests(claimed)
                 claimed = []
                 delay = _pause_delay(exc.until, poll)
-                print(f"[consolidated] {exc.provider} unavailable: {exc}; "
-                      f"retrying in {delay:g}s", flush=True)
+                _log.warning(f"[consolidated] {exc.provider} unavailable: {exc}; "
+                             f"retrying in {delay:g}s")
                 last_reason = None
             except Exception as exc:               # never let one bad pass kill the loop
                 if claimed:
                     kb.finish_consolidation_requests(claimed, None, str(exc))
                 fail_streak = min(fail_streak + 1, 6)
                 delay = min(poll * (2 ** fail_streak), 3600.0)
-                print(f"[consolidated] pass failed: {exc} — retrying in {delay:g}s",
-                      flush=True)
+                _log.warning(f"[consolidated] pass failed: {exc} — retrying in {delay:g}s")
                 last_reason = None       # next poll re-logs its state after recovery
             try:
                 _wait(listen, delay)
             except psycopg.OperationalError as exc:
-                print(f"[consolidated] wake channel dropped: {exc}; reconnecting",
-                      flush=True)
+                _log.warning(f"[consolidated] wake channel dropped: {exc}; reconnecting")
                 with contextlib.suppress(Exception):
                     listen.close()
                 listen = None
                 time.sleep(1.0)
     except KeyboardInterrupt:
-        print("[consolidated] shutting down", flush=True)
+        _log.info("[consolidated] shutting down")
     finally:
         if listen is not None:
             with contextlib.suppress(Exception):

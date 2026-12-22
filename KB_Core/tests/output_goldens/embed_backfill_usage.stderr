@@ -1,0 +1,3 @@
+usage: kb-embed-backfill [-h] [--database-url DATABASE_URL] [--batch BATCH]
+                         [--enriched-only] [--stale] [--queue-agent-notes]
+kb-embed-backfill: error: provide --database-url or set KB_DATABASE_URL

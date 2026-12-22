@@ -1,6 +1,6 @@
-"""One entity-resolution pass: describe blank entities, re-embed dirty ones, scan for near
-same-kind pairs, judge, and stage confirmed merge suggestions. Pure orchestration over
-KnowledgeBase — no I/O of its own.
+"""One entity-resolution pass: describe blank entities, re-embed dirty ones (when the
+install has an embedder), scan for near same-kind pairs, judge, and stage confirmed merge
+suggestions. Pure orchestration over KnowledgeBase — no I/O of its own.
 
 Describe runs FIRST so a freshly drafted description (which sets embed_dirty) is picked up
 by the re-embed in the same tick."""
@@ -39,7 +39,12 @@ def run_once(kb, client=None, *, describe_client=None, judge_client=None,
     gated like the other two roles, under the key `embed`. An embedder that is refused
     for this database (EmbedderConfigError: not the one the database records, or the
     wrong width) costs only the re-embed: the dirty entities stay dirty, and the scan and
-    the judge go ahead on the vectors already stored."""
+    the judge go ahead on the vectors already stored.
+
+    With no embed client at all (neither `embed_client` nor `client`) the install has no
+    embedder, which is what embedding off means: the re-embed step is left out, nothing is
+    recorded under `paused` for it, and describe, the scan and the judge run as on any
+    other tick. The scan then finds its pairs by name alone."""
     describe_client = describe_client or client
     judge_client = judge_client or client
     embed_client = embed_client or client
@@ -61,7 +66,9 @@ def run_once(kb, client=None, *, describe_client=None, judge_client=None,
             _outage("describe", exc)
     reembedded = 0
     held = _paused_provider(kb, embed_client)
-    if held is not None:
+    if embed_client is None:
+        pass                                 # no embedder: nothing to embed with
+    elif held is not None:
         paused["embed"] = held
     else:
         try:

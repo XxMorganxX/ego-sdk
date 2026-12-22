@@ -144,7 +144,15 @@ def test_tenant_engines_never_read_kb_toml(tmp_path, monkeypatch):
         assert tenant.engine.config.sources == ()
         assert tenant.engine.kb is tenant.kb and tenant.engine.pool is tenant.pool
         assert tenant.engine.env is env               # the process environment, nothing overlaid
+        # A tenant embeds as the process environment says, whatever the owner's file
+        # says: this file leaves the switch out, which is off for the owner.
+        assert owner.engine.config.embedding.enabled is False
         assert tenant.engine.config.embedding.enabled is True
+        # A tenant's passes run whatever the owner's file says: this file leaves the
+        # switch out, which is off for the owner, and a tenant has no file to write it in.
+        assert owner.engine.llm_passes is False
+        assert tenant.engine.config.enrichment.llm_passes is True
+        assert tenant.engine.llm_passes is True
         assert "postgresql://" not in repr(tenant.engine.config)   # the tenant DSN is a secret
         assert str(tenant.engine.config.database.url) == "<secret>"
     finally:
@@ -268,3 +276,60 @@ def test_a_tenant_engine_stays_in_public_when_the_owners_kb_toml_names_another_s
     assert seen[0] == {"schema": "kb", "mode": "integrated"}
     assert (tenant.engine.schema, tenant.engine.database_mode) == ("public", "managed")
     assert seen[1] == {"max_size": 2, "min_size": 1}
+
+
+def _url_of(conninfo: str) -> str:
+    """The suite's URL, pointed at the database `conninfo` names: `Registry.dsn_for`
+    builds a tenant's DSN out of a URL."""
+    from tests.schema_db import database_name
+    return TEST_DATABASE_URL.rsplit("/", 1)[0] + "/" + database_name(conninfo)
+
+
+def test_under_manual_the_owner_is_refused_and_a_tenant_is_still_migrated(
+        stale_db, stale_install, tmp_path):
+    """`[database] migrate = "manual"` is the owner's setting, read from the owner's
+    kb.toml. In a shared process the owner's engine applies nothing to a schema that lacks
+    a migration and is refused, with nothing kept open; a tenant's engine never reads that
+    file, so its database is migrated on first open exactly as before."""
+    from kb_core.db import MigrationsPending, applied_versions, connect
+    from tests.schema_db import clone_database, database_name
+
+    def versions(url):
+        with connect(url) as conn:
+            return applied_versions(conn, "public")
+
+    with clone_database(stale_install.name) as tenant_db:
+        owner_url = _url_of(stale_db.url)
+        owner = Tenant("owner", frozenset({"m@example.com"}), database=database_name(owner_url))
+        a = Tenant("a", frozenset({"a@example.com"}), database=database_name(tenant_db),
+                   agent_secret="a" * 64, **tenant_login())
+        registry = Registry(owner, {"a": a}, env={"KB_DATABASE_URL": owner_url})
+        before = versions(owner_url)
+        config = tmp_path / "kb.toml"
+        config.write_text('[database]\nschema = "public"\nmigrate = "manual"\n')
+        env = {"KB_DATABASE_URL": owner_url, "KB_CONFIG": str(config)}
+
+        pools = Y.TenantPools(registry, max_size=2, env=env)
+        try:
+            for _ in range(2):                    # refused again: nothing was cached
+                with pytest.raises(MigrationsPending) as refused:
+                    pools.get_by_slug("owner")
+                assert list(refused.value.pending) == stale_db.missing
+            assert pools.opened() == [] and versions(owner_url) == before
+
+            tenant = pools.get_by_slug("a")
+            assert pools.opened() == ["a"]
+            assert versions(tenant_db) == before | set(stale_db.missing)
+            assert tenant.engine.config.database.migrate == "auto"
+            assert versions(owner_url) == before
+        finally:
+            pools.close()
+
+        # The same owner, once its kb.toml no longer says manual: migrated on first open.
+        config.write_text('[database]\nschema = "public"\n')
+        pools = Y.TenantPools(registry, max_size=2, env=env)
+        try:
+            pools.get_by_slug("owner")
+            assert versions(owner_url) == before | set(stale_db.missing)
+        finally:
+            pools.close()

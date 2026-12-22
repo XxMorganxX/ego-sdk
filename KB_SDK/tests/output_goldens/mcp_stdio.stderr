@@ -1,0 +1,2 @@
+WARNING: KB_INFERENCE_PROVIDER is set but no longer read; routing lives in inference.toml
+policy: shipped defaults (no policy.toml)

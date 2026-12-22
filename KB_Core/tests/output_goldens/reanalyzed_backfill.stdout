@@ -1,0 +1,7 @@
+WARNING: KB_INFERENCE_PROVIDER is set but no longer read; routing lives in inference.toml
+[reanalyzed] inference routing: classify_memory→claude-cli:example-model [≤2], concept_label→claude-cli:example-model [≤2], curate_parse→claude-cli:example-model [≤2], describe_entity→claude-cli:example-model [≤2], discover_classes→claude-cli:example-model [≤2], doc_kind→local, embed→local, entity_gate→claude-cli:example-model [≤2], extract_entities→claude-cli:example-model [≤2], meaning_gate→claude-cli:example-model [≤2], merge_judge→claude-cli:example-model [≤2]
+[reanalyzed] KB_Inference http://127.0.0.1:<port>: ollama=up model_available=True
+[reanalyzed] embedding enrichment (recrawl): enabled
+[reanalyzed] backfill: analyzing all existing nodes in ['agent'] …
+[reanalyzed] backfill: 1 analyzed…
+[reanalyzed] backfill complete: 1 node(s)

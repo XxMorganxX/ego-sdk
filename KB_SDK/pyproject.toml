@@ -6,26 +6,57 @@ authors = [{ name = "The ego-OS Authors" }]
 readme = "README.md"
 description = "ego-OS: the embeddable knowledge-base engine, its prebooted server and the kb command"
 requires-python = ">=3.11"
+# The Python versions a CI pass runs the suites on (scripts/ci/python.sh and
+# scripts/ci/python-compat.sh). A test holds this list to those passes.
+classifiers = [
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+]
 # The one package a host installs. Each sibling is listed because this package hands over
 # to it, not only because the next one happens to bring it along:
 #   - ego-os-core: the engine and the config models this package re-exports, and the
 #     commands `kb config` and `kb sync` run.
-#   - ego-os-retrieval: the search strategies the MCP server's tools sit on.
-#   - ego-os-mcp: the MCP server `kb mcp` runs.
+#   - ego-os-retrieval: the search strategies a search runs.
 #   - ego-os-connectors: the built-in connectors a kb.toml may name by import path.
-# mcp, anyio and httpx also arrive through ego-os-mcp, and psycopg through ego-os-core.
-# They are named here because this package imports all four itself, and a package states
-# what it imports. The bounds are the ones the package that brings each of them uses.
+# anyio and httpx are named because this package imports them itself, and psycopg, which
+# also arrives through ego-os-core, for the same reason: a package states what it imports.
+# The bounds are the ones the package that brings each of them uses.
+#
+# ego-os-mcp, the MCP server `kb mcp` and `kb serve` run, and the mcp library are not in
+# this list: the mcp library requires uvicorn and starlette, so an install that holds it
+# cannot be headless. They are in the server extra below.
 dependencies = [
-    "ego-os-core",
-    "ego-os-retrieval",
-    "ego-os-mcp",
-    "ego-os-connectors",
-    "mcp>=1.28.1,<2",
-    "anyio>=4.14.2",
-    "httpx>=0.27",
-    "psycopg[binary]>=3.1",
+    # The five packages (ego-os, ego-os-core, ego-os-connectors, ego-os-retrieval,
+    # ego-os-mcp) are released together at one version and pin each other exactly; in a
+    # checkout the path sources below are used instead.
+    "ego-os-core==0.1.0",
+    "ego-os-retrieval==0.1.0",
+    "ego-os-connectors==0.1.0",
+    "anyio>=4.14.2,<5",
+    "httpx>=0.27,<1",
+    "psycopg[binary]>=3.2.1,<4",
 ]
+
+# An extra of this package reaches a sibling as the same extra name at the same exact
+# version, so `ego-os[graph]` is one request for the whole set. kb_core.extras holds what
+# each extra brings, and a test holds that table equal to these lists.
+[project.optional-dependencies]
+# Concept and lobe clustering (the consolidate service of `kb serve`).
+graph = ["ego-os-core[graph]==0.1.0"]
+server = [
+    # The push receiver, the dashboard API and the agent gateway.
+    "ego-os-core[server]==0.1.0",
+    # The MCP server: `kb mcp`, `kb mcp --attach`, kb-mcp and the mcp service of
+    # `kb serve`. This package imports the mcp library itself (the relay of --attach), so
+    # it names it with the bound ego-os-mcp uses. These two lines move together.
+    "ego-os-mcp==0.1.0",
+    "mcp>=1.28.1,<2",
+]
+# OpenTelemetry spans and metrics ([telemetry] enabled = true in kb.toml).
+telemetry = ["ego-os-core[telemetry]==0.1.0"]
 
 [project.urls]
 Homepage = "https://github.com/XxMorganxX/ego-sdk"
@@ -51,6 +82,12 @@ dev = [
     "pytest>=8.0",
     # The install tests build each package's wheel in-process: no build isolation, no network.
     "hatchling>=1.24",
+    # This package's own extras, so that a checkout's environment holds the MCP server,
+    # the HTTP services, the clustering packages and telemetry, which the suite exercises.
+    "ego-os[graph,server,telemetry]",
+    # The telemetry test records the spans a command makes with the SDK, which a host
+    # brings itself.
+    "opentelemetry-sdk>=1.45,<2",
 ]
 
 [tool.pytest.ini_options]

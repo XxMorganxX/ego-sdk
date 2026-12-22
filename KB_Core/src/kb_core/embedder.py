@@ -31,14 +31,16 @@ time: it is the point a test replaces.
 """
 from __future__ import annotations
 
+import logging
 import os
-import sys
 import threading
 from collections.abc import Mapping
 
 from kb_core.embedding import ConfidenceThresholds, EmbeddingIdentity
 from kb_core.inference_routing import EMBED_DIMENSIONS, EmbedderConfig, InferenceRouter
 from kb_core.ingest.inference import EmbeddingDimensionError, InferenceError
+
+_log = logging.getLogger(__name__)
 
 __all__ = ["EMBED_DIMENSIONS", "Embedder", "build_embedder"]
 
@@ -64,7 +66,7 @@ class Embedder:
         self._kb = kb
         self._writes = writes
         # The width refusal, once a reply has earned it. Guarded by the lock so that two
-        # threads meeting the first bad reply print it once between them.
+        # threads meeting the first bad reply log it once between them.
         self._refused: str | None = None
         self._lock = threading.Lock()
 
@@ -154,7 +156,7 @@ class Embedder:
         return vectors
 
     def _refuse_width(self, width: int) -> EmbeddingDimensionError:
-        """Latch the refusal of a `width`-wide reply, print it once, and return the error
+        """Latch the refusal of a `width`-wide reply, log it once, and return the error
         to raise."""
         name = f"{self.config.provider}:{self.config.model or self.embed_model or '?'}"
         if self.config.provider == "local":
@@ -172,8 +174,9 @@ class Embedder:
                 self._refused = message
             message = self._refused
         if first:
-            # stderr: several daemons' stdout is read as their report.
-            print(f"[kb] embedding: {message}", file=sys.stderr, flush=True)
+            # A command writes this record to stderr: several daemons' stdout is read as
+            # their report.
+            _log.error(f"[kb] embedding: {message}")
         return EmbeddingDimensionError(message)
 
 
@@ -187,7 +190,10 @@ def build_embedder(env: Mapping[str, str] | None, kb, timeout: float | None = No
     to answer to. `timeout` is the caller's limit for one request; without one each client
     keeps its own. `writes` is False for a read path (see `Embedder`). `router` is for a
     caller that already built an `InferenceRouter` over the same `env`, so the routing
-    file is not parsed, and its warnings not printed, a second time.
+    file is not parsed, and its warnings not printed, a second time. A router built
+    here records the tokens of each embedding in the database behind `kb`
+    (`kb_core.llm_usage`), which for a tenant proxy is the database the calling thread
+    serves; with no `kb` there is no database and nothing is recorded.
 
     `require_local_url` returns None, meaning "this process has no embedder", when the
     routed embedder is the local one and `KB_INFERENCE_URL` is unset or empty. It is for a
@@ -201,7 +207,7 @@ def build_embedder(env: Mapping[str, str] | None, kb, timeout: float | None = No
     for a remote embedder whose key variable is unset."""
     env = os.environ if env is None else env
     if router is None:
-        router = InferenceRouter(env)
+        router = InferenceRouter(env, usage=kb)
     config = router.embedder_config
     if require_local_url and config.provider == "local" and not env.get("KB_INFERENCE_URL"):
         return None

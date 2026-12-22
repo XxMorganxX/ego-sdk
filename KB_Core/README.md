@@ -71,6 +71,12 @@ The `[project.scripts]` entry points, run with `uv run <name>` from `KB_Core/` o
 Most of these are run for you by `kb-run` (see `scripts/kb-svc.sh` for the exact
 environment each service gets).
 
+A checkout's `uv sync` installs everything they need. In an installed engine,
+`kb-consolidate` and `kb-mcp-consolidated` need the `graph` extra, and
+`kb-dashboard-api`, `kb-agent-gateway` and the push receiver of `kb-mcp-ingestd` need
+the `server` extra: without it each stops at start with one line that names the extra
+([Installing](../KB_SDK/README.md#installing)).
+
 ## Migrations
 
 Schema changes are plain SQL files in `src/kb_core/migrations/`, applied in filename

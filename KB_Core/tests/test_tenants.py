@@ -150,6 +150,74 @@ def test_dsn_for_without_KB_DATABASE_URL_matches_kb_svc(tmp_path):
         "postgresql://kb_t_alice:" + "pa" * 20 + "@localhost:5433/kb_t_alice")
 
 
+# ---- without KB_DATABASE_URL, the kb.toml this process reads says where the database is ----
+
+_HOST_VARIABLE = "ORCHARD_KB_DATABASE_URL"
+_HOST_URL = "postgresql://orchard:secret@db.example.com:6543/orchard_kb?sslmode=require"
+_BUILT = {"KB_APP_USER": "kb_app", "KB_APP_PASSWORD": "pw", "DB_HOST_PORT": "5433"}
+
+
+def _kb_toml(tmp_path, text: str) -> str:
+    path = tmp_path / "kb.toml"
+    path.write_text(text)
+    return str(path)
+
+
+def test_dsn_for_follows_the_variable_the_kb_toml_names(tmp_path):
+    """KB_CONFIG names a kb.toml whose `[database] url` is a variable of the host's own,
+    and the engine's variable is not set: the owner's database is the one that variable
+    holds, and a tenant's is on the same server. The address built from the other
+    variables, which are set here too, is not used."""
+    config = _kb_toml(tmp_path, f'[database]\nurl = {{ env = "{_HOST_VARIABLE}" }}\n')
+    reg = T.load_registry(_write(tmp_path), env={
+        **_BUILT, "KB_CONFIG": config, _HOST_VARIABLE: _HOST_URL})
+    assert reg.dsn_for(reg.owner) == _HOST_URL
+    assert reg.dsn_for(reg.by_slug("alice")) == (
+        "postgresql://kb_t_alice:" + "pa" * 20
+        + "@db.example.com:6543/kb_t_alice?sslmode=require")
+
+
+def test_dsn_for_refuses_the_owner_when_the_kb_tomls_variable_is_not_set(tmp_path):
+    """The file says where the URL is and nothing is there. The owner's DSN is refused
+    with the variable's name; it is not built from the other variables, which would send
+    the owner's process to whatever answers on the local machine."""
+    config = _kb_toml(tmp_path, f'[database]\nurl = {{ env = "{_HOST_VARIABLE}" }}\n')
+    reg = T.load_registry(_write(tmp_path), env={**_BUILT, "KB_CONFIG": config})
+    with pytest.raises(T.RegistryError) as refused:
+        reg.dsn_for(reg.owner)
+    assert _HOST_VARIABLE in str(refused.value) and "not set" in str(refused.value)
+    assert "localhost" not in str(refused.value) and "pw" not in str(refused.value).split()
+
+
+def test_KB_DATABASE_URL_still_wins_over_the_kb_toml(tmp_path):
+    config = _kb_toml(tmp_path, f'[database]\nurl = {{ env = "{_HOST_VARIABLE}" }}\n')
+    reg = T.load_registry(_write(tmp_path), env={
+        "KB_CONFIG": config, _HOST_VARIABLE: _HOST_URL,
+        "KB_DATABASE_URL": "postgresql://u:p@localhost:5433/kb_mcp_test"})
+    assert reg.dsn_for(reg.owner) == "postgresql://u:p@localhost:5433/kb_mcp_test"
+
+
+@pytest.mark.parametrize("config, more", [
+    (None, {}),                                              # no kb.toml at all
+    ('[database]\nschema = "kb"\n', {}),                     # the engine's own variable
+    ("this is = not [valid", {}),                            # a kb.toml that does not load
+    (f'[database]\nurl = {{ env = "{_HOST_VARIABLE}" }}\n',   # a tenant process never
+     {"KB_TENANT": "alice", _HOST_VARIABLE: _HOST_URL}),     # reads the owner's kb.toml
+], ids=["no-kb-toml", "engines-variable", "broken-kb-toml", "tenant-process"])
+def test_dsn_for_builds_its_address_as_before_where_no_kb_toml_names_a_url(
+        tmp_path, config, more):
+    """Where no kb.toml is read, where it leaves the URL in the engine's own variable,
+    and where it does not load (its refusal is the engine's to make), the registry builds
+    the address it always built."""
+    env = {**_BUILT, **more}
+    if config is not None:
+        env["KB_CONFIG"] = _kb_toml(tmp_path, config)
+    reg = T.load_registry(_write(tmp_path), env=env)
+    assert reg.dsn_for(reg.owner) == "postgresql://kb_app:pw@localhost:5433/kb_mcp"
+    assert reg.dsn_for(reg.by_slug("alice")) == (
+        "postgresql://kb_t_alice:" + "pa" * 20 + "@localhost:5433/kb_t_alice")
+
+
 def test_reload_picks_up_changes_and_keeps_last_good_on_error(tmp_path, monkeypatch):
     p = _write(tmp_path)
     reg = T.load_registry(p, env={})

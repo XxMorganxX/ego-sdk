@@ -165,3 +165,46 @@ def test_a_remote_embedder_without_thresholds_reports_uncalibrated(kb, pool, tmp
             mcp = build_server(kb, pool=pool, embedder=emb, query_embedder=qe)
             out = _call(mcp, "search_memories", {"query": "tide tables for the north quay"})
             assert out["confidence"]["level"] == level
+
+
+# ---- embedding off: the install has no embedder -----------------------------------------
+
+def test_with_embedding_off_there_is_no_query_embedder_whatever_the_routing_says(
+        kb, pool, tmp_path):
+    """`KB_EMBED_ENABLED` off is how `[embedding] enabled = false` reaches this server (the
+    engine's view of the environment). The install then has no embedder: none is built for
+    a remote endpoint or for the local server with its address set, the remote one's key
+    variable is not read (unset, it stops nothing), and a search is by words and sends
+    nothing anywhere."""
+    node = kb.upsert(NodeRecord(source="agent", external_id="n1", type="note", title="Lighthouse",
+                                slug="n1", content="tide tables for the north quay"))
+    with fake_embeddings() as server:
+        remote = _env(tmp_path, server)
+        local = {"KB_INFERENCE_URL": server.url}
+        for off in ("0", "false", "no", ""):
+            assert embedders_from_env({**remote, "KB_EMBED_ENABLED": off}, kb) == (None, None)
+            assert embedders_from_env({**local, "KB_EMBED_ENABLED": off}, kb) == (None, None)
+        del remote["KB_EMBED_API_KEY"]
+        emb, qe = embedders_from_env({**remote, "KB_EMBED_ENABLED": "0"}, kb)
+        assert (emb, qe) == (None, None)
+        # Said the other way round: on, the same two environments do build one.
+        assert embedders_from_env(_env(tmp_path, server), kb) != (None, None)
+        assert embedders_from_env(local, kb) != (None, None)
+
+        mcp = build_server(kb, pool=pool, embedder=emb, query_embedder=qe)
+        out = _call(mcp, "search_memories", {"query": "tide tables"})
+        assert out["results"][0]["id"] == str(node.id)
+        assert out["results"][0]["similarity"] is None
+        assert out["confidence"]["level"] == "keyword"
+    assert server.requests == []
+
+
+def test_with_embedding_off_a_routing_file_no_process_would_start_with_still_stops_the_server(
+        tmp_path):
+    """Off skips the embedder, not the routing file: every daemon refuses one that does
+    not validate, and so does this server, before it opens a database."""
+    from kb_core.inference_routing import RoutingError
+
+    with pytest.raises(RoutingError):
+        embedders_from_env({"KB_INFERENCE_ROUTING": str(tmp_path / "absent.toml"),
+                            "KB_EMBED_ENABLED": "0"})

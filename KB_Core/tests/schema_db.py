@@ -1,12 +1,13 @@
 """Fixture helpers for the tests of an engine that keeps its tables in a schema of its own.
 
-Four things, and no tests: a scratch database that holds nothing but the extensions; a
+Five things, and no tests: a scratch database that holds nothing but the extensions; a
 "shared" database in which a host application already owns tables whose names collide with
 the engine's, with one login for the host and one for the engine; a snapshot of
 everything outside the engine schema, so a test can assert that the engine left the host's
-half of the database exactly as it found it; and a conninfo whose session starts in
+half of the database exactly as it found it; a conninfo whose session starts in
 `public`, for a test that must show the code found the engine's schema and not the role's
-default path.
+default path; and a "stale" database, an engine install that an earlier version of the
+code migrated and that therefore lacks the newest migrations.
 
 Every database is named `kb_s3_test_<tag>_<pid>` and every role `kb_s3_<kind>_<pid>_<tag>`.
 Each helper first drops whatever carries its own name (a run that was killed never reached
@@ -15,15 +16,19 @@ skips the test with the reason; it never fails it. `tests/conftest.py` must not 
 module at its top level, because this module imports the test DSN from there.
 """
 
+import itertools
 import os
+import shutil
+import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
+from pathlib import Path
 
 import psycopg
 import pytest
 from psycopg import sql
-from psycopg.conninfo import make_conninfo
+from psycopg.conninfo import conninfo_to_dict, make_conninfo
 
 from tests.conftest import TEST_DATABASE_URL
 
@@ -259,3 +264,89 @@ def outside_snapshot(admin: str, schema: str = ENGINE_SCHEMA) -> dict:
     return {"relations": relations, "functions": functions, "triggers": triggers,
             "constraints": constraints, "namespaces": namespaces,
             "extensions": extensions, "rows": rows}
+
+
+# ---- a stale install ----------------------------------------------------------------------
+
+# How many of the newest migrations a stale database lacks.
+STALE_BY = 2
+_clones = itertools.count()
+
+
+def older_migrations(directory: Path, *, lacking: int = STALE_BY) -> list[str]:
+    """Copy every migration file but the newest `lacking` into `directory`, and return the
+    versions left out, in order. `directory` then stands for the migrations an earlier
+    version of the code shipped."""
+    import kb_core.db as db
+
+    files = sorted(db.MIGRATIONS_DIR.glob("*.sql"))
+    for path in files[:-lacking]:
+        shutil.copy(path, directory / path.name)
+    return [path.stem for path in files[-lacking:]]
+
+
+@contextmanager
+def migrations_from(directory: Path) -> Iterator[None]:
+    """While the block runs, the engine's migrations are the files in `directory`: the
+    runner looks `kb_core.db.MIGRATIONS_DIR` up at call time."""
+    import kb_core.db as db
+
+    shipped = db.MIGRATIONS_DIR
+    db.MIGRATIONS_DIR = directory
+    try:
+        yield
+    finally:
+        db.MIGRATIONS_DIR = shipped
+
+
+@contextmanager
+def stale_template(directory: Path, *, schema: str = "public") -> Iterator[tuple[str, list[str]]]:
+    """A database whose engine, in `schema`, was migrated by an earlier version of the
+    code: every migration but the newest `STALE_BY`. Yields its name and the versions it
+    lacks.
+
+    Built by really migrating with only the older files, never by deleting rows from
+    `schema_migrations`: applying the newest migrations again to a database that already
+    ran them would run a data migration twice. `directory` is an empty directory the older
+    files are copied into. Nothing stays connected to the database, so it can serve as
+    the template of `clone_database`."""
+    from kb_core.db import connect, migrate
+
+    missing = older_migrations(directory)
+    with scratch_database("staletpl") as url:
+        with migrations_from(directory):
+            with connect(url, schema=schema) as conn:
+                migrate(conn, schema=schema)
+        yield f"kb_s3_test_staletpl_{os.getpid()}", missing
+
+
+def database_name(url: str) -> str:
+    """The database a conninfo names, in either of the two forms a conninfo takes."""
+    return conninfo_to_dict(url)["dbname"]
+
+
+@contextmanager
+def clone_database(template: str) -> Iterator[str]:
+    """A copy of the database `template` for one test; yields its conninfo. Dropped on the
+    way out, with whatever the test left connected to it.
+
+    The server refuses to copy a database somebody is connected to, and its own autovacuum
+    worker visits one that was just written. That refusal is tried again for a few
+    seconds; any other error is raised."""
+    name = f"kb_s3_test_stale{next(_clones)}_{os.getpid()}"
+    drop_database(name)
+    deadline = time.monotonic() + 30.0
+    while True:
+        try:
+            with psycopg.connect(admin_url(), autocommit=True) as c:
+                c.execute(sql.SQL("CREATE DATABASE {} TEMPLATE {}").format(
+                    sql.Identifier(name), sql.Identifier(template)))
+            break
+        except psycopg.errors.ObjectInUse:
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(0.5)
+    try:
+        yield admin_url(name)
+    finally:
+        drop_database(name)

@@ -59,8 +59,8 @@ class VerifyError(RuntimeError):
 
 # (label, relative cwd, argv). Label == ci.yml job id == script stem; cheap
 # and secret-scan first, the long suites after. Order is pinned by tests.
-JOBS: tuple[str, ...] = ("gitleaks", "lint", "python", "kb-inference", "evals-tests",
-                         "frontend")
+JOBS: tuple[str, ...] = ("gitleaks", "lint", "typecheck", "python", "python-compat",
+                         "kb-inference", "evals-tests", "frontend")
 STEPS: list[tuple[str, str, list[str]]] = [
     (job, ".", ["bash", f"scripts/ci/{job}.sh"]) for job in JOBS
 ]

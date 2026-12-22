@@ -243,13 +243,13 @@ def test_every_leaf_has_provenance(tmp_path, monkeypatch):
 def test_provenance_is_in_model_order_and_read_only(tmp_path):
     got = load_config(_write(tmp_path, FULL), env={})
     assert list(got.provenance) == [
-        "database.url", "database.schema", "database.mode",
+        "database.url", "database.schema", "database.mode", "database.migrate",
         "source.tickets.connector", "source.tickets.every", "source.tickets.enrich",
         "source.tickets.enabled", "source.tickets.prune", "source.tickets.options.api_url",
         "ingest.tick", "ingest.receiver.enabled", "ingest.receiver.host",
         "ingest.receiver.port", "ingest.receiver.secret",
         "mcp.transport", "mcp.host", "mcp.port", "embedding.enabled",
-        "enrichment.llm_passes",
+        "enrichment.llm_passes", "telemetry.enabled",
         "files.policy", "files.inference", "files.enrichment",
         "preferences.domain", "preferences.entities.categories",
         "preferences.entities.prioritize", "preferences.entities.deprioritize",
@@ -338,22 +338,85 @@ def test_embedding_enabled_comes_from_kb_toml_and_says_so(tmp_path):
     assert load_config(env={"KB_EMBED_ENABLED": "no"}).config.embedding.enabled is False
 
 
+def test_embedding_is_off_in_a_kb_toml_that_leaves_it_out_and_on_in_a_boot_without_one(
+        tmp_path):
+    """The two defaults. A `kb.toml` that does not mention `[embedding]` has no embedder,
+    and says where the value came from; a variable that says otherwise is ignored with a
+    notice, as it is when the file writes the key. An install with no `kb.toml` and no
+    `KB_EMBED_ENABLED` embeds, as it did before the file's default changed."""
+    p = _write(tmp_path, "")
+    got = load_config(p, env={})
+    assert got.config.embedding.enabled is False
+    assert got.provenance["embedding.enabled"] == "default" and got.notices == ()
+    assert load_config(p, env={"KB_EMBED_ENABLED": "1"}).notices == (
+        "KB_EMBED_ENABLED is ignored in a kb.toml boot; [embedding] enabled = false applies",)
+    on = load_config(_write(tmp_path, "[embedding]\nenabled = true\n"), env={})
+    assert on.config.embedding.enabled is True
+
+    legacy = load_config(env={})
+    assert legacy.legacy and legacy.config.embedding.enabled is True
+    assert legacy.provenance["embedding.enabled"] == "default"
+
+
+def test_migrate_comes_from_kb_toml_and_only_from_there(tmp_path):
+    """`[database] migrate` is a key of the file and nothing else. No variable sets it, so
+    an install with no `kb.toml` is always `auto`, with the model's default and the
+    provenance every newer key gets there; and a file that leaves it out is `auto` too."""
+    p = _write(tmp_path, '[database]\nmigrate = "manual"\n')
+    got = load_config(p, env={})
+    assert got.config.database.migrate == "manual"
+    assert got.provenance["database.migrate"] == f"file:{p.resolve()}"
+    assert got.notices == ()
+
+    left_out = load_config(_write(tmp_path, "[mcp]\nport = 3999\n"), env={})
+    assert left_out.config.database.migrate == "auto"
+    assert left_out.provenance["database.migrate"] == "default"
+
+    legacy = load_config(env={"KB_DATABASE_URL": "postgresql://kb@db.example.com/kb",
+                              "KB_MIGRATE": "manual", "KB_DATABASE_MIGRATE": "manual"})
+    assert legacy.config.database.migrate == "auto"
+    assert legacy.provenance["database.migrate"] == "default"
+    assert legacy.notices == ()
+
+    with pytest.raises(ConfigError) as e:
+        load_config(_write(tmp_path, '[database]\nmigrate = "never"\n'), env={})
+    assert e.value.field == "database.migrate"
+    with pytest.raises(ConfigError) as e:
+        load_config(_write(tmp_path, "[database]\nmigrate = false\n"), env={})
+    assert e.value.field == "database.migrate"
+
+
 ENRICHMENT_NOT_READ_NOTICE = (
     "[files] enrichment is not read: [enrichment] llm_passes = false runs no LLM pass")
 
 
 def test_llm_passes_comes_from_kb_toml_and_only_from_there(tmp_path):
-    """The switch is a key of the file and nothing else: no variable sets it, so a legacy
-    boot always runs the passes, and a file that leaves it out is on by default."""
+    """The switch is a key of the file and nothing else: no variable sets it. A file that
+    leaves it out is off by default, and a legacy boot, which has no file to write it in,
+    always runs the passes: on is the old readers' default there, recorded as a default."""
     p = _write(tmp_path, "[enrichment]\nllm_passes = false\n")
     got = load_config(p, env={})
     assert got.config.enrichment.llm_passes is False
     assert got.provenance["enrichment.llm_passes"] == f"file:{p.resolve()}"
     assert got.notices == ()
 
+    p = _write(tmp_path, "[enrichment]\nllm_passes = true\n")
+    on = load_config(p, env={})
+    assert on.config.enrichment.llm_passes is True
+    assert on.provenance["enrichment.llm_passes"] == f"file:{p.resolve()}"
+
     left_out = load_config(_write(tmp_path, "[mcp]\nport = 3999\n"), env={})
-    assert left_out.config.enrichment.llm_passes is True
+    assert left_out.config.enrichment.llm_passes is False
     assert left_out.provenance["enrichment.llm_passes"] == "default"
+
+    # No variable reaches it in either boot, the ones that name other files included.
+    assert load_config(_write(tmp_path, "[mcp]\nport = 3999\n"), env={
+        "KB_INFERENCE_ROUTING": "/srv/kb/inference.toml"}).config.enrichment.llm_passes is False
+    assert load_config(env={}).config.enrichment.llm_passes is True
+    # Code can still turn a legacy boot's passes off, and the provenance says who did.
+    coded = load_config(env={}, overrides={"enrichment": {"llm_passes": False}})
+    assert coded.config.enrichment.llm_passes is False
+    assert coded.provenance["enrichment.llm_passes"] == "code"
 
     legacy = load_config(env={"KB_ENRICHMENT_CONFIG": "/srv/kb/enrichment.toml"})
     assert legacy.config.enrichment.llm_passes is True
@@ -397,8 +460,13 @@ def test_an_enrichment_file_beside_the_switch_off_is_allowed_and_said_to_be_unre
     by_variable = load_config(bare, env={"KB_ENRICHMENT_CONFIG": "/srv/kb/enrichment.toml"})
     assert by_variable.notices == (ENRICHMENT_NOT_READ_NOTICE,)
     # With the switch on, the same path is read as ever and nothing is said.
-    on = _write(tmp_path, '[files]\nenrichment = "enrichment.toml"\n')
+    on = _write(tmp_path, '[enrichment]\nllm_passes = true\n'
+                          '[files]\nenrichment = "enrichment.toml"\n')
     assert load_config(on, env={}).notices == ()
+    # Left out, the switch is off, so a file that names an enrichment file and nothing
+    # else is told the same thing: the path is carried and not read.
+    left_out = _write(tmp_path, '[files]\nenrichment = "enrichment.toml"\n')
+    assert load_config(left_out, env={}).notices == (ENRICHMENT_NOT_READ_NOTICE,)
 
 
 @pytest.mark.parametrize("text,field", [
@@ -467,10 +535,10 @@ def test_missing_or_broken_file(tmp_path):
     assert e.value.field == "config" and "TOML" in e.value.message
 
 
-def test_load_config_prints_nothing(tmp_path, capsys):
+def test_load_config_prints_nothing(tmp_path, never_logged):
     load_config(_write(tmp_path, FULL), env={"KB_OBSIDIAN_VAULT": "/v"})
-    out = capsys.readouterr()
-    assert out.out == "" and out.err == ""
+    # Nothing on either stream, and nothing logged in its place.
+    assert [record for record in never_logged() if record.name.startswith("kb_core")] == []
 
 
 def test_a_rejected_secret_is_never_echoed(tmp_path):

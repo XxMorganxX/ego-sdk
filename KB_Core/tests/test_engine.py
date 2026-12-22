@@ -390,14 +390,14 @@ def test_a_refused_source_option_the_kb_toml_sets_is_named_by_its_key_alone(monk
     assert e.value.field == "source.notes.options.layer" and "(set " not in str(e.value)
 
 
-def test_notices_print_once_per_process(monkeypatch, capsys):
+def test_notices_print_once_per_process(monkeypatch, engine_log):
     _fakes(monkeypatch)
     monkeypatch.setattr(E, "_REPORTED", set())
     loaded = LoadedConfig(config=EngineConfig(database=PUBLIC), provenance={},
                           notices=("something was ignored",), path=None)
     Engine.open(loaded, env={})
     Engine.open(loaded, env={})
-    assert capsys.readouterr().err == "[kb] config: something was ignored\n"
+    assert engine_log("kb_core.engine") == [("INFO", "[kb] config: something was ignored")]
 
 
 def test_sources_come_from_build_sources_once(monkeypatch):

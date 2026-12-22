@@ -8,6 +8,7 @@ from datetime import datetime, timezone
 
 from psycopg_pool import ConnectionPool
 
+from kb_core import telemetry
 from kb_core.connectors import (DEFAULT_INGESTOR, Ingestor, PushDecoder, SyncResult,
                                 write_counter)
 from kb_core.ingest.inbox import Inbox
@@ -35,6 +36,7 @@ class InboxDrainService:
         except Exception as exc:
             result.errors.append(f"{label}: log failed: {exc}")
 
+    @telemetry.ingest("push")
     def drain(self, source: str, decoder: PushDecoder, *,
               pipeline: Pipeline | None = None,
               ingestor: Ingestor = DEFAULT_INGESTOR, limit: int = 500) -> SyncResult:

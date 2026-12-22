@@ -923,7 +923,7 @@ def test_cli_threads_lobe_flags_and_env(kb, monkeypatch):
     assert seen["lobe_min_cohesion"] == 0.0
 
 
-def test_cli_no_lobes_apply_leaves_tables_empty(kb, monkeypatch, capsys):
+def test_cli_no_lobes_apply_leaves_tables_empty(kb, monkeypatch, never_written):
     from tests.conftest import TEST_DATABASE_URL
     import kb_core.consolidate_cli as cli
 
@@ -932,7 +932,7 @@ def test_cli_no_lobes_apply_leaves_tables_empty(kb, monkeypatch, capsys):
     monkeypatch.setattr(sys, "argv", ["kb-consolidate", "--no-label", "--apply",
                                       "--no-lobes"])
     cli.main()
-    assert "lobes:" not in capsys.readouterr().out
+    assert "graph: " in never_written("lobes:").out
     assert _lobes(kb) == [] and len(kb.active_concepts()) == 10
 
 

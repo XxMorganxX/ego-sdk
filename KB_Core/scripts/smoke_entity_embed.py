@@ -16,8 +16,12 @@ embed model pulled (`ollama pull qwen3-embedding:0.6b`):
     # also run the scan + LLM judge (needs the chat model too):
     … uv run python scripts/smoke_entity_embed.py --full
 
-Like the daemon, it applies any pending migrations. It only RE-EMBEDS existing entities (and,
-with --full, stages merge suggestions); it never deletes, tombstones, or merges anything.
+Like the daemon, it applies any pending migrations, and like the daemon it applies none
+under `[database] migrate = "manual"` in the kb.toml KB_CONFIG names: there a schema that
+lacks a migration ends the test with the line that names what is missing. The database is
+KB_DATABASE_URL, --database-url, or the one that kb.toml points at. It only RE-EMBEDS
+existing entities (and, with --full, stages merge suggestions); it never deletes,
+tombstones, or merges anything.
 
 This is a WRITE path: the vectors it makes are stored. So its embedder is built the way the
 daemons build theirs, by the engine's one factory, for the database it opens. That embedder
@@ -38,7 +42,9 @@ import argparse
 import os
 import sys
 
-from kb_core.engine import Engine
+from kb_core import logs
+from kb_core.config import database_url
+from kb_core.engine import Engine, start_schema
 from kb_core.entity_resolve import run_once
 from kb_core.ingest.inference import HTTPInferenceClient
 
@@ -57,6 +63,7 @@ def _entity_embed_stats(pool) -> tuple[int, int, int]:
 
 
 def main(argv: "list[str] | None" = None) -> int:
+    logs.configure_entry_point()
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--database-url", default=os.environ.get("KB_DATABASE_URL"))
     ap.add_argument("--inference-url", default=os.environ.get("KB_INFERENCE_URL", "http://127.0.0.1:8000"))
@@ -65,14 +72,20 @@ def main(argv: "list[str] | None" = None) -> int:
                     help="also run the near-neighbor scan + LLM judge (needs the chat model)")
     args = ap.parse_args(argv)
     if not args.database_url:
-        print("ERROR: set KB_DATABASE_URL (or pass --database-url)", file=sys.stderr)
-        return 1
+        # The kb.toml this process reads, when KB_CONFIG names one, says which variable
+        # holds the URL.
+        args.database_url, variable = database_url()
+        if not args.database_url:
+            print(f"ERROR: set {variable} (or pass --database-url)", file=sys.stderr)
+            return 1
 
     # The engine's view of this process, with the local server where --inference-url says.
     engine = Engine.open(dsn=args.database_url,
                          env={**os.environ, "KB_INFERENCE_URL": args.inference_url})
     try:
-        engine.migrate()
+        # Through the setting, as every daemon: applied under `auto`, and under `manual`
+        # one line on stderr naming what the schema lacks, and exit status 1.
+        start_schema(engine, "smoke-entity-embed")
         return _smoke(engine, args)
     finally:
         engine.close()

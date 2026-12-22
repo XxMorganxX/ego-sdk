@@ -1,0 +1,9 @@
+usage: kb-run [-h] [--only ONLY] [--except EXCLUDED] [--tenant TENANT]
+
+Run the KB service fleet in the foreground.
+
+options:
+  -h, --help         show this help message and exit
+  --only ONLY        comma-separated service subset
+  --except EXCLUDED  comma-separated services to skip
+  --tenant TENANT    run ONE tenant's daemon set (KB_TENANT=<slug>)

@@ -1,0 +1,2 @@
+usage: kb-turns-rebuild [-h] [--database-url DATABASE_URL]
+kb-turns-rebuild: error: provide --database-url or set KB_DATABASE_URL

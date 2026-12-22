@@ -411,3 +411,28 @@ def test_kb_run_outside_a_checkout_names_kb_serve(tmp_path):
     assert result.returncode == 2
     assert "kb serve" in result.stderr
     assert "starting" not in result.stdout
+
+
+def test_a_childs_json_records_reach_the_supervisors_stdout_with_the_services_prefix(
+        tmp_path, capfd):
+    """Documented in the logging recipe: the supervisor merges a child's stderr into its
+    stdout, where each line is `[service] <line>`. With `KB_LOG_FORMAT=json` the child's
+    records (on its stderr) therefore arrive on stdout, one per line, behind that prefix."""
+    import json
+
+    from kb_core.run_stack import Supervisor
+
+    child = ("from kb_core import logs; import logging; logs.configure_entry_point(); "
+             "logging.getLogger('kb_core.sync').info('pulled 4')")
+    supervisor = Supervisor(
+        ["ingest"], label="test",
+        command=lambda name: [sys.executable, "-c", child],
+        env=lambda name: {**os.environ, "KB_LOG_FORMAT": "json"},
+        restart_clean_exit=False)
+    assert supervisor.run() == 0
+    out = capfd.readouterr()
+    [line] = [ln for ln in out.out.splitlines() if ln.startswith("[ingest] ")]
+    record = json.loads(line.removeprefix("[ingest] "))
+    assert (record["level"], record["logger"], record["message"]) == (
+        "INFO", "kb_core.sync", "pulled 4")
+    assert "pulled 4" not in out.err

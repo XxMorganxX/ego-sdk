@@ -10,6 +10,7 @@ from pydantic import ValidationError
 from kb_core.config import (
     RESERVED_SOURCE_NAMES,
     Database,
+    Embedding,
     EngineConfig,
     Enrichment,
     Ingest,
@@ -86,7 +87,7 @@ def test_defaults():
     assert (c.ingest.tick, c.ingest.receiver.enabled, c.ingest.receiver.host,
             c.ingest.receiver.port) == (20.0, False, "127.0.0.1", 8030)
     assert (c.mcp.transport, c.mcp.host, c.mcp.port) == ("stdio", "127.0.0.1", 3000)
-    assert c.embedding.enabled is True and c.sources == ()
+    assert c.embedding.enabled is False and c.sources == ()
     assert (c.files.policy, c.files.inference, c.files.enrichment) == (None, None, None)
 
 
@@ -222,20 +223,43 @@ def test_the_declared_pydantic_floor_has_what_the_models_use():
     import re
     from importlib.metadata import requires
 
-    floors = [m.group(1) for r in requires("ego-os-core") or []
-              if (m := re.fullmatch(r"pydantic\s*>=\s*([0-9.]+)", r.split(";")[0].strip()))]
+    # The built metadata reorders the bounds ("pydantic<3,>=2.10.4"), so find the floor anywhere.
+    specs = [r.split(";")[0] for r in requires("ego-os-core") or []
+             if re.match(r"pydantic\s*[<>=!~]", r)]
+    floors = [f for spec in specs for f in re.findall(r">=\s*([0-9.]+)", spec)]
     assert len(floors) == 1, "ego-os-core must declare one pydantic>= floor"
     assert tuple(int(p) for p in floors[0].split(".")) >= (2, 10, 4)
 
 
-def test_llm_passes_is_on_unless_a_config_turns_it_off():
-    """`[enrichment] llm_passes`: on by default, so a config that never mentions it runs the
-    passes it always ran; a strict boolean like every other switch; and a key the section
-    does not know is refused as it is anywhere else."""
-    assert EngineConfig().enrichment.llm_passes is True
+def test_embedding_is_off_unless_a_config_turns_it_on():
+    """`[embedding] enabled`: off by default, so a config that never mentions it embeds
+    nothing until an embedder is configured, whether it is a file or built in code; and a
+    strict boolean like every other switch."""
+    assert Embedding().enabled is False
+    assert EngineConfig().embedding.enabled is False
+    assert EngineConfig.model_validate({}).embedding == Embedding(enabled=False)
+    off = EngineConfig.model_validate({"embedding": {"enabled": False}})
+    assert off == EngineConfig()
+    on = EngineConfig.model_validate({"embedding": {"enabled": True}})
+    assert on.embedding == Embedding(enabled=True)
+    assert EngineConfig(embedding=Embedding(enabled=True)) == on != off
+    for bad in ("true", 1, None):
+        with pytest.raises(ValidationError) as e:
+            EngineConfig.model_validate({"embedding": {"enabled": bad}})
+        assert config_error(e.value).field == "embedding.enabled"
+
+
+def test_llm_passes_is_off_unless_a_config_turns_it_on():
+    """`[enrichment] llm_passes`: off by default, so a config that never mentions it makes
+    no completion call until it says what answers one; a strict boolean like every other
+    switch; and a key the section does not know is refused as it is anywhere else."""
+    assert EngineConfig().enrichment.llm_passes is False
+    assert Enrichment().llm_passes is False
     off = EngineConfig.model_validate({"enrichment": {"llm_passes": False}})
-    assert off.enrichment == Enrichment(llm_passes=False)
-    assert EngineConfig(enrichment=Enrichment(llm_passes=False)) == off
+    assert off == EngineConfig() and off.enrichment == Enrichment(llm_passes=False)
+    on = EngineConfig.model_validate({"enrichment": {"llm_passes": True}})
+    assert on.enrichment == Enrichment(llm_passes=True)
+    assert EngineConfig(enrichment=Enrichment(llm_passes=True)) == on != off
     for bad in ("false", 0, None):
         with pytest.raises(ValidationError) as e:
             EngineConfig.model_validate({"enrichment": {"llm_passes": bad}})
@@ -246,11 +270,27 @@ def test_llm_passes_is_on_unless_a_config_turns_it_off():
     assert err.field == "enrichment.passes" and err.message == "unknown key"
 
 
+def test_migrations_are_applied_at_start_unless_a_config_says_manual():
+    """`[database] migrate`: `auto` by default, so a config that never mentions it migrates
+    at start as every install always did; `manual` is the only other value; and the key
+    sits in the section's JSON schema with both."""
+    assert Database().migrate == "auto" and EngineConfig().database.migrate == "auto"
+    manual = EngineConfig.model_validate({"database": {"migrate": "manual"}})
+    assert manual.database == Database(migrate="manual")
+    assert EngineConfig.model_validate({"database": {"migrate": "auto"}}) == EngineConfig()
+    for bad in ("off", "Manual", "", True, None):
+        with pytest.raises(ValidationError) as e:
+            EngineConfig.model_validate({"database": {"migrate": bad}})
+        assert config_error(e.value).field == "database.migrate"
+    field = EngineConfig.model_json_schema()["$defs"]["Database"]["properties"]["migrate"]
+    assert field["enum"] == ["auto", "manual"] and field["default"] == "auto"
+
+
 def test_the_json_schema_carries_the_llm_passes_switch():
     schema = EngineConfig.model_json_schema()
     assert "enrichment" in schema["properties"]
     field = schema["$defs"]["Enrichment"]["properties"]["llm_passes"]
-    assert field["type"] == "boolean" and field["default"] is True
+    assert field["type"] == "boolean" and field["default"] is False
 
 
 @pytest.mark.parametrize("value", ["embed", "full"])

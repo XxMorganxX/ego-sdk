@@ -1,0 +1,2 @@
+[kb-backup] kb_t_acme: FAILED: pg_dump exited 3
+[kb-backup] 1 database(s) FAILED: kb_t_acme

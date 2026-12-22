@@ -2,9 +2,14 @@
 import pytest
 
 from kb_core.ingest.inference import HTTPInferenceClient, client_identity
+import itertools
+import re
+import tomllib
+
 from kb_core.inference_routing import (
-    COMPLETION, EMBED, TASKS, InferenceRouter, RoutingError, load_provider_limits,
-    load_routing,
+    COMPLETION, EMBED, EMBED_DIMENSIONS, RENDER_COMPLETION, RENDER_EMBED, TASKS,
+    InferenceRouter, RoutingError, load_embedder_config,
+    load_openai_endpoint, load_provider_limits, load_routing, render_routing,
 )
 
 
@@ -130,14 +135,14 @@ def test_client_for_rejects_embed_and_unknown(tmp_path):
         router.client_for("no_such_task")
 
 
-def test_retired_env_vars_warn_once_each(tmp_path, capsys):
+def test_retired_env_vars_warn_once_each(tmp_path, engine_log):
     InferenceRouter({"KB_INFERENCE_PROVIDER": "claude-cli",
                      "KB_CONCEPT_LABEL_MODEL": "claude-sonnet-5"},
                     path=_write(tmp_path, _valid_toml()))
-    out = capsys.readouterr().out
-    assert "KB_INFERENCE_PROVIDER is set but no longer read" in out
-    assert "KB_CONCEPT_LABEL_MODEL is set but no longer read" in out
-    assert "inference.toml" in out
+    assert sorted(engine_log("kb_core.inference_routing")) == [
+        ("WARNING", f"WARNING: {variable} is set but no longer read; routing lives in "
+                    "inference.toml")
+        for variable in ("KB_CONCEPT_LABEL_MODEL", "KB_INFERENCE_PROVIDER")]
 
 
 def test_describe_lists_every_task(tmp_path):
@@ -157,6 +162,58 @@ def test_repo_inference_toml_is_valid_and_complete():
     assert set(routes) == set(TASKS)
     assert routes["extract_entities"].provider == "claude-cli"   # routed off the local model
     assert routes["embed"].provider == "local"
+
+
+# What the two routing files in this directory resolve to, written out. An install with no
+# kb.toml reads the first as shipped in the wheel, and a tenant daemon reads the second,
+# so a change to either file, or to how an unchanged file is parsed, changes what running
+# installs do at their next upgrade. These literals make that a decision somebody takes
+# here, in a diff, and never a side effect of work on the loader.
+_SHIPPED_ROUTES = (
+    "classify_memory→claude-cli:claude-haiku-4-5-20251001 [≤8], "
+    "concept_label→claude-cli:claude-sonnet-5 [≤8], "
+    "curate_parse→claude-cli:claude-haiku-4-5-20251001 [≤8], "
+    "describe_entity→claude-cli:claude-haiku-5-5 [≤8], "
+    "discover_classes→claude-cli:claude-haiku-4-5-20251001 [≤8], "
+    "doc_kind→claude-cli:claude-haiku-5-5 [≤8], "
+    "embed→local, "
+    "entity_gate→claude-cli:claude-haiku-4-5-20251001 [≤8], "
+    "extract_entities→claude-cli:claude-haiku-5-5@xhigh [≤8], "
+    "meaning_gate→claude-cli:claude-haiku-5-5 [≤8], "
+    "merge_judge→claude-cli:claude-haiku-5-5 [≤8]")
+_TENANT_ROUTES = (
+    "classify_memory→agent [≤8], concept_label→agent [≤8], curate_parse→agent [≤8], "
+    "describe_entity→agent [≤8], discover_classes→agent [≤8], doc_kind→agent [≤8], "
+    "embed→local, entity_gate→agent [≤8], extract_entities→agent [≤8], "
+    "meaning_gate→agent [≤8], merge_judge→agent [≤8]")
+
+
+def _beside_the_package(name: str) -> str:
+    from pathlib import Path
+    return str(Path(__file__).resolve().parents[1] / name)
+
+
+def test_the_shipped_routing_resolves_to_exactly_what_it_did():
+    path = _beside_the_package("inference.toml")
+    assert InferenceRouter({}, path=path).describe() == _SHIPPED_ROUTES
+    assert load_provider_limits({}, path) == {"claude-cli": 8, "anthropic": None}
+    routes = load_routing({}, path=path)
+    # No task of the shipped file states a time limit, and only one states an effort.
+    assert {name: route.timeout for name, route in routes.items()} == dict.fromkeys(TASKS)
+    assert ({name: route.effort for name, route in routes.items() if route.effort}
+            == {"extract_entities": "xhigh"})
+
+
+def test_the_tenant_routing_resolves_to_exactly_what_it_did():
+    path = _beside_the_package("inference.tenant.toml")
+    assert InferenceRouter({}, path=path).describe() == _TENANT_ROUTES
+    assert load_provider_limits({}, path) == {"agent": 8}
+    routes = load_routing({}, path=path)
+    waits = dict.fromkeys((name for name in TASKS if name != "embed"), 600.0)
+    waits["curate_parse"] = 60
+    waits["embed"] = None
+    assert {name: route.timeout for name, route in routes.items()} == waits
+    assert all(route.model is None and route.effort is None for route in routes.values())
 
 
 def _with_cap(text: str, cap: str) -> str:
@@ -308,3 +365,228 @@ def test_tasks_with_different_effort_do_not_share_a_client(tmp_path):
     router = InferenceRouter({}, path=_write(tmp_path, toml))
     assert router.client_for("extract_entities") is not router.client_for("curate_parse")
     assert "extract_entities→claude-cli:claude-sonnet-5@xhigh" in router.describe()
+
+
+# ---- render_routing: the one writer of the format ---------------------------------------
+
+_URL = "https://llm.example.com/v1"
+_KEY_VARIABLE = "ORCHARD_LLM_API_KEY"
+_COMPLETION_TASKS = tuple(name for name, spec in TASKS.items() if spec.kind == COMPLETION)
+
+# Every arrangement the renderer writes: three places for the completion tasks, two for
+# the embedder, with and without a key variable, with and without the passes-off note.
+_RENDERINGS = [
+    pytest.param(completion, embed, key, passes_off,
+                 id=f"{completion}+{embed}{'+key' if key else ''}{'+off' if passes_off else ''}")
+    for completion, embed, key, passes_off in itertools.product(
+        RENDER_COMPLETION, RENDER_EMBED, (None, _KEY_VARIABLE), (False, True))
+]
+
+
+def _render(completion, embed, key=None, passes_off=False) -> str:
+    remote = "openai-compatible" in (completion, embed)
+    return render_routing(
+        completion=completion, embed=embed, url=_URL if remote else None,
+        api_key_env=key if remote else None,
+        completion_model="example-chat" if completion == "openai-compatible" else None,
+        embed_model="example-embed" if embed == "openai-compatible" else None,
+        passes_off=passes_off)
+
+
+def test_the_renderer_offers_three_completion_providers_and_two_embedders():
+    assert RENDER_COMPLETION == ("claude-cli", "anthropic", "openai-compatible")
+    assert RENDER_EMBED == ("local", "openai-compatible")
+    assert len(_RENDERINGS) == 24
+
+
+@pytest.mark.parametrize("completion,embed,key,passes_off", _RENDERINGS)
+def test_every_rendering_loads_and_routes_every_task_as_asked(tmp_path, completion, embed,
+                                                             key, passes_off):
+    """What the renderer writes is read back by the loaders a daemon uses, from a file:
+    every task has its block, each kind goes where it was sent, and the one endpoint
+    block serves whichever kinds were sent to it."""
+    text = _render(completion, embed, key, passes_off)
+    path = _write(tmp_path, text)
+    remote = "openai-compatible" in (completion, embed)
+    env = {key: "fake-key-for-tests-0000"} if key and remote else {}
+
+    routes = load_routing(env, path=path)
+    assert set(routes) == set(TASKS)
+    assert {routes[name].provider for name in _COMPLETION_TASKS} == {completion}
+    assert routes["embed"].provider == embed
+    assert all(route.timeout is None for route in routes.values())
+
+    config = load_embedder_config(env, path)
+    endpoint = load_openai_endpoint(env, path)
+    if embed == "openai-compatible":
+        assert (config.provider, config.url, config.model, config.dimensions) == (
+            "openai-compatible", _URL, "example-embed", EMBED_DIMENSIONS)
+        assert routes["embed"].model == "example-embed"
+    else:
+        # The local embedder, exactly as the shipped file configures it.
+        assert config == load_embedder_config({}, _beside_the_package("inference.toml"))
+        assert config.provider == "local" and routes["embed"].model is None
+    if remote:
+        assert endpoint.url == _URL
+        assert (endpoint.api_key.env_name if endpoint.api_key else None) == key
+    else:
+        assert endpoint is None and "[provider.openai-compatible]" not in text
+    if completion == "openai-compatible":
+        assert endpoint.completion_model == "example-chat"
+        assert {routes[name].model for name in _COMPLETION_TASKS} == {"example-chat"}
+        assert {routes[name].effort for name in _COMPLETION_TASKS} == {None}
+
+    # A router is built from it without a client being made or anything being asked.
+    assert set(InferenceRouter(env, path=path).routes) == set(TASKS)
+    # The note about the passes is a comment, and only where it was asked for.
+    assert ("llm_passes" in text) is passes_off
+    assert tomllib.loads(text) == tomllib.loads(_render(completion, embed, key))
+
+
+@pytest.mark.parametrize("embed", RENDER_EMBED)
+def test_the_claude_cli_rendering_is_the_shipped_routing_task_for_task(tmp_path, embed):
+    """The models, the effort and the cap are read from the engine's shipped file, so a
+    file rendered for the `claude` command-line tool routes every completion task exactly
+    as the shipped one does."""
+    shipped = _beside_the_package("inference.toml")
+    path = _write(tmp_path, _render("claude-cli", embed))
+    routes, shipped_routes = load_routing({}, path=path), load_routing({}, path=shipped)
+    for name in _COMPLETION_TASKS:
+        assert routes[name] == shipped_routes[name], name
+    assert load_provider_limits({}, path)["claude-cli"] == 8 \
+        == load_provider_limits({}, shipped)["claude-cli"]
+    if embed == "local":
+        assert InferenceRouter({}, path=path).describe() == \
+            InferenceRouter({}, path=shipped).describe() == _SHIPPED_ROUTES
+
+
+@pytest.mark.parametrize("embed", RENDER_EMBED)
+def test_the_anthropic_rendering_holds_no_effort_and_says_so_on_the_task_that_had_one(
+        tmp_path, embed):
+    """`effort` is a flag of the `claude` command-line tool and the loader refuses it on
+    any other provider, so the rendering for the API has none. The one shipped task that
+    runs at an effort carries a comment saying what it runs at here."""
+    text = _render("anthropic", embed)
+    assert not re.search(r"^effort\s*=", text, flags=re.MULTILINE)
+    data = tomllib.loads(text)
+    assert all("effort" not in block for block in data["task"].values())
+    assert "claude-cli" not in data.get("provider", {})
+
+    blocks = {name: body for name, body in re.findall(
+        r"^\[task\.(\w+)\]\n(.*?)(?=^\[|\Z)", text, flags=re.DOTALL | re.MULTILINE)}
+    assert set(blocks) == set(TASKS)
+    comment = ('# The routing shipped with the engine runs this task at effort "xhigh" on\n'
+               "# claude-cli. The anthropic provider takes no effort setting, so here it runs\n"
+               "# at the provider's default.\n")
+    assert comment in blocks["extract_entities"]
+    # The only other comment inside a block is the one a local embed route carries.
+    assert [name for name, body in blocks.items() if "#" in body] == [
+        "extract_entities", *(["embed"] if embed == "local" else [])]
+
+    shipped = load_routing({}, path=_beside_the_package("inference.toml"))
+    routes = load_routing({}, path=_write(tmp_path, text))
+    for name in _COMPLETION_TASKS:
+        assert (routes[name].provider, routes[name].model, routes[name].effort) == (
+            "anthropic", shipped[name].model, None), name
+
+
+@pytest.mark.parametrize("completion", RENDER_COMPLETION)
+def test_a_local_embed_route_says_in_the_file_that_it_leads_to_no_installed_server(completion):
+    """`kb init --embed none` writes `[task.embed] provider = "local"`, because the file
+    must name every task. That is the engine's own inference server, which an installed
+    package does not bring: the reader who later sets `[embedding] enabled = true` would
+    get a route to a server they do not have. So the block carries a comment that says
+    so, that the route is unused while embedding is off, and which command names an
+    endpoint instead. A route to an endpoint carries no such comment."""
+    text = _render(completion, "local")
+    *said, route = text.split("[task.embed]\n")[1].strip().splitlines()
+    assert route == 'provider = "local"'
+    assert len(said) == 6 and all(line.startswith("# ") for line in said)
+    said = " ".join(line[2:] for line in said)
+    assert "not part of an installed package" in said
+    assert "not used while [embedding] enabled is false in kb.toml" in said
+    assert "`kb init --embed openai-compatible`" in said and "--embed-model" in said
+
+    remote = _render(completion, "openai-compatible")
+    assert "not part of an installed package" not in remote
+    assert "[embedding] enabled" not in remote
+
+
+def test_no_rendering_holds_a_key_value_and_a_key_is_never_taken_for_a_variable_name():
+    """A routing file names the variable a key is read from. A value handed in the
+    variable's place is refused, in a message that does not repeat it."""
+    for completion, embed in itertools.product(RENDER_COMPLETION, RENDER_EMBED):
+        text = _render(completion, embed, _KEY_VARIABLE)
+        keys = re.findall(r"^api_key\s*=\s*(.*)$", text, flags=re.MULTILINE)
+        remote = "openai-compatible" in (completion, embed)
+        assert keys == (['{ env = "ORCHARD_LLM_API_KEY" }'] if remote else [])
+        assert "api_key" not in _render(completion, embed)
+
+    for typed in ("fake-key-for-tests-0000", "not a name", "", "A=B", 'X" }\nurl = "'):
+        with pytest.raises(ValueError) as refused:
+            render_routing(completion="openai-compatible", embed="local", url=_URL,
+                           api_key_env=typed, completion_model="example-chat")
+        assert "name of an environment variable" in str(refused.value)
+        assert not typed or typed not in str(refused.value)
+
+
+def test_the_renderer_refuses_an_arrangement_it_cannot_write():
+    ok = dict(completion="openai-compatible", embed="openai-compatible", url=_URL,
+              completion_model="example-chat", embed_model="example-embed")
+    assert "[provider.openai-compatible]" in render_routing(**ok)
+    for change, said in (({"completion": "local"}, "completion must be one of"),
+                         ({"completion": "agent"}, "completion must be one of"),
+                         ({"embed": "anthropic"}, "embed must be one of"),
+                         ({"url": None}, "needs its url"),
+                         ({"url": "  "}, "needs its url"),
+                         ({"completion_model": None}, "need completion_model"),
+                         ({"embed_model": ""}, "needs embed_model")):
+        with pytest.raises(ValueError, match=said):
+            render_routing(**{**ok, **change})
+    # What a provider does not use is not asked for.
+    assert "[provider.openai-compatible]" not in render_routing(
+        completion="claude-cli", embed="local")
+    assert "completion_model" not in render_routing(
+        completion="anthropic", embed="openai-compatible", url=_URL, embed_model="example-embed")
+
+
+def test_an_address_or_a_model_cannot_end_its_string_and_start_a_key(tmp_path):
+    """A quote or a line break typed into an address stays inside the string."""
+    odd = 'https://llm.example.com/v1"\napi_key = "typed'
+    text = render_routing(completion="openai-compatible", embed="local", url=odd,
+                          completion_model='chat"\n[task.nope]')
+    block = tomllib.loads(text)["provider"]["openai-compatible"]
+    assert block == {"url": odd, "completion_model": 'chat"\n[task.nope]'}
+    assert set(tomllib.loads(text)["task"]) == set(TASKS)
+
+
+def test_the_renderer_reads_the_engine_s_shipped_routing_and_no_other(tmp_path, monkeypatch):
+    """Not the working directory's file and not the one `KB_INFERENCE_ROUTING` names: what
+    is rendered is what the engine ships, whatever this install routes with."""
+    from kb_core import defaults
+
+    here = tmp_path / "here"
+    here.mkdir()
+    (here / "inference.toml").write_text(
+        "".join(f'[task.{name}]\nprovider = "local"\n' for name in TASKS))
+    monkeypatch.chdir(here)
+    monkeypatch.setenv("KB_INFERENCE_ROUTING", str(here / "inference.toml"))
+    assert 'model = "claude-haiku-5-5"\neffort = "xhigh"' in _render("claude-cli", "local")
+
+    # The copy packaged in an installed wheel is the one read when there is one.
+    packaged = tmp_path / "_defaults"
+    packaged.mkdir()
+    (packaged / "inference.toml").write_text(
+        '[provider.claude-cli]\nconcurrency = 3\n'
+        + "".join(f'[task.{name}]\nprovider = "{"local" if spec.kind == EMBED else "claude-cli"}"\n'
+                  + ('model = "example-model"\n' if spec.kind == COMPLETION else "")
+                  for name, spec in TASKS.items()))
+    monkeypatch.setattr(defaults, "packaged_dir", lambda: packaged)
+    text = _render("claude-cli", "local")
+    assert "concurrency = 3" in text and text.count('model = "example-model"') == 10
+    assert "effort" not in text
+
+    monkeypatch.setattr(defaults, "packaged_dir", lambda: None)
+    monkeypatch.setattr(defaults, "checkout_dir", lambda: None)
+    with pytest.raises(RoutingError, match="shipped with the engine is not found"):
+        _render("claude-cli", "local")

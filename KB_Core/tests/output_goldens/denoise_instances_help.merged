@@ -1,0 +1,9 @@
+usage: kb-denoise-instances [-h] [--apply] [--no-judge]
+
+Demote code-symbol instances to inactive (reversible). Default previews;
+--apply commits.
+
+options:
+  -h, --help  show this help message and exit
+  --apply     demote flagged instances (else dry-run)
+  --no-judge  deterministic name gate only

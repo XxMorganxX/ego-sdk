@@ -1,0 +1,2 @@
+policy: shipped defaults (no policy.toml)
+[kb] embedding: recorded this database's embedder as local:example-embed (1024 dimensions)

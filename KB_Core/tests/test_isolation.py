@@ -491,9 +491,17 @@ def test_dashboard_refuses_unauthenticated_and_unmapped_callers(world):
     assert client.get("/api/tree", headers=_h("stranger@x.test")).status_code == 403
 
 
-def test_dashboard_reads_are_siloed(world):
+def test_dashboard_reads_are_siloed(world, monkeypatch):
     """Every parameter-free GET, as every identity: no byte of the other tenant appears,
     while the caller's own data does (so an empty answer cannot pass for isolation)."""
+    import dashboard.api.app as appmod
+
+    # The sweep includes /api/auth/claude, whose check runs `claude auth status` for the
+    # owner. A canned answer stands in for it: no test runs the `claude` on PATH.
+    monkeypatch.setattr(appmod, "claude_auth_status",
+                        lambda: {"level": "ok", "logged_in": True, "days_left": 20.0,
+                                 "expires_at": "2026-09-07T19:32:44+00:00",
+                                 "email": None})
     client = TestClient(world["dash"])
     sweep = sorted(_get_routes(world["dash"], params=False))
     assert len(sweep) >= 25, sweep

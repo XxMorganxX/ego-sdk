@@ -128,9 +128,15 @@ def test_main_without_a_kb_toml_routes_by_the_process_environment(monkeypatch):
     import kb_core.denoise_instances as cli
 
     envs: list = []
+    sinks: list = []
+    selected: list = []
     _wire_main(monkeypatch)
-    monkeypatch.setattr(cli, "InferenceRouter", lambda env: envs.append(env) or SimpleNamespace(
-        client_for=lambda task: object()))
-    monkeypatch.setattr(cli, "select_noise", lambda kb, client: [])
+    monkeypatch.setattr(
+        cli, "InferenceRouter",
+        lambda env, usage=None: (envs.append(env), sinks.append(usage)) and SimpleNamespace(
+            client_for=lambda task: object()))
+    monkeypatch.setattr(cli, "select_noise", lambda kb, client: selected.append(kb) or [])
     cli.main()
     assert len(envs) == 1 and envs[0] is os.environ
+    # The judge's tokens are counted in the database the command works on.
+    assert len(sinks) == 1 and sinks[0] is selected[0]

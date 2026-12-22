@@ -38,6 +38,8 @@ from kb_core.publish import github as github_api
 CI_CHECKS: tuple[str, ...] = (
     "ruff (lint)",
     "pytest — KB_Core + KB_Retrieval + KB_MCP + KB_Agent",
+    "pytest — Python 3.11 lowest, 3.12 locked, 3.14 highest",
+    "mypy — example host on the built wheels",
     "pytest — KB_Inference",
     "pytest — evals",
     "build (tsc) + vitest — KB_Frontend",

@@ -1,0 +1,23 @@
+[consolidated] swept 2 orphaned running run(s)
+[consolidated] up — knn_k=8 min_sim=0.55 resolution=1.0 min_size=3 entity_share=0.25 hub_share=0.1 min_coherence_lift=None entity_alpha=1.0 lobes=True lobe_resolution=3.0 lobe_label_share=0.4 lobe_label_k=3 lobe_min_cohesion=0.12 lobe_warm_start=True lobe_hysteresis=0.1 lobe_recluster_drift=0.15 lobe_revive_days=30 warm_start=True hysteresis=0.0001 revive_days=30 label_reuse=True relabel_overlap=0.8 hold_days=30 strikes=2 poll=60s quiet=180s backstop=86400s wake=kb_consolidate
+[consolidated] state: churn
+[consolidated] run 11: communities=9 kept=6 created=2 updated=4 retired=1 discarded=3 hub_dropped=1 gate=hub_share:0.1 label_failures=2 embed_failures=1
+[consolidated] stability revived=0 labels_reused=4 label_calls=2 held_incoherent=0 strikes=1 struck_out=0 partition_kept=True
+[consolidated] WARNING: 2 concept-label call(s) failed — those names fell back to placeholders. first error: TimeoutError
+[consolidated] WARNING: 1 concept embedding(s) failed — those concepts are unreachable by the label-cosine retrieval arm until the next run. first error: HTTP 404 from http://127.0.0.1:<port>/embed
+[consolidated] WARNING: lobe step failed, concepts kept their lobes: no lobe has three concepts
+[consolidated] state: manual
+[consolidated] run 12: communities=9 kept=6 created=2 updated=4 retired=1 discarded=3 hub_dropped=1 gate=hub_share:0.1 label_failures=0 embed_failures=0
+[consolidated] stability revived=0 labels_reused=4 label_calls=2 held_incoherent=0 strikes=1 struck_out=0 partition_kept=True
+[consolidated] lobes=3 new=1 retired=0 rejected=0 unassigned=1 revived=0 reclustered=False drift=0.02 placed=5 label_failures=0
+[consolidated] state: quiet: a write 12s ago — holding
+[consolidated] state: claude-cli paused — holding
+[consolidated] state: churn
+[consolidated] deferring: a kb-consolidate --apply pass holds the lock
+[consolidated] state: churn
+[consolidated] claude-cli unavailable: session limit reached; retrying in 60s
+[consolidated] state: churn
+[consolidated] pass failed: the graph could not be built — retrying in 120s
+[consolidated] wake channel dropped: the connection is lost; reconnecting
+[consolidated] state: idle — holding
+[consolidated] shutting down

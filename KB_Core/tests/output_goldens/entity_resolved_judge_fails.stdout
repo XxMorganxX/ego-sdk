@@ -1,0 +1,6 @@
+WARNING: KB_INFERENCE_PROVIDER is set but no longer read; routing lives in inference.toml
+[entity-resolved] inference routing: classify_memory→claude-cli:example-model [≤2], concept_label→claude-cli:example-model [≤2], curate_parse→claude-cli:example-model [≤2], describe_entity→claude-cli:example-model [≤2], discover_classes→claude-cli:example-model [≤2], doc_kind→local, embed→local, entity_gate→claude-cli:example-model [≤2], extract_entities→claude-cli:example-model [≤2], meaning_gate→claude-cli:example-model [≤2], merge_judge→claude-cli:example-model [≤2]
+[entity-resolved] embedding is off: entities are described and judged, not embedded
+[entity-resolved] up — max_distance=0.2 top_k=5 batch=32 describe_batch=16 period=600s
+[entity-resolved] described=0 reembedded=0 candidates=1 staged=0 blocked=0
+[entity-resolved] shutting down

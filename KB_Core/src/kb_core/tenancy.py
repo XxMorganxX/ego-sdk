@@ -17,9 +17,10 @@ from dataclasses import dataclass
 from psycopg_pool import ConnectionPool
 
 from kb_core import preferences
-from kb_core.config import Database, Embedding, EngineConfig, Secret, config_path, load_config
+from kb_core.config import (Database, Embedding, EngineConfig, Enrichment, Secret,
+                            config_path, load_config)
 from kb_core.config.legacy import embedding_enabled
-from kb_core.engine import Engine, engine_env, policy_error_for
+from kb_core.engine import Engine, engine_env, migrate_at_start, policy_error_for
 from kb_core.knowledge_base import KnowledgeBase
 from kb_core.policy import Policy, PolicyError, Prompts, load_policy
 from kb_core.prompts import prompts_base_dir
@@ -150,7 +151,9 @@ class TenantPools:
     """One engine (its pool and its KnowledgeBase) per tenant, opened lazily and migrated
     on first open (idempotent: `kb-tenant create` runs every migration before a service
     can see the tenant). Tenant pools default to KB_TENANT_POOL_MAX (4); the owner may be
-    larger.
+    larger. The owner's engine is the one exception to "migrated": when its `kb.toml`
+    says `[database] migrate = "manual"` nothing is applied to it, and a schema that
+    lacks a migration is refused with `kb_core.db.MigrationsPending`.
 
     A kb.toml, when the process was told to read one, is the owner's. Every other tenant's
     engine gets a config built here that names its database and nothing else: no sources,
@@ -195,19 +198,26 @@ class TenantPools:
                     # not hand the owner's kb.toml (its sources, its files) to a tenant.
                     # The DSN is held as a secret, so the config can be printed. The embed
                     # switch is the process's own, so the engine's view of the environment
-                    # is the process environment unchanged.
+                    # is the process environment unchanged. The LLM passes are stated,
+                    # on: a tenant's passes are answered by the tenant's own agent, and a
+                    # config built in code would otherwise take the model's default, off.
                     config = EngineConfig(
                         database=Database(url=Secret.value(dsn), schema="public", mode="managed"),
                         embedding=Embedding(enabled=embedding_enabled(
-                            os.environ if self._env is None else self._env)))
+                            os.environ if self._env is None else self._env)),
+                        enrichment=Enrichment(llm_passes=True))
                     # min_size=1: every shared process opens every tenant it serves, so an
                     # eager floor of 4 would pin 4 idle connections per tenant per process.
                     engine = Engine.open(config, dsn=dsn, max_size=self._max, min_size=1,
                                          policy=policy, env=self._env)
                 if self._migrate:
                     # A failed first open must not leak a pool: the engine closes the one
-                    # it opened before the migration error is re-raised.
-                    engine.migrate()
+                    # it opened before the migration error is re-raised. A tenant's
+                    # config is built above and never says `manual`, so a tenant's
+                    # database is migrated here whatever the owner's kb.toml says; the
+                    # owner's engine under `[database] migrate = "manual"` applies
+                    # nothing and is refused (`MigrationsPending`) on a stale schema.
+                    migrate_at_start(engine)
                 try:
                     kb = engine.kb
                 except BaseException:

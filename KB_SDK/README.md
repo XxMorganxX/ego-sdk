@@ -4,16 +4,17 @@ ego-OS as one package: distribution `ego-os`, import package `ego_os`, command `
 
 The package holds no engine code. The engine is `ego-os-core`, the MCP server is
 `ego-os-mcp`, the search strategies are `ego-os-retrieval` and the built-in connectors
-are `ego-os-connectors`; this package depends on all four, so a host installs one thing
-and gets them together. What it adds is the `kb` command and one place to import the
-engine's public names from.
+are `ego-os-connectors`; this package depends on the engine, the strategies and the
+connectors, and on the MCP server when it is installed with the `server` extra, so a
+host installs one thing and gets them together. What it adds is the `kb` command and one
+place to import the engine's public names from.
 
 This file is the reference for the command. To go from nothing to a running engine with an
 agent attached, follow the
 [quickstart for a host application](../docs/setup/sdk-quickstart.md): install, the
-database, `kb.toml`, a connector, `kb config check`, `kb serve`, pushing records,
-`kb mcp --attach`, and what the engine does with no model, with an embedder and with an
-LLM.
+database (with one command that starts it), `kb.toml`, a connector, `kb config check`, a
+first search, `kb serve`, pushing records, `kb mcp --attach`, and what the engine does
+with no model, with an embedder and with an LLM. It starts from an empty directory.
 
 ## Installing
 
@@ -21,79 +22,245 @@ No checkout is needed to run the engine. The default routing file, the enrichmen
 their prompts and schemas, and the migrations travel inside the packages, and each is
 found from any working directory.
 
-Install with uv. The four sibling packages are not on a package index: each package
-names the siblings it needs as paths beside it in the same repository, and uv is the
-installer that follows those.
+The five packages are not on a package index. There are two ways to install them: from
+the repository's git URL, with uv, or from wheels built from a checkout, with uv, pip or
+Poetry.
+
+**An install without extras is headless.** It holds the engine, the search strategies,
+the connectors and the `kb` command: it stores, ingests, enriches, embeds and searches
+from Python, and `kb config`, `kb sync` and the daemons that only read and write the
+database run in it. It holds no clustering package and nothing that listens on HTTP, and
+the engine itself requires no OpenTelemetry package (one can still arrive with another
+package: the Anthropic SDK from version 2 requires the OpenTelemetry API, and the engine
+allows that version). Three extras add those, written after the name; the two that
+commands need are `ego-os[graph,server]`:
+
+| Extra | What it adds | What needs it |
+|---|---|---|
+| `graph` | igraph and leidenalg, which cluster memories into concepts | the `consolidate` service of `kb serve`, `kb-consolidate` (a pass; `kb-consolidate --list` only reads the stored concepts and needs no extra), `kb-mcp-consolidated` |
+| `server` | FastAPI, Starlette and uvicorn; the MCP server (`ego-os-mcp`) and the `mcp` library | the `mcp` service of `kb serve`, `kb mcp`, `kb mcp --attach`, `kb-mcp`; the push receiver (`[ingest] receiver` enabled, in `kb serve` and `kb-mcp-ingestd`); `kb-dashboard-api`; `kb-agent-gateway` |
+| `telemetry` | the OpenTelemetry API (`opentelemetry-api`), for the spans and metrics under [Telemetry](#telemetry) | `[telemetry] enabled = true` in a config; no command needs it otherwise |
+
+Plain `kb serve` runs every service, so it needs both. A command whose extra is not
+installed does not start and does not leave the part out: it stops with exit status 1
+and one line on stderr that names the extra. Every module still imports without them.
+The MCP server is in `server` because the `mcp` library itself requires uvicorn and
+Starlette.
+
+**The push receiver is on by default where there is no `kb.toml`.** A `kb.toml` leaves
+the receiver off unless it says `[ingest] receiver` enabled. A start configured by the
+environment alone has it on unless `KB_INGEST_RECEIVER=0` (the engine's older default,
+unchanged). So in an install without extras, `kb-mcp-ingestd` and `kb serve --only ingest`
+with no `kb.toml` stop with the line for `server`, which names that variable; set
+`KB_INGEST_RECEIVER=0` to run the ingest daemon there without the receiver.
+
+The line names the requirement for the distribution the install holds: `ego-os[graph]`,
+`ego-os[server]` or `ego-os[telemetry]`, and `ego-os-core[graph]`, `ego-os-core[server]`
+or `ego-os-core[telemetry]` where the engine was installed without `ego-os`. A config
+that switches telemetry on where the OpenTelemetry API cannot be imported is refused the
+same way, by `kb config check` and by every daemon, command and server that opens an
+engine with it (one line on stderr and exit 1, no traceback). The
+check asks whether the API can be imported, not whether the extra was named: where another
+package has brought the API, such a config is accepted and works.
+
+**Licenses.** An install without extras holds no GPL-licensed package. `graph` brings
+two, igraph and leidenalg, so a host that cannot accept the GPL leaves it out; `server`
+brings only permissively licensed ones, and so does `telemetry` (the OpenTelemetry API,
+under Apache-2.0). The list of each extra's copyleft packages is
+under "License" in the [repository README](../README.md#license).
+
+Python 3.11 or newer is required, and the packages are tested on Python 3.11 to 3.14. CI
+runs the suites on 3.11 with every dependency a package names at the lowest version its
+declared bounds resolve to, on 3.12 and 3.13 at the versions the lock files record, and
+on 3.14 at the newest versions the bounds allow (`scripts/ci/python-compat.sh`, run from
+the repository root). The lowest version that resolves is the declared lower bound unless
+another requirement needs a newer release; the changelog names the bounds where it does.
+
+The versioning policy at the top of [`CHANGELOG.md`](../CHANGELOG.md) says how releases
+are numbered, what counts as a breaking change, and when a Python or dependency range
+moves; the notes for upgrading from the last release are in the same file.
 
 ### From a git URL
 
+Everything, for `kb serve`, an attached agent and the HTTP services:
+
 ```bash
-uv pip install "ego-os @ git+https://github.com/XxMorganxX/ego-sdk.git#subdirectory=KB_SDK"
+uv pip install "ego-os[graph,server] @ git+https://github.com/XxMorganxX/ego-sdk.git#subdirectory=KB_SDK"
 ```
 
 or, in a project managed by uv:
 
 ```bash
+uv add "ego-os[graph,server] @ git+https://github.com/XxMorganxX/ego-sdk.git#subdirectory=KB_SDK"
+```
+
+The headless engine, without extras:
+
+```bash
+uv pip install "ego-os @ git+https://github.com/XxMorganxX/ego-sdk.git#subdirectory=KB_SDK"
+```
+
+```bash
 uv add "ego-os @ git+https://github.com/XxMorganxX/ego-sdk.git#subdirectory=KB_SDK"
 ```
 
-`ego-os` is the only name to ask for. uv reads the repository once and takes
-`ego-os-core`, `ego-os-retrieval`, `ego-os-mcp` and `ego-os-connectors` from the same
-commit, so the five always match. To stay on one revision, name it before the `#`:
+`ego-os` is the only name to ask for, with or without extras. uv reads the repository
+once and takes `ego-os-core`, `ego-os-retrieval` and `ego-os-connectors`, and
+`ego-os-mcp` with the `server` extra, from the same commit, so they always match. To
+stay on one revision, name it before the `#`:
 `...ego-sdk.git@<tag or commit>#subdirectory=KB_SDK`. `uv add` records the commit in the
 project's lockfile either way.
 
-**Do not install from a git URL with pip.** pip does not read the paths that tie the
-packages together. It would look the four sibling names up on a package index instead,
+**Do not install from a git URL with pip.** Inside the repository each package names the
+siblings it needs as paths beside it, and uv is the installer that follows those. pip
+does not read them. It would look the four sibling names up on a package index instead,
 where they are not published, and a package that someone else published under one of
 those names would be installed in their place. For the same reason, never install a bare
-`ego-os-core` (or any sibling) by name: install `ego-os` from the repository, or from
-wheels as below.
+`ego-os-core` (or any sibling) by name, with or without an extra: install `ego-os` from
+the repository, or from wheels as below.
 
 ### From wheels
 
-Build one wheel per package from a checkout, into one directory:
+Build one wheel per package from a checkout, into a directory outside it. From the
+repository root:
 
 ```bash
-for package in KB_Core KB_Connectors KB_Retrieval KB_MCP KB_SDK; do
-    uv build --wheel --out-dir wheels "$package"
-done
+uv run --project KB_SDK --locked python KB_SDK/scripts/build_wheels.py --out-dir ../ego-os-wheels
 ```
 
-and install the five files together, on any machine:
+The five packages are released together at one version, and each wheel names the siblings
+it needs as `<name>==<version>`. The script refuses to build a tree where that does not
+hold, and checks the five wheels it made. They are one set, built together: install them
+from one build, on any machine, with the tool your project uses.
+
+Everything is the five files, with the extras written after the file name of `ego-os`:
 
 ```bash
-uv pip install wheels/*.whl
+uv pip install "../ego-os-wheels/ego_os-0.1.0-py3-none-any.whl[graph,server]" ../ego-os-wheels/ego_os_*.whl
 ```
 
-Given as files, the five satisfy each other, and only their third-party dependencies
-are fetched from the index. The wheels are pure Python, so one set serves every platform.
+```bash
+python -m pip install "../ego-os-wheels/ego_os-0.1.0-py3-none-any.whl[graph,server]" ../ego-os-wheels/ego_os_*.whl
+```
+
+```bash
+poetry add "../ego-os-wheels/ego_os-0.1.0-py3-none-any.whl[graph,server]" ../ego-os-wheels/ego_os_*.whl
+```
+
+The first argument is the wheel of `ego-os` by its full file name, with the extras, in
+quotes: unquoted, a shell reads the square brackets as a pattern. The second,
+`ego_os_*.whl`, matches the four sibling files and not that one.
+
+The headless engine is four files, each by its name, and no extra. `ego_os_mcp` is not
+one of them, so do not use `ego_os_*.whl` here: it would bring the MCP server and, with
+it, uvicorn and Starlette.
+
+```bash
+uv pip install \
+  ../ego-os-wheels/ego_os-0.1.0-py3-none-any.whl \
+  ../ego-os-wheels/ego_os_core-0.1.0-py3-none-any.whl \
+  ../ego-os-wheels/ego_os_retrieval-0.1.0-py3-none-any.whl \
+  ../ego-os-wheels/ego_os_connectors-0.1.0-py3-none-any.whl
+```
+
+`python -m pip install` and `poetry add` take the same four files in place of
+`uv pip install`.
+
+The files are named on the command line on purpose. Given as files, the installer takes
+the packages from those files and asks the package index only for their third-party
+dependencies. It also holds them to the pins they carry, so a wheel of another version
+among them is refused. The pins compare version numbers and nothing else: two sets built
+from different commits that carry the same version are not told apart, so keep the files
+of one build together. The wheels are pure Python, so one set serves every platform.
+
+**Name the files, never the packages.** Do not give the installer the directory as an
+extra place to find packages (pip's "find links" option and the like) while a package
+index is also in use, and do not ask for `ego-os` or a sibling by name, with an extra or
+without. The installer would then ask the index for all five names, where they are not
+published, and could install whatever someone else had published under one of them. To
+add an extra to an install that has none, run the recipe for everything again, from the
+same build.
 
 ### What an install holds
 
-The `kb` command, `kb-mcp`, and the engine's older commands (`kb-mcp-sync`,
-`kb-mcp-ingestd`, `kb-healthcheck`, `kb-backup` and the rest). Three things an install
-does not hold, because they belong to a checkout: the dashboard web UI, the local
-inference server, and the service scripts `kb-run` starts (outside a checkout `kb-run`
-says so and names `kb serve`).
+The `kb` command and the engine's older commands (`kb-mcp-sync`, `kb-mcp-ingestd`,
+`kb-healthcheck`, `kb-backup` and the rest). The commands that need an extra are in the
+table under [Installing](#installing). Each of them is installed either way and says in
+one line which extra it needs, except `kb-mcp`: the MCP server's own command comes with
+the `server` extra, as the package that holds it does, so an install without that extra
+has no such command at all. Three things an install does not hold,
+because they belong to a checkout: the dashboard web UI, the local inference server, and
+the service scripts `kb-run` starts (outside a checkout `kb-run` says so and names
+`kb serve`).
 
 ## The `kb` command
 
 ```text
 kb --version
+kb init [--config PATH] [--force] [--database-url-env NAME] [--llm {openai-compatible,anthropic,claude-code,none}] [--embed {openai-compatible,none}]
+kb init [--url URL] [--key-env NAME] [--llm-model MODEL] [--embed-model MODEL] [--embed-dimensions N]
 kb config check [PATH] [--config PATH]
 kb config show  [PATH] [--config PATH] [--json] [--prompts] [--prompt NAME]
 kb sync SOURCE [--config PATH] [--no-prune] [--dry-run]
+kb migrate [--config PATH] [--list]
+kb usage [--config PATH] [--days N] [--json]
 kb mcp [--config PATH]
 kb mcp --attach [--url URL] [--wait SECONDS] [--config PATH]
 kb serve [--config PATH] [--only A,B] [--except A,B]
 ```
 
+- **`kb init`** writes the config a new install starts from: a `kb.toml` in the working
+  directory (or at `--config PATH`) and, when a model is chosen, an `inference.toml`
+  beside it. Its two lines above are one command; the second holds the options of an
+  OpenAI-compatible endpoint. `--llm` says what runs the LLM passes and `--embed` what
+  embeds, and each is `none` when nothing is chosen, so `kb init` alone writes an
+  install that uses no model. The choices are listed in the order above: an
+  OpenAI-compatible endpoint first, because one address (`--url`) and one key
+  (`--key-env`) give both the passes (`--llm-model`) and search by meaning
+  (`--embed-model`); then the Anthropic API, whose key is always read from
+  `ANTHROPIC_API_KEY` and which does not embed; then `claude-code`, your own Claude
+  Code login, which needs the `claude` command on the machine and does not embed; then
+  `none`. A routing file names one OpenAI-compatible endpoint, so `--llm` and `--embed`
+  share it when both choose it.
+  `--llm claude-code` runs the LLM passes through the `claude` command you installed
+  and signed in. Your Claude Code login is for your own KB (your data, on a machine or
+  container you run, for your own agents); a product or service that serves other people
+  uses an API key (`--llm anthropic` or `--llm openai-compatible`). The command is asked
+  whether it is signed in (`claude auth status`). Signed in, by a login in the browser
+  or by a token in `CLAUDE_CODE_OAUTH_TOKEN`, the passes are switched on and one line
+  says which way. Not found or signed out, the same routing is written with
+  `[enrichment] llm_passes = false`, the two ways to sign in are printed (`claude auth
+  login`; or `claude setup-token` on a machine with a browser, then
+  `CLAUDE_CODE_OAUTH_TOKEN` in the environment of the user that runs `kb serve`), and
+  the exit status is 0. Once signed in, set `llm_passes = true` in the `kb.toml`, or
+  run the command again with `--force`, which writes both files anew and so drops the
+  tables added to the first. No token is asked for, and none is written or printed.
+  The `kb.toml` holds `[database]` (the variable `--database-url-env` names, or
+  `KB_DATABASE_URL`; `schema = "kb"`; `mode = "managed"`), `[embedding] enabled`,
+  `[enrichment] llm_passes` and, with a routing file, `[files] inference`. Sources and
+  an `[mcp]` table are yours to add. A key, a token and the database URL are only ever
+  named, by the variable that holds each: none is asked for, written or printed, an
+  option that takes a name takes nothing else, and the variables need not be set yet
+  (the command lists the ones that are not). At a terminal it asks for what no option
+  gave; without one it asks nothing, and a missing answer it needs is a usage error
+  that names the option. Both files are validated before either is put in place, and
+  the database is not connected to. Every vector column is 1024 wide:
+  `--embed-dimensions N` with another number is refused, and when the endpoint's key
+  variable is set (or it needs none) one text is embedded to verify the model, so an
+  endpoint that rejects the request or returns another width is refused too. If no
+  vector came back, the files are written and one line says the width was not
+  verified; `kb serve` verifies it at start in any case. Exit 0 when the files were
+  written; exit 1, with one `kb init: ...` line on stderr and nothing written, for a
+  file that already exists without `--force`, a width other than 1024 and an endpoint
+  that rejects the embed; exit 2 for a usage error.
 - **`kb config check`** validates the config and every enabled source, constructing and
   connecting to nothing. It prints `ok: <path>` and exits 0, or names the first setting
   that is wrong and exits 1. A file that passes is a file the engine opens.
-- **`kb config show`** prints every resolved value and where it came from (the file, a
-  variable, a default). A secret is shown as its reference, never as its value. `--json`
+- **`kb config show`** prints the resolved values and where each came from (the file, a
+  variable, a default). A secret is shown as its reference, never as its value. A
+  preference is printed once something sets it, `enrichment.llm_passes` when it is
+  `false` and `database.migrate` when it is `manual`: a `kb.toml` with no `database.migrate`
+  line is on `auto`. `--json`
   prints one object. `--prompts` also prints the size of each system prompt as it is
   sent and the prompt overlay files in use. `--prompt NAME` prints only the system prompt
   `NAME`, exactly as it is sent, and is not taken with `--json` or `--prompts`.
@@ -106,7 +273,33 @@ kb serve [--config PATH] [--only A,B] [--except A,B]
   `source not configured: 'ticket' (configured sources: tickets, orders)`. A database the engine refuses
   to start in (a role that reaches the host's tables, a missing extension it may not
   create) is reported as `kb serve` reports it: the problem and its fix on stderr, and
-  exit 1.
+  exit 1, as is a config that switches telemetry on where the OpenTelemetry API cannot be
+  imported (one line naming `ego-os[telemetry]`).
+- **`kb migrate`** applies the migrations the database lacks and prints each version it
+  applied, one per line, or `nothing to apply`. `--list` prints the versions the database
+  lacks, or `none pending`, and applies nothing; it exits 0 either way. The command
+  applies them whatever `[database] migrate` says: with `migrate = "manual"` it is the
+  only command that does (see [Migrations](#migrations) below). Exit 0 when it applied
+  or listed; exit 1, with one message on stderr under `kb migrate:`, for a database that
+  cannot be reached, one the engine must not install itself in, a migration that
+  failed, or a config that switches telemetry on where the OpenTelemetry API cannot be
+  imported; exit 2 for a usage error, which includes a config that cannot be read and a
+  database URL variable that is not set. No message shows the database URL.
+- **`kb usage`** prints the tokens the engine's model and embedding calls used, as each
+  provider reported them: one line per UTC day, provider, task and model of the last
+  `--days` days (7 unless given), then each provider's total for today against its daily
+  ceiling, then every provider pause in force with its reason. `--json` prints the same
+  as one JSON object. A call whose tokens the provider did not report is counted as
+  unknown and adds none. It only reads, and applies no migration. Exit 0 when it printed;
+  exit 1, with one message on stderr under `kb usage:`, for a database that cannot be
+  reached, one that has no `llm_usage` table yet (the message names the migration and
+  `kb migrate`), a schema that lacks a migration under `migrate = "manual"`, a
+  routing file that cannot be read, and a config that switches telemetry on where the
+  OpenTelemetry API cannot be imported; exit 2 for a usage error, which includes a config
+  that cannot be read, a database URL variable that is not set and a `--days` that is
+  not a whole number of one or more. No message shows the database URL. What is counted,
+  and how to set a ceiling, is under "LLM spend" in
+  [`docs/operations.md`](../docs/operations.md#llm-spend).
 - **`kb mcp`** runs the MCP server over stdio, for a client that starts the server as a
   subprocess. It is always the stdio server, whatever `[mcp] transport` says: that
   setting belongs to a listener, and a client that spawned this process is waiting on
@@ -119,22 +312,29 @@ kb serve [--config PATH] [--only A,B] [--except A,B]
   in the foreground until it is stopped. See [`kb serve`](#kb-serve) below.
 
 `--config` belongs to each subcommand: `kb sync tickets --config kb.toml`, not
-`kb --config kb.toml sync tickets`.
+`kb --config kb.toml sync tickets`. For `kb init` it names the file to write; for every
+other command, the file to read.
 
 ### Which database a command opens
 
-`kb sync`, `kb mcp` and `kb serve` open the database `[database] url` points at, and it
-is the same one for all three. With `url = { env = "ORCHARD_KB_DATABASE_URL" }` that variable
+`kb sync`, `kb migrate`, `kb usage`, `kb mcp` and `kb serve` open the database
+`[database] url` points at, and it is the same one for all five. With `url = { env = "ORCHARD_KB_DATABASE_URL" }` that variable
 is all any of them needs: `kb mcp` hands its value to the server as `KB_DATABASE_URL`,
-the only place the server looks, and `kb serve` hands it to every service it starts the
-same way. As for every engine process, a `KB_DATABASE_URL` that is already in the
-environment is used instead of the variable the file names.
+and `kb serve` hands it to every service it starts the same way. As for every engine
+process, a `KB_DATABASE_URL` that is already in the environment is used instead of the
+variable the file names.
 
-When the variable is not set, each command stops and names it: `kb sync` and `kb mcp`
-with a usage error, `kb serve` with a refusal (exit 1). None goes on to an address built
-from other variables. `kb-mcp`, run under its own name, still does: with no
-`KB_DATABASE_URL` it connects to `localhost` on `DB_HOST_PORT` as `KB_APP_USER`, and
-never reads `[database] url`.
+When the variable is not set, each command stops and names it: `kb sync`, `kb migrate`,
+`kb usage` and `kb mcp` with a usage error, `kb serve` with a refusal (exit 1). None goes on to an address built
+from other variables.
+
+The engine's own commands (`kb-mcp`, `kb-mcp-ingestd`, `kb-consolidate`,
+`kb-embed-backfill` and the rest), started by a process manager with `KB_CONFIG` naming
+the file, open that same database: each takes the URL from the variable `[database] url`
+names, and stops naming that variable when it is not set. Only an install with no
+`kb.toml`, or one whose `kb.toml` keeps the URL in `KB_DATABASE_URL`, has `kb-mcp` and
+the dashboard API fall back to `localhost` on `DB_HOST_PORT` as `KB_APP_USER` when that
+variable is missing.
 
 ### Which config a command reads
 
@@ -151,6 +351,10 @@ Step 3 is the `kb` command's alone. The older commands (`kb-mcp`, `kb-mcp-sync`,
 that happens to lie in a directory never changes an install that did not ask for it. A
 tenant process (`KB_TENANT` naming anyone but the owner) never reads a `kb.toml`, and
 `kb` does not look for one there either.
+
+`kb init` reads no config. Its `--config` names the file it writes, `kb.toml` in the
+working directory when the option is left out, and when `KB_CONFIG` names another file
+it says that the other commands will read that one.
 
 ## `kb serve`
 
@@ -174,7 +378,8 @@ that runs `kb`, with its output prefixed by its name:
 The dashboard API and the local inference server are not among them. A host whose routing
 uses a local inference server runs that server itself and names it in `KB_INFERENCE_URL`.
 
-With `[enrichment] llm_passes = false` in the config, `reanalyze`, `resolve` and
+With `[enrichment] llm_passes = false` in the config, or the key left out of a `kb.toml`,
+`reanalyze`, `resolve` and
 `consolidate` do not run, because they only make model calls: plain `kb serve` starts
 `ingest` and `mcp`, `--except` may still name the three, and `--only` naming one of them
 is refused in one line with exit status 1.
@@ -190,33 +395,63 @@ are not passed on to it, and `[mcp] transport` is not consulted.
 failing and restarting for ever, and stops at the first problem with one line on stderr
 and exit status 1:
 
-1. the config and every enabled source, as `kb config check` judges them;
-2. the variable the config reads the database URL from is set;
-3. the receiver's key (`KB_INGEST_SECRET`, or the variable `[ingest] receiver` names) is
+1. the optional packages the selection needs are installed: the `graph` extra when
+   `consolidate` runs, the `server` extra when `mcp` runs or when `ingest` runs with the
+   receiver enabled (see [Installing](#installing)). A service is never left out because
+   its packages are missing; the line names the extra and how to run without the service;
+2. the config and every enabled source, as `kb config check` judges them;
+3. the variable the config reads the database URL from is set;
+4. the receiver's key (`KB_INGEST_SECRET`, or the variable `[ingest] receiver` names) is
    set and not guessable, when `ingest` runs and the receiver is enabled;
-4. `[mcp] host` is one of the three names above, when `mcp` runs;
-5. nothing already listens on the listener's port or the receiver's;
-6. the inference routing file validates, and the key variable of a remote embedder is
-   set;
-7. the policy file loads, and so does what a selected service reads from the enrichment
+5. `[mcp] host` is one of the three names above, when `mcp` runs;
+6. nothing already listens on the listener's port or the receiver's;
+7. the inference routing file validates, and the key variable of its OpenAI-compatible
+   endpoint is set, when, with embedding on, the embedder is that endpoint or, with the
+   LLM passes on, a completion task routes to it. Off means nothing is asked for;
+8. the policy file loads, and so does what a selected service reads from the enrichment
    file and the prompt directory as it starts: the passes (`ingest`, `reanalyze`), the
    meaning judge's prompt (`ingest`, unless `KB_INSTANCE_MEANING_GATE=off`) and the
    concept and area labellers' prompts (`consolidate`). A prompt or schema that is not
    beside the enrichment file in use is read from the ones shipped with the package, so
    an enrichment file of your own needs none beside it. With the LLM passes off, `ingest`
    reads neither its passes nor the meaning judge's prompt, and neither is checked;
-8. the config's `[preferences]`, when any is set: each must have a place to render in the
+9. the config's `[preferences]`, when any is set: each must have a place to render in the
    prompts the install sends (see
    [`docs/setup/recipes/preferences.md`](../docs/setup/recipes/preferences.md)).
 
 Then it opens the database and applies the pending migrations itself, once. A database
 that does not answer, or one the engine must not install itself in, is a refusal as well.
-No message shows the database URL.
+With `[database] migrate = "manual"` it applies nothing: a schema that lacks a migration
+is a refusal that names the missing versions and `kb migrate`, and no service is started
+(see [Migrations](#migrations)). No message shows the database URL.
 
 **A warning, not a refusal:** an inference provider that the routing sends a task to and
-that does not answer (the local inference server, a remote embedder) is reported on
-stderr as `kb serve: warning: ...`, with the tasks that will fail until it does. The
-services start anyway. The question asked of a provider carries no text.
+that does not answer (the local inference server, an OpenAI-compatible endpoint) is
+reported on stderr as `kb serve: warning: ...`, with the tasks that will fail until it
+does. The services start anyway. The question asked of a provider carries no text. With
+the LLM passes off the completion tasks are not in use: a provider that only they route
+to is not asked, and no warning names them. With embedding off the same holds for
+`embed`: the install has no embedder, and nothing is said about the local inference
+server the shipped routing names for it.
+
+The `claude` command-line tool is warned about in the same way. With the LLM passes on
+and a completion task routed to `claude-cli`, `kb serve` asks the command whether it is
+signed in (`claude auth status`, which sends nothing to a model) and prints one line
+when it is not found, its sign-in cannot be read, or it is signed out:
+
+```text
+kb serve: warning: the claude-cli inference provider is not ready (claude is signed out); tasks that need it: classify_memory, concept_label, ...; they fail until it is; sign in with claude auth login, or set CLAUDE_CODE_OAUTH_TOKEN from claude setup-token
+```
+
+When the command is signed in and gives an end of its sign-in within seven days, the
+passes run, and the line says that instead of "not ready":
+
+```text
+kb serve: warning: the claude-cli inference provider is signed in, with an end in sight (its sign-in ends in 3.0 days (2027-01-12)); tasks that run through it: classify_memory, concept_label, ...; they run until the sign-in ends; sign in again before then with claude auth login, or set CLAUDE_CODE_OAUTH_TOKEN from claude setup-token
+```
+
+The services start anyway, and signing in needs no restart. Neither line holds a token
+or an address. With the LLM passes off the command is never run.
 
 **While it runs.** A service that fails is restarted, after a delay that doubles up to
 thirty seconds, and so is one that could not be started at all (`[kb-serve] cannot start
@@ -310,6 +545,10 @@ unauthenticated listener on this machine and not to an authenticated one.
 
 ## A config
 
+`kb init --database-url-env ORCHARD_KB_DATABASE_URL` writes the `[database]`,
+`[enrichment]` and `[embedding]` tables of this file; the `[[source]]` and `[mcp]` tables
+are added by hand.
+
 ```toml
 [database]
 url    = { env = "ORCHARD_KB_DATABASE_URL" }
@@ -345,12 +584,42 @@ This is the config of the [quickstart](../docs/setup/sdk-quickstart.md#3-kbtoml)
 also has the connector it names, a push source with the body a pushed record is sent in,
 and the changes that turn on search by meaning and the entity and concept layers ([Three
 levels](../docs/setup/sdk-quickstart.md#three-levels)). With `enrich = false` on every
-source, as here, `kb serve --only ingest,mcp` runs everything the install uses, and the
-warning that the local inference provider does not answer for `embed` is expected. The two
+source, as here, `kb serve --only ingest,mcp` runs everything the install uses. The two
 tables `[enrichment] llm_passes = false` and `[embedding] enabled = false` keep a note an
 agent writes (`add_memory`) away from any model too: such a note is queued for enrichment
 by the write itself, whatever the sources say, and with both off the engine settles it
 without sending it anywhere.
+
+## Migrations
+
+The engine's tables are built and changed by migrations: SQL files that ship inside the
+package, applied in order, each recorded by name in the engine's `schema_migrations`
+table. They only go forward. There is no down migration, and going back to an earlier
+version means restoring a backup taken before the upgrade.
+
+By default every command that starts the engine applies whatever is pending as it
+starts, so an upgrade needs no step of its own. A team that runs its own migration
+process turns that off:
+
+```toml
+[database]
+migrate = "manual"
+```
+
+Then no command applies a migration except `kb migrate`. `kb serve`, `kb sync`, `kb mcp`
+and each service refuse to start on a schema that lacks one, with one line that names
+what is missing:
+
+```text
+kb serve: [database] migrate is "manual" and the engine's tables in schema "kb" lack 2 migrations: 0098_example_one, 0099_example_two; nothing was applied; run kb migrate
+```
+
+`kb migrate --list` shows what an upgrade would apply, and `kb migrate` applies it. The
+operator guide has the whole policy: which commands refuse, which keep working so that a
+backup can be taken first, and what an engine older than its database does
+([Migrations](../docs/operations.md#migrations)). A host that opens the engine in Python
+is not affected by the setting: `Engine.open` never migrates, and `engine.migrate()`
+applies the pending migrations whenever the host calls it.
 
 ## Building a config in Python
 
@@ -361,25 +630,270 @@ from ego_os import Database, Engine, EngineConfig, Secret, Source
 
 config = EngineConfig(
     database=Database(url=Secret.env("ORCHARD_KB_DATABASE_URL"), schema="kb"),
-    sources=[
+    source=(
         Source(name="tickets", connector="my_app.kb:Tickets", enrich=False,
                options={"project": "orchard"}),
-    ],
+    ),
 )
 
-engine = Engine.open(config)
-try:
+with Engine.open(config) as engine:
     engine.migrate()
-    result = engine.sync("tickets")
-    print(result.upserted)
-finally:
-    engine.close()
+    engine.sync("tickets")
 ```
 
-The names `ego_os` exports are `Engine`, `EngineConfig`, `Database`, `Source`, `Ingest`,
-`Receiver`, `Mcp`, `Embedding`, `Files`, `Secret`, `ConfigError`, `LoadedConfig` and
-`load_config`. Each is the engine's own object (`ego_os.Engine is kb_core.engine.Engine`),
-loaded the first time it is asked for, so `import ego_os` alone loads no database driver.
+The engine is closed when the `with` block ends. `engine.sync` returns a result whose
+fields are not public yet (see [Not public yet](#not-public-yet)); `kb sync` prints the
+same pull as one summary line.
+
+Every name `ego_os` exports is listed under
+[Public API and stability](#public-api-and-stability). Each is the engine's own object
+(`ego_os.Engine is kb_core.engine.Engine`), loaded the first time it is asked for, so
+`import ego_os` alone loads no database driver.
+
+Every package ships a `py.typed` marker, so a host's type checker reads the engine's own
+annotations from the installed wheels. [`examples/typed_host/host.py`](examples/typed_host/host.py)
+is a host written for `mypy --strict`, and the example above is kept beside it as
+[`examples/typed_host/first_sync.py`](examples/typed_host/first_sync.py). CI checks both
+against the built wheels with `scripts/ci/typecheck.sh`, run from the repository root. A
+checker accepts the source list as the keyword `source=` with a tuple, and a `timedelta`
+for a duration such as `every`, and both files are written that way. The other spellings,
+`sources=[...]` and a duration written as a string such as `every="5m"`, work when the
+code runs and are rejected by a checker today.
+
+Beside them is an example that runs: [`examples/orchard_desk`](examples/orchard_desk/README.md),
+a small host that opens the engine on a `kb.toml` written by `kb init`, pulls a connector
+of its own and searches what it stored, with no model. It is in the repository and in no
+wheel. CI follows its README against a new database, in the environment the suite runs in
+and in one built from the wheels.
+
+## Telemetry
+
+The engine can report OpenTelemetry spans and metrics for its four units of work: a sync,
+an enrichment pass, a search and an MCP tool call. It is off unless a config says
+
+```toml
+[telemetry]
+enabled = true
+```
+
+and that needs the `telemetry` extra (`ego-os[telemetry]`). No environment variable
+switches it on, so an install with no `kb.toml` never reports anything. Off, the engine
+imports no OpenTelemetry module, and each unit of work costs one check. (A provider SDK
+may import one of its own: `anthropic` 2.x does, as soon as a client for it is built.)
+
+The setting is for the whole process. `Engine.open` on a config that enables it switches
+telemetry on, and nothing switches it off again: a host that opens one engine with it and
+another without gets spans and metrics from both.
+
+On, the engine reports to the tracer and meter providers the process set up: the global
+ones (`opentelemetry.trace.set_tracer_provider` and
+`opentelemetry.metrics.set_meter_provider`), which a host sets up with the SDK and the
+exporters of its choice. The engine never sets a provider and never creates an exporter.
+The `telemetry` extra installs the API alone, so where nothing set up the SDK nothing is
+recorded. The shipped commands configure no export either: a host that wants the spans of
+`kb sync` or `kb serve` sets up its providers in that process, as a host's own start-up
+code or the `opentelemetry-instrument` launcher does.
+
+A span that ends in an exception has the status ERROR, with no description, and the
+exception's class name as `error.type`. No exception event is recorded.
+
+**Spans:**
+
+<!-- telemetry-spans:start -->
+| Span | Attributes |
+|---|---|
+| `kb.ingest.sync` | `kb.ingest.mode` |
+| `kb.enrichment.batch` | |
+| `kb.enrichment.note` | `kb.outcome` |
+| `kb.retrieval.search` | `kb.retrieval.strategy`, `kb.retrieval.result_count` |
+| `kb.mcp.call` | `kb.mcp.tool`, `kb.outcome` |
+<!-- telemetry-spans:end -->
+
+A note's span is a child of its pass's, and a search a tool runs is a child of the tool's
+call.
+
+**Metrics:**
+
+<!-- telemetry-metrics:start -->
+| Metric | Instrument | Unit | Attributes |
+|---|---|---|---|
+| `kb.ingest.records` | `counter` | `{record}` | `kb.ingest.mode`, `kb.ingest.result` |
+| `kb.ingest.duration` | `histogram` | `s` | `kb.ingest.mode`, `kb.outcome` |
+| `kb.enrichment.notes` | `counter` | `{note}` | `kb.outcome` |
+| `kb.enrichment.duration` | `histogram` | `s` | `kb.outcome` |
+| `kb.retrieval.duration` | `histogram` | `s` | `kb.retrieval.strategy`, `kb.outcome` |
+| `kb.mcp.call.duration` | `histogram` | `s` | `kb.mcp.tool`, `kb.outcome` |
+| `kb.llm.tokens` | `counter` | `{token}` | `kb.provider`, `kb.task`, `kb.token.type` |
+| `kb.llm.calls` | `counter` | `{call}` | `kb.provider`, `kb.task`, `kb.usage` |
+<!-- telemetry-metrics:end -->
+
+`kb.ingest.records` adds a sync's counts: the records that reached the store
+(`upserted`), those of them that changed a stored note (`changed`), the errors the sync
+reported (`failed`) and the notes it removed (`deleted`). A dry run adds none.
+`kb.llm.calls` and `kb.llm.tokens` count every reply a client reports, with the numbers
+the table `kb usage` reads: a reply whose provider reported no tokens is one call with
+`kb.usage` `unknown` and adds no tokens. The metrics also count a client that has no
+database to record to (one built outside a router, for instance); such a reply is a
+metric point and no row of the table.
+
+**Attributes**, each with every value it may take:
+
+<!-- telemetry-attributes:start -->
+| Attribute | Values |
+|---|---|
+| `kb.ingest.mode` | `pull`, `push` |
+| `kb.ingest.result` | `upserted`, `changed`, `failed`, `deleted` |
+| `kb.outcome` | `ok`, `error`, `refused`, `done`, `failed`, `deferred`, `handed_back`, `bad_reply` |
+| `kb.retrieval.strategy` | `engine`, `hybrid`, `cluster-crawl` |
+| `kb.retrieval.result_count` | an integer, zero or more |
+| `kb.mcp.tool` | the name of a tool the MCP server registered |
+| `kb.provider` | `agent`, `anthropic`, `claude-cli`, `local`, `openai-compatible`, `other` |
+| `kb.task` | `classify_memory`, `concept_label`, `curate_parse`, `describe_entity`, `discover_classes`, `doc_kind`, `embed`, `entity_gate`, `extract_entities`, `meaning_gate`, `merge_judge`, `other` |
+| `kb.token.type` | `input`, `output`, `cache_read`, `cache_write` |
+| `kb.usage` | `reported`, `unknown` |
+| `error.type` | the class name of an exception |
+<!-- telemetry-attributes:end -->
+
+`kb.outcome` is `ok` or `error` for a sync and a search; `done`, `failed`, `deferred`
+(its provider was down), `handed_back` (the pass stopped before it) or `bad_reply` for a
+note, and `error` when settling it failed; `ok`, `error` or `refused` (the tool is
+disabled, or the caller's write budget is spent) for a tool call. `kb.retrieval.strategy`
+is `engine` for a search through the engine and otherwise the name the strategy is
+registered under. `kb.task` is the routing task a model call was made for, and `other`
+for a pass a host named itself.
+
+**What never goes into one.** No attribute holds note text, a query, a prompt, a reply, a
+secret, a database address, a path, a source name, a tenant, a pass name from an
+enrichment file or an exception's message. An attribute that is not in the table is
+dropped, and a value outside its attribute's values is replaced by `other`; the engine
+says so once, at WARNING, under the logger `kb_core.telemetry`. A failure inside
+OpenTelemetry never breaks or changes the call it observes: it is said once, at WARNING,
+and the call goes on.
+
+## Public API and stability
+
+This section says what a host can build on, and what it cannot build on yet.
+
+Whatever is listed as public here changes only together with an entry in
+[`CHANGELOG.md`](../CHANGELOG.md), under "Public API and stability" in its "Unreleased"
+section, made in the same change. That entry names what changed. A test
+(`tests/test_public_surface.py`) holds the lists below, the code and the changelog to
+each other, so none of the three moves alone. It covers the exported names with their
+signatures and config fields, the members of `Engine`, the subcommands, arguments and
+options of `kb`, the names of the MCP tools, and the two logging variables with the
+values they take. It does not cover the exit statuses of
+`kb`: the tests of each command assert those, and a change to one is written into the
+changelog by hand. The versioning policy at the top of
+[`CHANGELOG.md`](../CHANGELOG.md) says which changes to what is public are breaking, and
+what a breaking change does to the version number.
+
+### Public
+
+**The names `ego_os` exports**, and `ego_os.__version__`:
+
+<!-- public-names:start -->
+`Engine`, `EngineConfig`, `Database`, `Source`, `Ingest`, `Receiver`, `Mcp`, `Embedding`,
+`Enrichment`, `Telemetry`, `Files`, `Preferences`, `EntityPreferences`, `CategoryPreference`,
+`ExampleNames`, `DescriptionPreferences`, `ConceptPreferences`, `DocumentPreferences`,
+`Secret`, `ConfigError`, `LoadedConfig`, `load_config`, `JsonFormatter`
+<!-- public-names:end -->
+
+`EngineConfig` and the models it is built from are the schema of `kb.toml`: each table,
+each key, its type, its default and whether it is required. The file's schema is
+therefore public through them. A key that is renamed or removed, takes another type, gets
+another default or becomes required is a change to the public API, whether the config is
+written in a file or built in Python. For `Secret`, `ConfigError`, `LoadedConfig` and
+`load_config`, what is public is how each is called and the names of its members.
+`JsonFormatter` is a `logging.Formatter` that takes no argument; what is public is that,
+and the keys of the line it writes, which
+[the logging recipe](../docs/setup/recipes/logging.md) lists.
+
+**Of `Engine`, the members the guides use:**
+
+<!-- engine-members:start -->
+`open`, `migrate`, `sync`, `push`, `close`, `__enter__`, `__exit__`
+<!-- engine-members:end -->
+
+That is `Engine.open` and the four methods as they are called, and an engine used as a
+context manager (`with Engine.open(config) as engine:`), which closes it on the way out.
+
+**The `kb` command:** the subcommands, arguments and options of the synopsis under
+[The `kb` command](#the-kb-command), and the exit statuses 0, 1 and 2 with the meanings
+the tables and the command list in this file give them.
+
+**The extras of `ego-os`**, as the names a host writes in its requirement:
+
+<!-- extras:start -->
+`graph`, `server`, `telemetry`
+<!-- extras:end -->
+
+What each adds is in the table under [Installing](#installing). A command that needs an
+extra the install does not hold exits with status 1 and one line on stderr that names
+the extra and the requirement to install (`ego-os[graph]`, `ego-os[server]`; where the
+engine was installed without `ego-os`, the engine's own, `ego-os-core[graph]`). It never
+runs without the part, and the line never holds a traceback. Which third-party packages
+an extra brings, and at which versions, is not public.
+
+**The roots of the engine's loggers.** The engine never prints: what it has to say is a
+log record under a logger named after the module that made it, so each package is one
+root a host gives a handler and a level: `kb_core`, `kb_retrieval`, `kb_connectors`,
+`kb_mcp`, `ego_os` and `dashboard`. The six roots are public. Importing the engine
+installs no handler on them and sets no level.
+
+**The logging variables** every installed command reads, with the values each takes:
+
+<!-- environment:start -->
+- `KB_LOG_FORMAT`: `text` or `json`. Unset, it is `text`.
+- `KB_LOG_LEVEL`: `DEBUG`, `INFO`, `WARNING`, `ERROR` or `CRITICAL`.
+<!-- environment:end -->
+
+`KB_LOG_LEVEL` also takes a comma-separated list of pairs, a logger under one of the six
+roots and a level (`kb_core.policy=INFO`), with or without one level for everything. With
+neither variable set a command writes the lines it always wrote, on the stream it always
+wrote them on. [The logging recipe](../docs/setup/recipes/logging.md) says what each
+setting changes.
+
+**The names of the MCP tools** the server registers:
+
+<!-- mcp-tools:start -->
+`add_memory`, `search_memories`, `search_graph`, `get_memory`, `list_memories`,
+`move_memory`, `update_memory`, `delete_memory`, `sync_source`, `set_importance`, `expand`,
+`list_concepts`, `concept`, `find_entity`, `get_entity`, `entity_activity`,
+`list_doc_kinds`, `list_merge_suggestions`, `approve_merge`, `reject_merge`,
+`search_skills`, `get_skill`, `get_skill_file`, `upsert_skill`, `delete_skill`,
+`search_agents`, `get_agent`, `upsert_agent`, `delete_agent`, `review_skill`,
+`review_agent`, `list_pending_reviews`
+<!-- mcp-tools:end -->
+
+### Not public yet
+
+Everything below is present and works, and may change in a 0.x release.
+
+- **`engine.kb` and `KnowledgeBase`.** Reading and writing memories from Python goes
+  through `engine.kb` today, and nothing about that object is promised. A facade for
+  adding, getting, searching, updating and deleting memories is planned, and it will
+  replace reaching into `engine.kb`.
+- **Every other member of `Engine`**, such as `config`, `pool`, `policy`, `sources` and
+  `embedder`. A change to one of them is still named in the changelog.
+- **Everything importable from `kb_core`, `kb_mcp`, `kb_retrieval` and `kb_connectors`
+  that `ego_os` does not export**, until this section names it. That includes the types
+  a public signature returns or accepts: the result of `engine.sync` with its fields,
+  such as `upserted`, and the pool and the policy `Engine.open` accepts. It
+  also includes the helpers the guides show a host importing from `kb_core`: `Record`
+  and `sanitize_slug` for a connector, `signed_headers` for a pushed request.
+- **The parameters and the result shapes of the MCP tools.** Only the tool names above
+  are public.
+- **What `kb usage` prints and what it reads.** The subcommand, its options and its exit
+  statuses are public, as the synopsis says. Its lines, the keys of its `--json` object
+  and the `llm_usage` table it reads are not, and neither are the two keys of the
+  routing file that count and cap tokens, `count_tokens` and `daily_tokens`: the routing
+  file is not part of the `kb.toml` schema.
+- **The names of telemetry's spans, metrics, units and attributes**, listed under
+  [Telemetry](#telemetry). A test holds that list to the code, and a change to it is
+  named in the changelog; it is not yet part of the promise above.
+- **The names of the loggers below the six roots, the level a given line is logged at
+  and the text of a message.** A logger is named after its module
+  (`kb_core.ingest.daemon`), and a module that moves takes its logger with it.
 
 ## Tests
 
@@ -391,13 +905,31 @@ are skipped, not failed.
 
 ```bash
 KB_TEST_DATABASE_URL=<a disposable test database, as a role that may create databases and the vector extension> uv run pytest
-uv run pytest -m "not install"     # leave out the tests that build wheels and virtualenvs
+KB_TEST_DATABASE_URL=<the same address> uv run pytest -m "not install"     # leave out the tests that build wheels and virtualenvs
 ```
 
-The tests marked `install` build a wheel of each of the five packages, install them into
-a new virtual environment, install `ego-os` into a second one from a git repository made
-of the files being tested, and `uv add` it to a project of their own from the same
-repository. They need `uv` and `git` on the path. The third-party dependencies come from
+Both commands set `KB_TEST_DATABASE_URL`. A run without it does not refuse: the suite
+falls back to a built-in address (`TEST_DATABASE_URL` in `tests/conftest.py`). That
+address is the test database which `docker compose up -d` in `KB_Core/` creates, on port
+5433 of `localhost`, as the role `kb_test` with its default password, and
+[the operator guide](../docs/operations.md#tests-and-ci) gives
+`uv run pytest -m "not install"` with no variable for that setup and for no other. The
+suite does not check which server answers at that address: it creates and drops its
+scratch databases there, whichever tests the run selects. The tests that are not marked
+`install` make scratch databases, and one that is marked does too: it runs the end-to-end
+scenario with the installed `kb`. So set the variable on any other server, and wherever
+that container's test password or port was changed. With the role `kb_test` the tests
+that need a database skip, because it may create a database and not the `vector`
+extension.
+
+The tests marked `install` build a wheel of each of the five packages and install them
+into a new virtual environment with uv. A second environment is made with the
+interpreter's own `venv`, and its bundled pip installs the five wheel files with the
+command this file gives, pointed at a package index that is a stub of the test's own: the
+stub answers every request with 404 and records it, and the test fails if pip asked it
+for anything. The tests also install `ego-os` into another environment from a git
+repository made of the files being tested, and `uv add` it to a project of their own from
+the same repository. They need `uv` and `git` on the path. The third-party dependencies come from
 the package index or from uv's cache, at the versions `uv.lock` names (they are passed
 to uv as constraints), so a pyproject edited without re-locking fails these tests too.
 uv's cache is the one of whoever runs the suite, and each run leaves in it a copy of the

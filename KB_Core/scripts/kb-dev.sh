@@ -125,8 +125,11 @@ tplist() { echo "$AGENT_DIR/$(tlabel "$1" "$2").plist"; }
 # also lists disabled tenants: stop/uninstall/status/restart use it, so a tenant disabled
 # after install still has its daemons stopped; install/start launch enabled tenants only.
 tenant_slugs() {
-  [[ -f "${KB_TENANTS_CONFIG:-tenants.toml}" && -x .venv/bin/python ]] || return 0
-  .venv/bin/python - "${1:-}" <<'PY'
+  # The engine's interpreter: KB_VENV's when .env names an installed engine (see kb-svc.sh).
+  # A relative KB_VENV resolves against KB_Core, which is the working directory here.
+  local py="${KB_VENV:-.venv}/bin/python"
+  [[ -f "${KB_TENANTS_CONFIG:-tenants.toml}" && -x "$py" ]] || return 0
+  "$py" - "${1:-}" <<'PY'
 import sys
 from kb_core.tenants import load_registry
 include_disabled = len(sys.argv) > 1 and sys.argv[1] == "all"

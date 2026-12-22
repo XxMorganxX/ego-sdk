@@ -23,7 +23,7 @@ import pytest
 import kb_core.preferences as engine_preferences
 from kb_core import engine as engine_module
 from kb_core.analysis import daemon as analysis_daemon
-from kb_core.config import Database, EngineConfig, Preferences, Secret
+from kb_core.config import Database, EngineConfig, Enrichment, Preferences, Secret
 from kb_core.ingest import daemon as ingest_daemon
 from kb_core.ingest.llm import load_passes
 from kb_core.policy import DEFAULT_CATEGORIES, Policy, Taxonomy
@@ -63,9 +63,18 @@ def _clean_environment(monkeypatch, tmp_path):
     engine_module._REPORTED.clear()
 
 
+# The hosts of these tests run the LLM passes, and a `kb.toml` has to say so: left out,
+# the passes are off, and a preference then has nowhere to render.
+_PASSES_ON = "[enrichment]\nllm_passes = true\n"
+
+
 def _kb_toml(tmp_path, body: str, files: str = ""):
+    """A `kb.toml` with the LLM passes on, unless `body` has an `[enrichment]` table of
+    its own."""
     path = tmp_path / "kb.toml"
-    path.write_text('[database]\nschema = "public"\n' + files + body, encoding="utf-8")
+    switch = "" if "[enrichment]" in body else _PASSES_ON
+    path.write_text('[database]\nschema = "public"\n' + files + switch + body,
+                    encoding="utf-8")
     return path
 
 
@@ -447,27 +456,33 @@ def test_valid_preferences_beside_an_overlay_of_another_partial_start(tmp_path, 
 
 # ---- what is printed -------------------------------------------------------------------
 
-def test_the_start_up_line_is_printed_once_with_the_file_and_the_count(tmp_path, pool, capsys):
+def test_the_start_up_line_is_printed_once_with_the_file_and_the_count(
+        tmp_path, pool, caplog, engine_log):
     path = _kb_toml(tmp_path, EXAMPLE_PREFERENCES_TOML)
     env = {"KB_DATABASE_URL": TEST_DATABASE_URL, "KB_CONFIG": str(path)}
     for _ in range(2):
         Engine.open(pool=pool, env=env).kb
-    lines = [line for line in capsys.readouterr().err.splitlines() if "preferences set" in line]
-    assert len(lines) == 1
-    assert lines[0].startswith(
+    [(level, line)] = [(level, message) for level, message in engine_log("kb_core.engine")
+                       if "preferences set" in message]
+    assert level == "INFO"
+    assert line.startswith(
         f"[kb] config: 10 preferences set in {path.resolve()}: domain, entities.categories, ")
 
+    caplog.clear()
     _plain_engine(pool).kb
     _open(tmp_path, pool, "").kb
-    assert "preferences set" not in capsys.readouterr().err
+    assert not any("preferences set" in record.getMessage() for record in caplog.records)
 
 
-def test_a_config_built_in_python_reaches_only_its_own_engine(pool, capsys):
+def test_a_config_built_in_python_reaches_only_its_own_engine(pool, engine_log):
+    # The passes are stated on: a config built in code has them off unless it says so,
+    # and a preference then has no prompt to render in.
     config = EngineConfig(database=Database(schema="public"),
+                          enrichment=Enrichment(llm_passes=True),
                           preferences=Preferences(domain="Orchard notes."))
     engine = Engine.open(config, pool=pool, env={"KB_DATABASE_URL": TEST_DATABASE_URL})
     assert engine.kb.preferences.domain == "Orchard notes."
-    assert "[kb] config: 1 preference set in code: domain" in capsys.readouterr().err.splitlines()
+    assert ("INFO", "[kb] config: 1 preference set in code: domain") in engine_log("kb_core.engine")
 
     beside = _plain_engine(pool)
     assert beside.kb.preferences == Preferences()

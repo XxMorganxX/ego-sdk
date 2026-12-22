@@ -16,6 +16,8 @@ import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Protocol, runtime_checkable
 
+from kb_core import llm_usage
+
 # Where KB_Inference actually listens: scripts/kb-svc.sh runs it on KB_INFERENCE_PORT
 # (default 8001) and the dashboard API on KB_DASHBOARD_PORT (default 8000). This
 # default used to be 8000, so any process started without KB_INFERENCE_URL POSTed at
@@ -109,9 +111,12 @@ def build_inference_client(env, *, provider: "str | None" = None,
     KB_CLAUDE_CLI_MODEL) are retired as routing settings and serve only direct callers such
     as tests.
     Embeddings are unaffected: embedding clients are built by
-    `kb_core.inference_routing.build_embedding_client`, never here, and the embedding-only
-    provider `openai-compatible` is refused with an InferenceError instead of falling
-    through to the local server.
+    `kb_core.inference_routing.build_embedding_client`, never here. The provider
+    `openai-compatible` is not built here either, for completions or for embeddings: its
+    address and key live in the routing file's `[provider.openai-compatible]` block, which
+    this function is not handed. `InferenceRouter` builds a routed completion for it with
+    `kb_core.inference_routing.build_completion_client`; asked for it here, this raises an
+    InferenceError instead of falling through to the local server.
 
     `provider` and `model` take precedence over the environment. They let one process route a
     specific pass to a different backend without mutating process-global configuration.
@@ -168,10 +173,13 @@ def build_inference_client(env, *, provider: "str | None" = None,
     if provider in ("claude-cli", "claude-p"):
         from kb_core.ingest.claude_cli_client import (DEFAULT_CLI_MODEL,
                                                       DEFAULT_CLI_TIMEOUT,
-                                                      ClaudeCliInferenceClient)
+                                                      ClaudeCliInferenceClient,
+                                                      cli_binary_name)
         return ClaudeCliInferenceClient(
             model=model or env.get("KB_CLAUDE_CLI_MODEL") or DEFAULT_CLI_MODEL,
-            binary=env.get("KB_CLAUDE_CLI_BIN", "claude"),
+            # The sign-in reader's rule (an empty variable is the default name), so the
+            # command `kb serve` and `kb init` asked about is the one run here.
+            binary=cli_binary_name(env),
             # `or DEFAULT`, not `.get(key, DEFAULT)` -- the same ${VAR:-} trap the model
             # line above documents. env.get returns '' when a launcher forwarded an unset
             # var, and float('') raised ValueError at construction.
@@ -183,11 +191,13 @@ def build_inference_client(env, *, provider: "str | None" = None,
     if provider == "openai-compatible":
         # Named explicitly, before the fall-through below: an unrecognised name becomes the
         # local client, and for this one that would send a completion to the local server
-        # under the name of a provider that can only embed.
+        # under the name of a remote provider.
         raise InferenceError(
-            "provider 'openai-compatible' is an embedding provider and has no completion "
-            "client: route only [task.embed] to it (embedding clients are built by "
-            "kb_core.inference_routing.build_embedding_client)")
+            "provider 'openai-compatible' is not built from a name: its address and key "
+            "are in the routing file's [provider.openai-compatible] block. A routed "
+            "completion is built by InferenceRouter from that block "
+            "(kb_core.inference_routing.build_completion_client), and an embedding client "
+            "by kb_core.inference_routing.build_embedding_client")
     return HTTPInferenceClient(env.get("KB_INFERENCE_URL", LOCAL_INFERENCE_URL),
                                token=env.get("KB_INFERENCE_TOKEN"))
 
@@ -280,6 +290,10 @@ class HTTPInferenceClient:
     failure raises InferenceError."""
 
     provider = "local"
+    # Where `llm_usage.report` records this client's replies; the router sets it on the
+    # clients it builds. None: nothing is recorded. The local server reports no tokens,
+    # so every reply is recorded as a call of unknown cost.
+    usage_sink = None
 
     def __init__(self, base_url: str = LOCAL_INFERENCE_URL, *,
                  timeout: float | None = None, token: "str | None" = None) -> None:
@@ -335,6 +349,10 @@ class HTTPInferenceClient:
             raise _transport_error("inference call", self._base, exc) from exc
         finally:
             self._purge(session)
+        # The model's name as far as it is known already: reading `self.model` could ask
+        # the server for it, and counting a call must send nothing.
+        llm_usage.report(self, kind=llm_usage.COMPLETION, usage=None,
+                         model=self._model or "")
         if schema is not None and data.get("truncated") is True:
             # The server says generation stopped at its token limit, so the structured
             # reply is incomplete. Asking again sends the same input and is cut the same
@@ -362,9 +380,11 @@ class HTTPInferenceClient:
             with urllib.request.urlopen(req, timeout=self._timeout) as resp:
                 data = json.loads(resp.read())
                 self.embed_model = data.get("model") or self.embed_model
-                return data["embeddings"]
+                vectors = data["embeddings"]
         except (urllib.error.URLError, OSError, KeyError, json.JSONDecodeError) as exc:
             raise _transport_error("embed call", self._base, exc) from exc
+        llm_usage.report(self, kind=llm_usage.EMBED, usage=None)
+        return vectors
 
     def health(self) -> dict:
         req = urllib.request.Request(f"{self._base}/health", headers=self._auth)

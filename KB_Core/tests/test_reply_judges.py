@@ -297,25 +297,30 @@ def test_an_error_building_a_pairs_views_leaves_the_pass_and_counts_nothing(
     assert _attempts(pool) == []
 
 
+def _skipped(records) -> list:
+    """What the engine logged about pairs skipped on a failed call: (logger, level,
+    message) of every record that mentions the merge judge."""
+    return [(r.name, r.levelname, r.getMessage()) for r in records
+            if "merge judge" in r.getMessage()]
+
+
 def test_a_sweep_with_two_timeouts_prints_one_line_with_the_count_and_the_type(
-        kb, pool, capsys):
+        kb, pool, never_logged):
     first = _pair(kb, "Acme", "Acme Labs")
     second = _pair(kb, "Orchard", "Orchard Co")
     judge = Judge([InferenceError("SECRET-WORD timed out")])
     assert kb.judge_and_stage_candidates(judge, [first, second]) == {"staged": 0, "blocked": 0}
     assert [r["last_reason"] for r in _attempts(pool)] == ["InferenceError"] * 2
-    out = capsys.readouterr()
-    text = out.out + out.err
-    lines = [line for line in text.splitlines() if "merge judge" in line]
-    assert len(lines) == 1
-    assert "2 pair(s)" in lines[0] and "InferenceError" in lines[0]
-    for secret in ("SECRET-WORD", "Acme", "Orchard", str(first["left_id"]),
-                   str(second["right_id"])):
-        assert secret not in text
+    records = never_logged("SECRET-WORD", "Acme", "Orchard", str(first["left_id"]),
+                           str(second["right_id"]))
+    assert _skipped(records) == [
+        ("kb_core.knowledge_base", "WARNING",
+         "[kb] merge judge: skipped 2 pair(s) on a failed call (InferenceError); each "
+         "counts as one of the pair's tries")]
 
 
 def test_pairs_skipped_before_an_engine_error_ends_the_pass_are_still_printed(
-        kb, pool, monkeypatch, capsys):
+        kb, pool, monkeypatch, never_logged):
     # The first pair's call times out; building the second pair's view then fails, which
     # ends the pass. The first pair's skip has a counter row and is still in the line.
     first = _pair(kb, "Acme", "Acme Labs")
@@ -333,18 +338,17 @@ def test_pairs_skipped_before_an_engine_error_ends_the_pass_are_still_printed(
         kb.judge_and_stage_candidates(judge, [first, second])
     assert judge.calls == 1
     assert [r["last_reason"] for r in _attempts(pool)] == ["InferenceError"]
-    out = capsys.readouterr()
-    lines = [line for line in (out.out + out.err).splitlines() if "merge judge" in line]
-    assert len(lines) == 1
-    assert "1 pair(s)" in lines[0] and "InferenceError" in lines[0]
-    assert "SECRET-WORD" not in lines[0] and "Acme" not in lines[0]
+    records = never_logged("SECRET-WORD", "Acme")
+    assert _skipped(records) == [
+        ("kb_core.knowledge_base", "WARNING",
+         "[kb] merge judge: skipped 1 pair(s) on a failed call (InferenceError); each "
+         "counts as one of the pair's tries")]
 
 
-def test_a_sweep_whose_calls_all_answer_prints_nothing(kb, capsys):
+def test_a_sweep_whose_calls_all_answer_prints_nothing(kb, never_logged):
     cand = _pair(kb, "Acme", "Acme Labs")
     kb.judge_and_stage_candidates(Judge(['{"same": false, "reason": "r"}']), [cand])
-    out = capsys.readouterr()
-    assert "merge judge" not in out.out + out.err
+    never_logged("merge judge")
 
 
 def test_a_pair_at_its_limit_is_skipped_and_the_pair_behind_it_is_judged(kb, pool):
@@ -603,15 +607,23 @@ def test_a_failure_stamped_with_an_unknown_model_counts_toward_its_providers_lim
 
 # ---- nothing of the reply escapes ------------------------------------------------------
 
-def test_no_judge_failure_prints_or_stores_the_reply(kb, pool, capsys):
+def test_no_judge_failure_prints_or_stores_the_reply(kb, pool, never_logged):
     secret = 'SECRET-WORD {"keep": maybe}'
     _stage_twice(kb, "s", "Acme Tool")
     _promote(kb, Judge([secret]))
-    kb.judge_and_stage_candidates(Judge([secret]), [_pair(kb, "Acme", "Acme Labs")])
+    # One sweep with both kinds of failure: the first pair's reply cannot be read, and the
+    # second pair's call times out, which is what makes the engine log its one line about
+    # skipped pairs. That line is written after the bad reply was received.
+    kb.judge_and_stage_candidates(
+        Judge([secret, TimeoutError("SECRET-WORD timed out")]),
+        [_pair(kb, "Acme", "Acme Labs"), _pair(kb, "Pear", "Pear Co")])
     kb.upsert_entity("Orchard")
     kb.describe_missing_entities(Judge([secret]), limit=16)
-    out = capsys.readouterr()
-    assert "SECRET-WORD" not in out.out and "SECRET-WORD" not in out.err
+    records = never_logged("SECRET-WORD")
+    assert _skipped(records) == [
+        ("kb_core.knowledge_base", "WARNING",
+         "[kb] merge judge: skipped 1 pair(s) on a failed call (TimeoutError); each "
+         "counts as one of the pair's tries")]
     with pool.connection() as conn:
         details = conn.execute("SELECT detail::text AS d FROM ingest_log").fetchall()
         reasons = conn.execute("SELECT last_reason FROM llm_call_attempts").fetchall()

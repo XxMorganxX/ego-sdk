@@ -60,6 +60,8 @@ class FakeEmbeddings:
       drop_last          the reply carries one vector fewer than it was asked for
       raw_body           sent verbatim as the body, with whatever `status` is set
       delay              seconds to wait before answering
+      usage              the `usage` object of a 200 reply from /v1/embeddings, sent as it
+                         is given; None (the default) sends no `usage` key at all
     """
 
     def __init__(self, **settings) -> None:
@@ -73,6 +75,7 @@ class FakeEmbeddings:
         self.drop_last = False
         self.raw_body: "bytes | None" = None
         self.delay = 0.0
+        self.usage: "dict | None" = None
         for name, value in settings.items():
             if not hasattr(self, name):
                 raise TypeError(f"FakeEmbeddings has no setting {name!r}")
@@ -146,7 +149,10 @@ class FakeEmbeddings:
                 for i, vector in enumerate(vectors)]
         if self.reverse:
             data.reverse()
-        return 200, json.dumps({"object": "list", "model": self.model, "data": data}).encode()
+        reply = {"object": "list", "model": self.model, "data": data}
+        if self.usage is not None:
+            reply["usage"] = self.usage
+        return 200, json.dumps(reply).encode()
 
 
 @contextmanager

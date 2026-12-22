@@ -1,15 +1,19 @@
 """Two-phase enrichment: a scheduled worker that drains 'pending' nodes off the hot path."""
 
+import contextvars
+import logging
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from functools import partial
 from typing import Protocol, runtime_checkable
 
-from kb_core import enrich_retry
+from kb_core import enrich_retry, telemetry
 from kb_core.domain import AGENT_SOURCE, Node
 from kb_core.ingest.inference import ProviderUnavailable
 from kb_core.knowledge_base import KnowledgeBase
 from kb_core.reply import MalformedReply
+
+_log = logging.getLogger(__name__)
 
 
 @runtime_checkable
@@ -126,8 +130,8 @@ class EnrichmentWorker:
     def _warn_once(self, what: str, exc: Exception) -> None:
         if not self._warned:
             self._warned = True
-            print(f"[enrichment] {what} failed, proceeding as not paused: "
-                  f"{type(exc).__name__}: {exc}", flush=True)
+            _log.warning(f"[enrichment] {what} failed, proceeding as not paused: "
+                         f"{type(exc).__name__}: {exc}")
 
     def _held(self, outage: threading.Event) -> bool:
         """True once this batch hit an outage, or while a gated provider is paused. Fails
@@ -146,11 +150,21 @@ class EnrichmentWorker:
         """One node through every enricher. Never raises: a failure is recorded against that
         node alone so one bad memory can't abort the batch (or, in the pool, its siblings).
         Returns True if the node was tried, False if it was handed back untouched."""
+        return self._settle(node, class_hash=class_hash, kind_hash=kind_hash,
+                            outage=outage) != telemetry.HANDED_BACK
+
+    @telemetry.enrichment_note
+    def _settle(self, node: Node, *, class_hash: str, kind_hash: str,
+                outage: "threading.Event | None" = None) -> str:
+        """`_process`, returning how the note ended: `done`, `bad_reply` (its run is
+        recorded as a try, or as done on the last one), `deferred` (its provider is down),
+        `failed`, or `handed_back` untouched. The value of the span and metric attribute
+        `kb.outcome`."""
         outage = outage if outage is not None else threading.Event()
         if self._held(outage):
             try:
                 self._kb.release_enrichment_claim(node.id)
-                return False
+                return telemetry.HANDED_BACK
             except Exception as exc:
                 # Fail open: run the node as before rather than leave it at 'processing'.
                 self._warn_once("pause check (hand-back)", exc)
@@ -212,9 +226,10 @@ class EnrichmentWorker:
                     gate="entity_gate" in passes,
                     detail=_done_detail(node, providers, passes) or None,
                     claimed_hash=node.content_hash, **resets)
-            else:
-                self._settle_bad_reply(node, bad, providers=providers, passes=passes,
-                                       class_hash=class_hash, kind_hash=kind_hash)
+                return telemetry.DONE
+            self._settle_bad_reply(node, bad, providers=providers, passes=passes,
+                                   class_hash=class_hash, kind_hash=kind_hash)
+            return telemetry.BAD_REPLY
         except ProviderUnavailable as exc:
             # The PROVIDER is down (quota window, auth outage), not the document.
             # mark_enrichment_failed would pin this node terminal; instead hand it
@@ -223,12 +238,13 @@ class EnrichmentWorker:
             self._kb.defer_enrichment(node.id, provider=exc.provider,
                                       until=exc.until, reason=f"{type(exc).__name__}: {exc}")
             outage.set()                    # the rest of this batch goes back untouched
+            return telemetry.DEFERRED
         except Exception as exc:
             # Capture the reason so the failure is explainable in the ingest log,
             # not just a bare 'failed' status (also logs enrichment_failed).
             self._kb.mark_enrichment_failed(node.id, error=f"{type(exc).__name__}: {exc}",
                                             claimed_hash=node.content_hash)
-        return True
+            return telemetry.FAILED
 
     def _settle_bad_reply(self, node: Node, exc: MalformedReply, *, providers: "set[str]",
                           passes: "set[str]", class_hash: str, kind_hash: str) -> None:
@@ -286,6 +302,7 @@ class EnrichmentWorker:
         none."""
         return enricher_routes(self._enrichers)
 
+    @telemetry.enrichment_batch
     def run(self, *, limit: int = 10) -> int:
         # Capture the vocabularies BEFORE the passes run: those are the inputs the resulting
         # answers actually saw. Stamping a post-run vocabulary could swallow a vocabulary
@@ -301,6 +318,14 @@ class EnrichmentWorker:
             return sum(1 for node in nodes if process(node))
         with ThreadPoolExecutor(max_workers=min(self._concurrency, len(nodes)),
                                 thread_name_prefix="enrich") as pool:
+            if telemetry.enabled():
+                # A pool thread does not inherit this thread's context, so each note runs
+                # in a copy of it, and its span is a child of the batch's. One copy per
+                # note: a context cannot be entered by two threads at once.
+                contexts = [contextvars.copy_context() for _ in nodes]
+                tried_each = pool.map(lambda ctx, node: ctx.run(process, node), contexts, nodes)
+            else:
+                tried_each = pool.map(process, nodes)
             # sum() forces completion before returning, so the caller's count is honest and
             # the next scheduler tick can't overlap this batch with its own claim.
-            return sum(1 for tried in pool.map(process, nodes) if tried)
+            return sum(1 for tried in tried_each if tried)
