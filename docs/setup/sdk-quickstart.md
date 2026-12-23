@@ -858,6 +858,54 @@ ends within seven days, the passes run and the line reads
 No output of `kb init` or `kb serve`, and no error a failed pass leaves behind, holds
 the token: where the `claude` command itself repeats it, it is replaced with `<secret>`.
 
+## The HTTP API
+
+Orchard Desk's web backend is not written in Python, so it cannot import `Memories`.
+It reads and searches over HTTP instead. The listener is off until the config says
+otherwise; add a table to `kb.toml`:
+
+```toml
+[http]
+enabled = true
+secret  = { env = "ORCHARD_HTTP_SECRET" }
+```
+
+and give the variable a value before starting the engine
+(`export ORCHARD_HTTP_SECRET="$(openssl rand -hex 32)"`). `kb serve` now starts one more
+service, `http`, and prints where it listens:
+
+```text
+[kb-serve] HTTP API: http://127.0.0.1:8050
+```
+
+```bash
+curl -s http://127.0.0.1:8050/v1/search \
+  -H "Authorization: Bearer $ORCHARD_HTTP_SECRET" \
+  -H "Content-Type: application/json" \
+  -d '{"query": "refund", "limit": 5}'
+```
+
+answers the hits as JSON: each with the whole memory, a snippet, and a `confidence` for
+the result set. `GET /v1/memories/{id}` reads one memory, `GET /v1/memories?under=...`
+lists a subtree page by page, and `GET /healthz` says the process is up. There is no
+route that writes.
+
+Three things to know before a service depends on it:
+
+- **Stored text arrives in a frame.** Every `content`, `summary` and `snippet` is wrapped
+  in `<untrusted-ID>...</untrusted-ID>`, because it is text someone else wrote and a
+  model must read it as data. Pass it to a model as it is; add `?frames=false` when the
+  text is for a person.
+- **The secret is one key to everything.** Whoever holds it reads every memory; there
+  are no per-client keys. Without a `secret` the listener serves only this machine, and
+  it refuses to start on any other address. It speaks plain HTTP, so anything beyond
+  loopback goes behind TLS.
+- **A search counts as an access** unless the body says `"track_access": false`, which a
+  service that polls should send.
+
+It needs the `server` extra, as the MCP listener does. Every field, status and limit is
+in [the HTTP API recipe](recipes/http-api.md).
+
 ## Good to know
 
 - **One interpreter runs everything.** `kb serve` starts each service with the Python

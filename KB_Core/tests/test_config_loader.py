@@ -250,6 +250,8 @@ def test_provenance_is_in_model_order_and_read_only(tmp_path):
         "ingest.receiver.port", "ingest.receiver.secret",
         "mcp.transport", "mcp.host", "mcp.port", "embedding.enabled",
         "enrichment.llm_passes", "telemetry.enabled",
+        "http.enabled", "http.host", "http.port", "http.secret", "http.pool_max",
+        "http.max_inflight",
         "files.policy", "files.inference", "files.enrichment",
         "preferences.domain", "preferences.entities.categories",
         "preferences.entities.prioritize", "preferences.entities.deprioritize",

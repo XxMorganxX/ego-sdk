@@ -6,7 +6,7 @@ as a process of its own for every capture; `output_harness.py` says what is capt
 it is normalised and how a golden is recorded.
 
 Every scenario runs a REAL entry point: a console script's `main()` as its stub calls it,
-or a module as `python -m` runs it. The five modules `kb serve` starts with `-m`
+or a module as `python -m` runs it. The modules `kb serve` starts with `-m`
 (`MODULES`) each have a scenario of both kinds, because a module run with `-m` is
 `__main__` and one imported by a console script has its own name.
 
@@ -24,9 +24,12 @@ engine, the scheduler, the clients) before it is imported.
 - `kb-mcp-reanalyzed`, `kb-mcp-entity-resolved` and `kb-mcp-consolidated` end on a
   `KeyboardInterrupt` raised by a stand-in where each already handles one (its wait
   between passes), so each prints its own "shutting down" line.
-- A uvicorn server (`kb-agent-gateway`, `kb-dashboard-api`, the push receiver) ends when a
-  helper thread, having made the scenario's requests, sets `should_exit` on the server
-  it captured (`output_harness.serve_until`).
+- A uvicorn server (`kb-agent-gateway`, `kb-dashboard-api`, the push receiver, the HTTP
+  API) ends when a helper thread, having made the scenario's requests, sets `should_exit` on the server
+  it captured (`output_harness.serve_until`). Each is given port 0 and binds a port of
+  its own choosing, which the requests are sent to: a port chosen before the process
+  starts could be taken by another socket first, and the server would then stop at
+  start with status 1 and none of its lines.
 
 `SURFACE_SCENARIOS` names the scenarios whose output follows the public surface by
 design; only their goldens may be re-recorded, in the commit that changes the surface.
@@ -50,7 +53,8 @@ Scenario = H.Scenario
 # The modules `kb serve` starts with `python -m`: each needs a scenario started as a
 # module and one started through main(). kb_mcp.server's are in the sibling package.
 MODULES = ("kb_core.ingest.daemon", "kb_core.analysis.daemon",
-           "kb_core.entity_resolve_daemon", "kb_core.consolidate_daemon")
+           "kb_core.entity_resolve_daemon", "kb_core.consolidate_daemon",
+           "kb_core.httpapi")
 
 SURFACE_SCENARIOS: tuple[str, ...] = ()
 
@@ -820,7 +824,7 @@ def _unsigned_push(server) -> None:
 
 @scenario("ingestd_receiver", database=True, drop=H.UVICORN_LINES,
           env=lambda c: ingest_env(c, KB_INGEST_RECEIVER="1", KB_INGEST_SECRET=INGEST_KEY,
-                                   KB_INGEST_PORT=str(c.port)))
+                                   KB_INGEST_PORT="0"))
 def ingestd_receiver():
     """The ingest daemon with its push receiver on: the start lines, then one unsigned
     push, which the receiver refuses and logs. The scheduler's lanes are held and never
@@ -900,7 +904,7 @@ def _gateway_client(server) -> None:
 
 
 @scenario("agent_gateway", drop=H.UVICORN_LINES,
-          env=lambda c: {**registry_env(c), "KB_GATEWAY_PORT": str(c.port)})
+          env=lambda c: {**registry_env(c), "KB_GATEWAY_PORT": "0"})
 def agent_gateway():
     """`kb-agent-gateway` with its real logging setup (time, logger, level, message):
     see `_gateway_client` for what is asked of it. No tenant database is opened: the INFO
@@ -910,6 +914,87 @@ def agent_gateway():
     tenants._RELOAD_CHECK_S = 0.0
     H.serve_until(_gateway_client)
     H.run_main("kb_core.gateway.app", name="kb-agent-gateway")
+
+
+# ---- the HTTP API (python -m kb_core.httpapi) -----------------------------------------------
+
+# Plainly not a credential: it is long enough for the strength rule and says what it is.
+HTTP_SECRET = "fake-http-secret-for-output-goldens-0000"
+HTTP_CONFIG = """[database]
+schema = "public"
+
+[http]
+enabled = {enabled}
+host = "{host}"
+port = {port}
+{secret}"""
+
+
+def http_env(context: H.Context, *, enabled: bool = True, host: str = "127.0.0.1",
+             secret: bool = True) -> dict:
+    """A kb.toml with an `[http]` table, on an install with embedding off. The listener
+    is told port 0 in the file, so it binds a port of its own choosing; the variable
+    that says so here is read by nothing but the harness's port rule."""
+    port = "0"
+    config = context.tmp / "kb.toml"
+    config.write_text(HTTP_CONFIG.format(
+        enabled=str(enabled).lower(), host=host, port=port,
+        secret='secret = { env = "ORCHARD_HTTP_SECRET" }\n' if secret else ""))
+    env = {**no_registry(context), "KB_CONFIG": str(config), "KB_EMBED_ENABLED": "0",
+           "KB_OUTPUT_HTTP_PORT": port, "ORCHARD_HTTP_SECRET": HTTP_SECRET}
+    if context.dsn is None:
+        env["KB_DATABASE_URL"] = "postgresql://kb_app:example@db.example.com:5432/kb_example"
+    return env
+
+
+def _http_client(server) -> None:
+    """The health check, a search with no credential (denied, and said once on the
+    listener's logger), the same search with it, and a write that has no route."""
+    search = {"Content-Type": "application/json"}
+    body = b'{"query": "orchard gate"}'
+    with_secret = {**search, "Authorization": f"Bearer {HTTP_SECRET}"}
+    answers = [H.request("GET", "/healthz"),
+               H.request("POST", "/v1/search", body=body, headers=search),
+               H.request("POST", "/v1/search", body=body, headers=with_secret),
+               H.request("POST", "/v1/memories", body=b"{}", headers=with_secret)]
+    statuses = [status for status, _headers, _body in answers]
+    assert statuses == [200, 401, 200, 405], statuses
+
+
+def _http_api(how: str) -> None:
+    H.serve_until(_http_client)
+    H.start("kb_core.httpapi" if how == "module" else "kb_core.httpapi.__main__", how)
+
+
+@scenario("httpapi", env=http_env, database=True, drop=H.UVICORN_LINES,
+          module="kb_core.httpapi", starts="module")
+def httpapi():
+    """`python -m kb_core.httpapi`, as `kb serve` starts it, on a real database with a
+    secret: the policy line, and the one line a denied request leaves on stderr. The
+    line the listener writes for every request is at INFO, which a default run does not
+    print."""
+    _http_api("module")
+
+
+@scenario("httpapi_main", env=http_env, database=True, drop=H.UVICORN_LINES,
+          module="kb_core.httpapi", starts="main")
+def httpapi_main():
+    """The same listener started by calling its `main()`: the same lines."""
+    _http_api("main")
+
+
+@scenario("httpapi_off", env=lambda c: http_env(c, enabled=False))
+def httpapi_off():
+    """A config that leaves the listener off: one line on stderr and exit status 1,
+    before a database is opened."""
+    H.run_module("kb_core.httpapi")
+
+
+@scenario("httpapi_open_refusal", env=lambda c: http_env(c, host="0.0.0.0", secret=False))
+def httpapi_open_refusal():
+    """A host off loopback with no secret: one line on stderr naming the setting, and
+    exit status 1. Nothing is bound and no database is opened."""
+    H.run_module("kb_core.httpapi")
 
 
 # ---- kb-dashboard-api -----------------------------------------------------------------------
@@ -925,7 +1010,7 @@ def _healthz(server) -> None:
 
 
 @scenario("dashboard", database=True, drop=H.UVICORN_LINES,
-          env=lambda c: daemon_env(c, KB_DASHBOARD_PORT=str(c.port),
+          env=lambda c: daemon_env(c, KB_DASHBOARD_PORT="0",
                                    KB_DB_VIEWER_PASSWORD="password"))
 def dashboard():
     """`kb-dashboard-api` on a real database: the start-up notice about a weak database

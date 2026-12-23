@@ -2,10 +2,15 @@
 
     from ego_os import Engine, EngineConfig, Database, Source, Secret
 
+    from ego_os import Memories
+    from ego_os import AsyncMemories
+
 Every name here is the engine's own object, re-exported: `ego_os.Engine` is
 `kb_core.engine.Engine`, the config models and the loader are those of
-`kb_core.config`, and `JsonFormatter` is that of `kb_core.logs`. Nothing is defined in
-this package but the command.
+`kb_core.config`, `JsonFormatter` is that of `kb_core.logs`, and `Memories`, its async
+form `AsyncMemories`, the types they return, the errors they raise, `memory_id`, `unframe`
+and `UNTRUSTED_NOTE` are those of `kb_core.memories`. Nothing is defined in this package
+but the command.
 
 The names are loaded the first time they are asked for, not when the package is imported.
 Python imports a package before any module inside it, so whatever this file imports is
@@ -32,6 +37,7 @@ if TYPE_CHECKING:
         EntityPreferences,
         ExampleNames,
         Files,
+        Http,
         Ingest,
         LoadedConfig,
         Mcp,
@@ -44,6 +50,26 @@ if TYPE_CHECKING:
     )
     from kb_core.engine import Engine
     from kb_core.logs import JsonFormatter
+    from kb_core.memories import (
+        AsyncMemories,
+        Confidence,
+        Conflict,
+        Hit,
+        InvalidRequest,
+        Memories,
+        MemoriesError,
+        Memory,
+        NotFound,
+        Page,
+        SearchResults,
+        StartupError,
+        TooLarge,
+        UNTRUSTED_NOTE,
+        Unavailable,
+        UntrustedText,
+        memory_id,
+        unframe,
+    )
 
     __version__: str
 
@@ -52,9 +78,12 @@ _DISTRIBUTION = "ego-os"
 
 # Each public name and the module it is taken from.
 _NAMES = {
+    "AsyncMemories": "kb_core.memories",
     "CategoryPreference": "kb_core.config",
     "ConceptPreferences": "kb_core.config",
+    "Confidence": "kb_core.memories",
     "ConfigError": "kb_core.config",
+    "Conflict": "kb_core.memories",
     "Database": "kb_core.config",
     "DescriptionPreferences": "kb_core.config",
     "DocumentPreferences": "kb_core.config",
@@ -65,24 +94,43 @@ _NAMES = {
     "EntityPreferences": "kb_core.config",
     "ExampleNames": "kb_core.config",
     "Files": "kb_core.config",
+    "Hit": "kb_core.memories",
+    "Http": "kb_core.config",
     "Ingest": "kb_core.config",
+    "InvalidRequest": "kb_core.memories",
     "JsonFormatter": "kb_core.logs",
     "LoadedConfig": "kb_core.config",
     "Mcp": "kb_core.config",
+    "Memories": "kb_core.memories",
+    "MemoriesError": "kb_core.memories",
+    "Memory": "kb_core.memories",
+    "NotFound": "kb_core.memories",
+    "Page": "kb_core.memories",
     "Preferences": "kb_core.config",
     "Receiver": "kb_core.config",
+    "SearchResults": "kb_core.memories",
     "Secret": "kb_core.config",
     "Source": "kb_core.config",
+    "StartupError": "kb_core.memories",
     "Telemetry": "kb_core.config",
+    "TooLarge": "kb_core.memories",
+    "UNTRUSTED_NOTE": "kb_core.memories",
+    "Unavailable": "kb_core.memories",
+    "UntrustedText": "kb_core.memories",
     "load_config": "kb_core.config",
+    "memory_id": "kb_core.memories",
+    "unframe": "kb_core.memories",
 }
 
 # Written out, not derived from the table: a type checker and a linter read this list
 # without running the module. A test holds the two to the same names.
 __all__ = [
+    "AsyncMemories",
     "CategoryPreference",
     "ConceptPreferences",
+    "Confidence",
     "ConfigError",
+    "Conflict",
     "Database",
     "DescriptionPreferences",
     "DocumentPreferences",
@@ -93,16 +141,32 @@ __all__ = [
     "EntityPreferences",
     "ExampleNames",
     "Files",
+    "Hit",
+    "Http",
     "Ingest",
+    "InvalidRequest",
     "JsonFormatter",
     "LoadedConfig",
     "Mcp",
+    "Memories",
+    "MemoriesError",
+    "Memory",
+    "NotFound",
+    "Page",
     "Preferences",
     "Receiver",
+    "SearchResults",
     "Secret",
     "Source",
+    "StartupError",
     "Telemetry",
+    "TooLarge",
+    "UNTRUSTED_NOTE",
+    "Unavailable",
+    "UntrustedText",
     "load_config",
+    "memory_id",
+    "unframe",
 ]
 
 

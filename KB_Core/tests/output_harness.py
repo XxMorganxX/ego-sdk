@@ -22,6 +22,14 @@ sorted list of lines: buffering moves lines, it must not change or lose one.
 working directory inside the test's temporary directory, `PATH`, and an inference server
 address on a loopback port nothing listens on.
 
+**Ports.** No run is handed a port chosen in advance. A port picked by binding port 0 and
+closing the socket is free for anyone to take before the server binds it, and a server
+that loses that race exits at start (uvicorn: "address already in use", status 1) with
+every line after the bind missing from the capture. So a server a scenario starts binds
+port 0 itself, `serve_until` records the port it bound, and `request` dials that port.
+The inference address nothing listens on is a port `reserved_port` holds for the whole
+capture: a connection to it is refused, and no other socket can bind it meanwhile.
+
 **Normalised before comparing** (`normalise`): the temporary directory, the database
 address, clock times and dates, loopback ports, `[Errno N]` numbers, the file stem of the
 newest migration, and traceback frames (the `Traceback (most recent call last):` line and
@@ -47,16 +55,20 @@ and a daemon that prints without flushing would then lose lines in one capture o
 """
 from __future__ import annotations
 
+import contextlib
 import importlib
+import inspect
 import json
 import os
 import re
 import runpy
 import socket
+import struct
 import subprocess
 import sys
 import threading
-from collections.abc import Callable
+import traceback
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -90,11 +102,11 @@ _SUBSTITUTIONS = (
 
 @dataclass(frozen=True)
 class Context:
-    """What a scenario's `env` and `seed` are given: the run's own directory, a loopback
-    port for a server the scenario starts, the database address (None for a scenario with
-    none), and a second loopback port that nothing listens on."""
+    """What a scenario's `env` and `seed` are given: the run's own directory, the database
+    address (None for a scenario with none), and a loopback port that nothing listens on,
+    held by `reserved_port` for the whole capture. There is no port for a server the
+    scenario starts: it binds port 0 (see the module docstring)."""
     tmp: Path
-    port: int
     dsn: str | None = None
     dead_port: int = 0
     extra: dict = field(default_factory=dict)
@@ -124,10 +136,58 @@ class Scenario:
 
 # ---- the test's side -----------------------------------------------------------------------
 
-def free_port() -> int:
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        return sock.getsockname()[1]
+@contextlib.contextmanager
+def reserved_port() -> Iterator[int]:
+    """A loopback port that nothing listens on, held until the block ends: a connection
+    to it is refused, and no other socket can bind it in the meantime.
+
+    The port is held by a socket connected to a listener of the block's own. A socket
+    that is only bound would hold it too, but macOS drops a connection to a bound port
+    that does not listen instead of refusing it, and the caller waits out its timeout. A
+    connected socket matches only its own peer, so every other connection is refused.
+    No socket can bind the port meanwhile (on macOS, none but one that sets
+    SO_REUSEADDR and names the port). It is closed with a reset, which leaves the port
+    free at once (no TIME_WAIT)."""
+    with socket.socket() as listener, socket.socket() as holder:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(1)
+        holder.bind(("127.0.0.1", 0))
+        holder.connect(listener.getsockname())
+        peer, _address = listener.accept()
+        listener.close()
+        holder.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+        with peer:
+            yield holder.getsockname()[1]
+
+
+_LOOPBACK = re.compile(r"(?:127\.0\.0\.1|localhost|\[::1\]):(\d+)")
+_PLACEHOLDER_DSN = "postgresql://kb:example@db.example.com:5432/kb_example"
+
+
+def starts_a_server(scenario: Scenario) -> bool:
+    """Whether `scenario` starts a uvicorn server: it drops uvicorn's lines or its run
+    calls `serve_until`."""
+    return (set(UVICORN_LINES) <= set(scenario.drop)
+            or "serve_until" in inspect.getsource(scenario.run))
+
+
+def chosen_ports(scenarios: dict, tmp: Path) -> list[str]:
+    """What in `scenarios` hands a run a port chosen before its process starts (see
+    "Ports" in the module docstring): a `*_PORT` other than "0", a server scenario that
+    names no port, or a loopback address with a port other than 0. Each scenario's `env`
+    is called with a context in `tmp` and a placeholder database address."""
+    found = []
+    with reserved_port() as dead_port:
+        context = Context(tmp=tmp, dead_port=dead_port, dsn=_PLACEHOLDER_DSN)
+        for name, scenario in sorted(scenarios.items()):
+            env = scenario.env(context) if scenario.env is not None else {}
+            ports = {key: value for key, value in env.items() if key.endswith("_PORT")}
+            if starts_a_server(scenario) and not ports:
+                found.append(f"{name}: starts a server and names no port")
+            found += [f"{name}: {key}={value}" for key, value in ports.items() if value != "0"]
+            found += [f"{name}: {key}={value}" for key, value in env.items()
+                      if any(port != "0" for port in _LOOPBACK.findall(str(value)))]
+    return found
 
 
 def environment(scenario: Scenario, context: Context) -> dict:
@@ -137,7 +197,6 @@ def environment(scenario: Scenario, context: Context) -> dict:
     home.mkdir(exist_ok=True)
     env = {**BASE_ENV, "PATH": os.environ.get("PATH", ""), "HOME": str(home),
            "TMPDIR": str(context.tmp), "KB_OUTPUT_TMP": str(context.tmp),
-           "KB_OUTPUT_PORT": str(context.port),
            # Never the inference server a developer may be running: a port nothing
            # listens on, unless the scenario starts a stand-in and names it instead.
            "KB_INFERENCE_URL": f"http://127.0.0.1:{context.dead_port}",
@@ -217,7 +276,8 @@ def recording() -> bool:
 
 def compare(goldens: Path, name: str, scenario: Scenario, got: dict) -> None:
     """Hold `got` (normalised text per suffix, and the exit status) to the goldens of
-    `name`, or write them when recording."""
+    `name`, or write them when recording. The exit status is held first: a run that
+    stopped early fails on its status, not on the lines it never wrote."""
     if recording():
         goldens.mkdir(exist_ok=True)
         (goldens / RECORDED_WITH).write_text(this_python() + "\n")
@@ -226,7 +286,8 @@ def compare(goldens: Path, name: str, scenario: Scenario, got: dict) -> None:
                 f"{value}\n" if suffix == "exit" else value)
         return
     exact = not scenario.argparse or recorded_with(goldens) == this_python()
-    for suffix, value in got.items():
+    for suffix in sorted(got, key=lambda suffix: suffix != "exit"):
+        value = got[suffix]
         golden = (goldens / f"{name}.{suffix}").read_text()
         if suffix == "exit":
             assert value == int(golden), (
@@ -253,10 +314,6 @@ def expected_files(names) -> set[str]:
 
 def tmp() -> Path:
     return Path(os.environ["KB_OUTPUT_TMP"])
-
-
-def port() -> int:
-    return int(os.environ["KB_OUTPUT_PORT"])
 
 
 def run_module(module: str, *args: str, name: str | None = None) -> None:
@@ -380,10 +437,17 @@ def run_held_lanes() -> None:
             pass
 
 
+# The port each server `serve_until` drove had bound, in the order they started.
+_bound: list[int] = []
+
+
 def serve_until(client: Callable[[object], None]) -> None:
     """End a uvicorn server from inside: when the next `uvicorn.Server` is made, a helper
-    thread waits for it to have started, runs `client(server)` (the scenario's requests)
-    and sets the server's `should_exit`, which is how uvicorn stops by itself."""
+    thread waits for it to have started (uvicorn sets `started` once its socket listens),
+    records the port it bound, runs `client(server)` (the scenario's requests) and sets
+    the server's `should_exit`, which is how uvicorn stops by itself. An exception from
+    the client is written to stderr, with its traceback, before the server is told to
+    stop, so the capture shows it."""
     import uvicorn
 
     made = uvicorn.Server.__init__
@@ -396,7 +460,11 @@ def serve_until(client: Callable[[object], None]) -> None:
             while not self.started:
                 time.sleep(0.01)
             try:
+                _bound.append(self.servers[0].sockets[0].getsockname()[1])
                 client(self)
+            except BaseException:
+                traceback.print_exc(file=sys.stderr)
+                sys.stderr.flush()
             finally:
                 self.should_exit = True
 
@@ -405,13 +473,21 @@ def serve_until(client: Callable[[object], None]) -> None:
     uvicorn.Server.__init__ = init
 
 
+def bound_port() -> int:
+    """The port the server `serve_until` last saw start had bound."""
+    if not _bound:
+        raise RuntimeError("no server has started under serve_until, so there is no port "
+                           "to send a request to")
+    return _bound[-1]
+
+
 def request(method: str, path: str, *, body: bytes | None = None,
-            headers: dict | None = None, port_: int | None = None) -> tuple:
-    """One HTTP request to the server under test on this run's port: `(status, headers,
-    body)`. Standard library only, so nothing of a client library is logged."""
+            headers: dict | None = None) -> tuple:
+    """One HTTP request to the server under test, on the port it bound: `(status,
+    headers, body)`. Standard library only, so nothing of a client library is logged."""
     import http.client
 
-    conn = http.client.HTTPConnection("127.0.0.1", port_ or port(), timeout=30)
+    conn = http.client.HTTPConnection("127.0.0.1", bound_port(), timeout=30)
     try:
         conn.request(method, path, body=body, headers=headers or {})
         reply = conn.getresponse()

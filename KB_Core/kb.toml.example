@@ -82,6 +82,18 @@ llm_passes = true
 # [telemetry]
 # enabled = true
 
+# true runs the read and search HTTP API as the `http` service of kb serve (search, get,
+# list; no write route). It needs the server extra (ego-os[server]). Left out, it is false
+# and nothing listens; no variable sets it. Without a secret it starts only on 127.0.0.1,
+# localhost or ::1 and serves any process on this machine. With one, every route but
+# /healthz needs "Authorization: Bearer <secret>"; the secret is the name of a variable,
+# and whoever holds its value reads every memory. docs/setup/recipes/http-api.md.
+# [http]
+# enabled = true
+# host    = "127.0.0.1"
+# port    = 8050
+# secret  = { env = "KB_HTTP_SECRET" }
+
 # Each path is optional and resolves beside this file. Left out, the engine looks in the
 # working directory and then uses the defaults shipped with it.
 # [files]

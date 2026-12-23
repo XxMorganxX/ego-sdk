@@ -25,6 +25,7 @@ from ego_os.serve import (
     MCP_HOSTS,
     MODEL_SERVICES,
     MODULES,
+    OPTIONAL_SERVICES,
     SERVICES,
     ServeRefusal,
     child_command,
@@ -37,6 +38,7 @@ from ego_os.serve import (
     remote_embedder_check,
     select_services,
     start_up_checks,
+    with_http,
 )
 from kb_core.config import LoadedConfig, load_config
 from kb_core.inference_routing import COMPLETION, TASKS, render_routing
@@ -118,8 +120,8 @@ def test_services_are_selected_in_a_fixed_order():
 
 
 def test_children_are_modules_of_this_interpreter():
-    assert set(MODULES) == set(SERVICES)
-    for service in SERVICES:
+    assert set(MODULES) == {*SERVICES, *OPTIONAL_SERVICES}
+    for service in (*SERVICES, *OPTIONAL_SERVICES):
         assert child_command(service) == [sys.executable, "-P", "-m", MODULES[service]]
         assert importlib.util.find_spec(MODULES[service]) is not None
 
@@ -1495,3 +1497,271 @@ def test_no_embed_is_sent_with_embedding_off(tmp_path, monkeypatch):
                                         "\n[embedding]\nenabled = false\n")
         assert main(str(path), only="ingest,mcp", env=env) == 0
         assert fake.requests == [] and seen == ["migrated", "started"]
+
+
+# ---- the HTTP API: a service a config switches on -----------------------------------------
+#
+# `http` (kb_core.httpapi) is not one of the five. It is off for every install with no
+# kb.toml and for every config that does not say `[http] enabled = true`, and those start
+# exactly what they started before it existed.
+
+# 64 characters, four distinct: it passes the strength rule and is plainly no credential.
+HTTP_SECRET = "wxyz" * 16
+
+
+def _http(port: int | None = None, more: str = "") -> str:
+    return f"\n[http]\nenabled = true\nport = {free_port() if port is None else port}\n{more}"
+
+
+class _Recorder:
+    """Stands where the supervisor is built: records the services and starts nothing."""
+
+    seen: dict = {}
+
+    def __init__(self, services, *, command, env, **_rest):
+        type(self).seen = {"services": list(services),
+                           "commands": {s: command(s) for s in services},
+                           "envs": {s: env(s) for s in services}}
+
+    def run(self) -> int:
+        return 0
+
+
+def test_a_config_without_http_runs_the_same_five_services(tmp_path, database, monkeypatch,
+                                                           capsys):
+    assert len(SERVICES) == 5 and OPTIONAL_SERVICES == ("http",)
+    assert select_services(None, None) == list(SERVICES)
+    for body in ("", "\n[http]\nenabled = false\n", "\n[http]\nport = 8051\n"):
+        loaded = _loaded(tmp_path, body, HOST_DATABASE_URL=DSN)
+        assert loaded.config.http.enabled is False
+        assert with_http(select_services(None, None), only=None, excluded=None,
+                         enabled=loaded.config.http.enabled) == list(SERVICES)
+    # And the whole command: the five, and not a word about the HTTP API.
+    monkeypatch.setattr(serve, "Supervisor", _Recorder)
+    path = _write(tmp_path)
+    env = {"HOST_DATABASE_URL": database, "KB_INFERENCE_URL": f"http://127.0.0.1:{free_port()}"}
+    assert main(str(path), env=env) == 0
+    assert _Recorder.seen["services"] == list(SERVICES)
+    captured = capsys.readouterr()
+    assert "[kb-serve] starting: ingest, reanalyze, resolve, consolidate, mcp " in captured.out
+    assert "HTTP API" not in captured.out + captured.err
+    assert "[http]" not in captured.out + captured.err
+    assert [line.split(":")[0] for line in captured.out.splitlines()] == [
+        "[kb-serve] config", "[kb-serve] MCP listener", "[kb-serve] starting"]
+
+
+def test_an_install_with_no_kb_toml_has_http_off(tmp_path, monkeypatch):
+    """No variable maps to the section, so whatever the environment holds, an install
+    with no kb.toml has the listener off and starts the five."""
+    from kb_core.config import Http
+    from kb_core.config.legacy import PROCESS_VARIABLES
+
+    monkeypatch.chdir(tmp_path)
+    env = {"KB_DATABASE_URL": DSN, "KB_HTTP_ENABLED": "1", "KB_HTTP": "true",
+           "KB_HTTP_HOST": "0.0.0.0", "KB_HTTP_PORT": "8050", "KB_HTTP_SECRET": HTTP_SECRET,
+           "KB_API_ENABLED": "1", "HTTP_ENABLED": "1", "KB_SERVE_HTTP": "1"}
+    loaded = load_config(env=env)
+    assert loaded.path is None and loaded.config.http == Http()
+    assert all(origin == "default" for leaf, origin in loaded.provenance.items()
+               if leaf.startswith("http."))
+    assert not [variable.name for variable in PROCESS_VARIABLES if variable.leaf[0] == "http"]
+    assert with_http(select_services(None, None), only=None, excluded=None,
+                     enabled=loaded.config.http.enabled) == list(SERVICES)
+    # A kb.toml boot does not take the switch from a variable either.
+    assert _loaded(tmp_path, "", **env, HOST_DATABASE_URL=DSN).config.http == Http()
+
+
+def test_http_joins_the_default_selection_only_when_the_config_enables_it(tmp_path):
+    def chosen(only, excluded, enabled=True):
+        return with_http(select_services(only, excluded), only=only, excluded=excluded,
+                         enabled=enabled)
+
+    assert chosen(None, None) == [*SERVICES, "http"]
+    assert chosen(None, "http") == list(SERVICES)
+    assert chosen(None, "mcp, http") == ["ingest", "reanalyze", "resolve", "consolidate"]
+    assert chosen(None, "reanalyze,resolve,consolidate") == ["ingest", "mcp", "http"]
+    assert chosen("http", None) == ["http"]
+    assert chosen("http, ingest", None) == ["ingest", "http"]        # the order started
+    assert chosen("mcp", None) == ["mcp"]                           # --only means only
+    assert chosen("mcp,http", "http") == ["mcp"]
+    # Off, `--except http` is accepted and changes nothing.
+    assert chosen(None, "http", enabled=False) == list(SERVICES)
+    assert chosen("mcp", "http", enabled=False) == ["mcp"]
+    # The child is the engine's module, with the config and the database of every child.
+    assert child_command("http") == [sys.executable, "-P", "-m", "kb_core.httpapi"]
+    loaded = _loaded(tmp_path, _http(), HOST_DATABASE_URL=DSN)
+    child = child_env("http", loaded, {"HOST_DATABASE_URL": DSN, "ORCHARD_HTTP_SECRET": "x"},
+                      DSN)
+    assert child["KB_CONFIG"] == str(loaded.path) and child["KB_DATABASE_URL"] == DSN
+    assert child["ORCHARD_HTTP_SECRET"] == "x" and "KB_MCP_TRANSPORT" not in child
+
+
+def test_only_http_with_the_setting_off_is_refused(tmp_path, monkeypatch, capsys):
+    with pytest.raises(ServeRefusal) as refused:
+        with_http(select_services("http", None), only="http", excluded=None, enabled=False)
+    assert str(refused.value) == ("http.enabled is false; --only names the http service, "
+                                  "which runs only with [http] enabled = true")
+    with pytest.raises(ServeRefusal):
+        with_http(select_services("mcp,http", None), only="mcp,http", excluded=None,
+                  enabled=False)
+    # The command: one line, exit 1, nothing started and no database opened.
+    monkeypatch.setattr(serve, "Supervisor", _NeverStarted)
+    path = _write(tmp_path)
+    assert main(str(path), only="http", env={"HOST_DATABASE_URL": DSN}) == 1
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err == f"kb serve: {refused.value}\n"
+    # It is a name the command knows: a usage error is for a name it does not.
+    assert select_services("http", None) == ["http"]
+    with pytest.raises(ValueError) as unknown:
+        select_services("https", None)
+    assert "http" in str(unknown.value).split("the services are ")[1].split(", ")
+
+
+def test_http_enabled_without_the_extra_is_refused(tmp_path, monkeypatch):
+    from kb_core import extras
+
+    env = {"HOST_DATABASE_URL": DSN}
+    loaded = _loaded(tmp_path, _http(), **env)
+    assert start_up_checks(loaded, ["http"], env) == DSN                # installed
+    for missing in ("fastapi", "starlette", "uvicorn"):
+        monkeypatch.setitem(sys.modules, missing, None)
+        with pytest.raises(ServeRefusal) as refused:
+            start_up_checks(loaded, ["ingest", "http"], {})
+        line = str(refused.value)
+        assert "\n" not in line and "pip install" not in line
+        assert line.startswith(extras.message("server", "the http service of kb serve"))
+        assert line.endswith(" To run without: kb serve --except http.")
+        # A selection without it is not refused for it.
+        assert start_up_checks(loaded, ["ingest"], env) == DSN
+        monkeypatch.delitem(sys.modules, missing)
+
+
+def test_http_keeps_running_when_llm_passes_are_off(tmp_path, database, monkeypatch):
+    assert "http" not in MODEL_SERVICES
+    assert drop_model_services([*SERVICES, "http"], only=None, llm_passes=False) == [
+        "ingest", "mcp", "http"]
+    assert drop_model_services(["http"], only="http", llm_passes=False) == ["http"]
+    monkeypatch.setattr(serve, "Supervisor", _Recorder)
+    path = _write(tmp_path, _LLM_PASSES_OFF + _http())
+    env = {"HOST_DATABASE_URL": database, "KB_INFERENCE_URL": f"http://127.0.0.1:{free_port()}"}
+    assert main(str(path), env=env) == 0
+    assert _Recorder.seen["services"] == ["ingest", "mcp", "http"]
+
+
+def test_a_kb_toml_without_http_still_loads(tmp_path):
+    """The section is optional, strict, and holds no secret: a config written before it
+    existed loads as it did, an unknown key is refused by name, and a secret typed into
+    the file is refused without being repeated."""
+    from kb_core.config import ConfigError, Http, Secret
+
+    assert _loaded(tmp_path, "", HOST_DATABASE_URL=DSN).config.http == Http()
+    assert Http() == Http(enabled=False, host="127.0.0.1", port=8050, secret=None,
+                          pool_max=8, max_inflight=32)
+    full = _loaded(tmp_path, '\n[http]\nenabled = true\nhost = "localhost"\nport = 8123\n'
+                             'secret = { env = "ORCHARD_HTTP_SECRET" }\npool_max = 4\n'
+                             "max_inflight = 9\n", HOST_DATABASE_URL=DSN).config.http
+    assert full == Http(enabled=True, host="localhost", port=8123,
+                        secret=Secret.env("ORCHARD_HTTP_SECRET"), pool_max=4, max_inflight=9)
+    typed = "a-value-typed-into-the-file-0123456789"
+    for body, field in ((f'secret = "{typed}"', "http.secret"),
+                        (f'secret = {{ value = "{typed}" }}', "http.secret"),
+                        ('scope = "team-a"', "http.scope"), ('key = "x"', "http.key"),
+                        ('enabled = "yes"', "http.enabled"), ("port = 70000", "http.port"),
+                        ("pool_max = 0", "http.pool_max"),
+                        ("max_inflight = 0", "http.max_inflight")):
+        with pytest.raises(ConfigError) as refused:
+            _loaded(tmp_path, f"\n[http]\n{body}\n", HOST_DATABASE_URL=DSN)
+        assert refused.value.field == field and typed not in str(refused.value)
+
+
+def test_serve_holds_the_http_api_to_its_bind_plan(tmp_path):
+    """The start-up checks ask the function the child's own `main` asks, so the answer
+    is the same line either way: no host off loopback without a secret, no secret that
+    resolves to nothing or to a weak value."""
+    from kb_core.httpapi.auth import BindRefused, bind_plan
+
+    env = {"HOST_DATABASE_URL": DSN}
+    named = 'secret = { env = "ORCHARD_HTTP_SECRET" }\n'
+    refused_starts = [
+        ('host = "0.0.0.0"\n', {}, "[http] secret is not set"),
+        ('host = "127.0.0.2"\n', {}, "[http] secret is not set"),
+        (named, {}, "ORCHARD_HTTP_SECRET is unset or empty"),
+        (named, {"ORCHARD_HTTP_SECRET": "   "}, "ORCHARD_HTTP_SECRET is unset or empty"),
+        (named, {"ORCHARD_HTTP_SECRET": "too-short"}, "ORCHARD_HTTP_SECRET is shorter than"),
+        ('host = "0.0.0.0"\n' + named, {"ORCHARD_HTTP_SECRET": "change-me-" + "k" * 40},
+         "ORCHARD_HTTP_SECRET is a placeholder value"),
+        # The receiver's own key does not stand in for this listener's.
+        (named, {"KB_INGEST_SECRET": HTTP_SECRET}, "ORCHARD_HTTP_SECRET is unset or empty"),
+    ]
+    for more, extra, said in refused_starts:
+        loaded = _loaded(tmp_path, _http(more=more), **env)
+        with pytest.raises(ServeRefusal) as refused:
+            start_up_checks(loaded, ["http"], {**env, **extra})
+        line = str(refused.value)
+        assert said in line and "\n" not in line, line
+        assert all(value not in line for value in extra.values())
+        with pytest.raises(BindRefused) as by_the_module:
+            bind_plan(loaded.config.http, {**env, **extra})
+        assert line == str(by_the_module.value)
+        # Not asked of a selection that leaves the listener out.
+        assert start_up_checks(loaded, ["mcp"], {**env, **extra}) == DSN
+    for more, extra in (("", {}), ('host = "localhost"\n', {}), ('host = "::1"\n', {}),
+                        (named, {"ORCHARD_HTTP_SECRET": HTTP_SECRET}),
+                        ('host = "0.0.0.0"\n' + named, {"ORCHARD_HTTP_SECRET": HTTP_SECRET})):
+        loaded = _loaded(tmp_path, _http(more=more), **env)
+        assert start_up_checks(loaded, ["http"], {**env, **extra}) == DSN
+
+
+def test_a_port_the_http_api_would_bind_is_refused_when_in_use(tmp_path):
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as taken:
+        taken.bind(("127.0.0.1", 0))
+        taken.listen()
+        port = taken.getsockname()[1]
+        env = {"HOST_DATABASE_URL": DSN}
+        loaded = _loaded(tmp_path, _http(port), **env)
+        with pytest.raises(ServeRefusal) as refused:
+            start_up_checks(loaded, ["mcp", "http"], env)
+        assert str(refused.value) == f"[http] port {port} on 127.0.0.1 is in use"
+        assert start_up_checks(loaded, ["mcp"], env) == DSN
+
+
+def test_serve_announces_the_http_api_and_warns_off_loopback(tmp_path, database,
+                                                             monkeypatch, capsys):
+    monkeypatch.setattr(serve, "Supervisor", _Recorder)
+    base = {"HOST_DATABASE_URL": database,
+            "KB_INFERENCE_URL": f"http://127.0.0.1:{free_port()}"}
+    named = 'secret = { env = "ORCHARD_HTTP_SECRET" }\n'
+    for host, shown, more, extra, warned in (
+            ("127.0.0.1", "127.0.0.1", "", {}, False),
+            ("::1", "[::1]", "", {}, False),
+            ("localhost", "localhost", named, {"ORCHARD_HTTP_SECRET": HTTP_SECRET}, False),
+            ("0.0.0.0", "0.0.0.0", named, {"ORCHARD_HTTP_SECRET": HTTP_SECRET}, True)):
+        port = free_port()
+        path = _write(tmp_path, _http(port, f'host = "{host}"\n{more}'))
+        assert main(str(path), only="http", env={**base, **extra}) == 0
+        assert _Recorder.seen["services"] == ["http"]
+        captured = capsys.readouterr()
+        assert captured.out.splitlines() == [
+            f"[kb-serve] config: {path.resolve()}",
+            f"[kb-serve] HTTP API: http://{shown}:{port}",
+            "[kb-serve] starting: http (Ctrl-C stops everything)"]
+        about_http = [line for line in captured.err.splitlines() if "HTTP API" in line]
+        if warned:
+            assert about_http == [
+                "kb serve: warning: the HTTP API is bound to '0.0.0.0', which other "
+                "machines may reach; its secret is a bearer token sent over plain HTTP, "
+                "so put TLS in front of it (a reverse proxy or a tunnel)"]
+        else:
+            assert about_http == []
+        assert HTTP_SECRET not in captured.out + captured.err
+    # Selected by default beside the five, it is listed last and announced after MCP.
+    path = _write(tmp_path, _http())
+    assert main(str(path), env=base) == 0
+    assert _Recorder.seen["services"] == [*SERVICES, "http"]
+    out = capsys.readouterr().out.splitlines()
+    assert [line.split(":")[0] for line in out] == [
+        "[kb-serve] config", "[kb-serve] MCP listener", "[kb-serve] HTTP API",
+        "[kb-serve] starting"]
+    assert out[-1] == ("[kb-serve] starting: ingest, reanalyze, resolve, consolidate, mcp, "
+                       "http (Ctrl-C stops everything)")

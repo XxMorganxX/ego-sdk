@@ -28,11 +28,12 @@ THROUGH_THE_ENGINE = {"KB_Core/src/kb_core/embed_backfill.py",
                       "KB_Core/src/kb_core/entity_resolve_daemon.py"}
 
 # name -> where its `kb` goes when passed by position (None: keyword only).
-# `embedders_from_env` is the MCP server's wrapper around the factory; its one shipped
+# `query_embedders` (kb_core.memories.query) is the read path's call of the factory, and
+# `embedders_from_env` is the MCP server's wrapper around it; the server's one shipped
 # caller hands it the tenant proxy, so each search is checked against its own database.
 BOUND_TO_A_DATABASE = {"build_embedder": 1, "build_embedding_enricher": 1,
                        "build_consolidation_clients": None, "_build_enrichers": None,
-                       "embedders_from_env": 1}
+                       "embedders_from_env": 1, "query_embedders": 1}
 
 
 def _shipped_files():

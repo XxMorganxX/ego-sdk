@@ -19,6 +19,9 @@ scenario started as a module and scenarios started through `main()`:
 - over HTTP behind the auth wall (`KB_MCP_AUTH`), as a public listener runs it: one
   request that is refused, then `should_exit`.
 
+Both HTTP scenarios give the server port 0: it binds a port of its own choosing, which
+the harness records and sends the requests to (see the harness's "Ports").
+
 `SURFACE_SCENARIOS` names the scenarios whose output follows the public surface by
 design. A change to the `kb` command's subcommands or options changes what `kb --help`
 prints, so `kb_help` is re-recorded in the commit that makes such a change; no other
@@ -166,6 +169,91 @@ def kb_config_check():
     H.run_main("ego_os.cli", "config", "check", name="kb")
 
 
+@scenario("kb_export_help", argparse=True,
+          env=lambda c: {"KB_TENANTS_CONFIG": str(c.tmp / "tenants.toml")})
+def kb_export_help():
+    """`kb export --help`: what the command that writes the portable file offers."""
+    H.run_main("ego_os.cli", "export", "--help", name="kb")
+
+
+@scenario("kb_import_help", argparse=True,
+          env=lambda c: {"KB_TENANTS_CONFIG": str(c.tmp / "tenants.toml")})
+def kb_import_help():
+    """`kb import --help`: what the command that loads a portable file offers."""
+    H.run_main("ego_os.cli", "import", "--help", name="kb")
+
+
+def _seed_notes(context, database) -> None:
+    """Two invented support tickets in a migrated database."""
+    from kb_core.db import migrate_pool, open_pool
+    from kb_core.domain import NodeRecord
+    from kb_core.knowledge_base import KnowledgeBase
+    from kb_core.registry import default_registry
+
+    pool = open_pool(database, max_size=1)
+    try:
+        migrate_pool(pool)
+        kb = KnowledgeBase(pool, default_registry())
+        for number, text in ((1, "The printer on floor two is out of toner."),
+                             (2, "A customer asks how to reset a password.")):
+            kb.upsert(NodeRecord(source="tickets", external_id=f"T-{number}", type="note",
+                                 slug=f"t{number}", parent_path="tickets.open",
+                                 content=text))
+    finally:
+        pool.close()
+
+
+@scenario("kb_export", env=_host_env, seed=_seed_notes, database=True)
+def kb_export():
+    """`kb export memories.jsonl`: the one line of counts, and nothing on stderr."""
+    os.environ.pop("KB_DATABASE_URL", None)
+    H.run_main("ego_os.cli", "export", "memories.jsonl", name="kb")
+
+
+def _portable_file(context, database) -> None:
+    """A file `kb export` would write, by hand: one folder, one note in it, the end
+    record. The database stays as it was made, never migrated."""
+    from kb_core import portable
+
+    def node(node_id, path, parent, **fields):
+        record = {"record": "node"}
+        for name, type_, _nullable in portable.NODE:
+            record[name] = {"tags": [], "importance_modifiers": {}, "importance": 1.0,
+                            "access_count": 0, "analysis_excluded": False,
+                            "entity_eligible": True, "enrichment_status": "none",
+                            "recrawl_cursor_adoption_pending": False,
+                            "ingested_at": "2031-03-10T12:00:00+00:00",
+                            "updated_at": "2031-03-10T12:00:00+00:00",
+                            "content_hash": "0" * 64}.get(name)
+        record.update(id=node_id, path=path, parent_id=parent, slug=path.rsplit(".", 1)[-1],
+                      **fields)
+        return record
+
+    folder = "6f1c2a52-8d0e-5b44-9a1e-0c3d4b5a6f70"
+    note = "0b7e9c31-2f4a-5d86-8e13-7a9c1d2e3f40"
+    records = [
+        {"record": "header", "format": portable.FORMAT, "version": portable.VERSION,
+         "exported_at": "2031-03-10T12:00:00+00:00", "engine": "0.0.0",
+         "schema": "0001_init"},
+        node(folder, "tickets", None, source="tree", external_id="tickets", type="folder",
+             content="tickets"),
+        node(note, "tickets.t1", folder, source="tickets", external_id="T-1", type="note",
+             content="The printer on floor two is out of toner."),
+        {"record": "end", "counts": {"node": 2, "entity": 0, "entity_link": 0,
+                                     "class_link": 0, "edge": 0}},
+    ]
+    (context.tmp / "memories.jsonl").write_text(
+        "".join(json.dumps(r) + "\n" for r in records), encoding="utf-8")
+
+
+@scenario("kb_import", env=_host_env, seed=_portable_file, database=True)
+def kb_import():
+    """`kb import memories.jsonl` into a new database, which it migrates first: the one
+    line of counts, and nothing on stderr."""
+    os.environ.pop("KB_DATABASE_URL", None)
+    H.run_main("ego_os.cli", "import", "memories.jsonl", name="kb")
+
+
 # ---- kb-mcp --------------------------------------------------------------------------------
 
 def mcp_env(context, **more: str) -> dict:
@@ -268,7 +356,7 @@ def _http_client(server) -> None:
 
 
 @scenario("mcp_http", database=True, drop=H.UVICORN_LINES + H.MCP_LINES,
-          env=lambda c: mcp_env(c, KB_MCP_TRANSPORT="http", KB_MCP_PORT=str(c.port)),
+          env=lambda c: mcp_env(c, KB_MCP_TRANSPORT="http", KB_MCP_PORT="0"),
           module="kb_mcp.server", starts="module")
 def mcp_http():
     """`python -m kb_mcp.server` over HTTP, as the local listener of a service set is
@@ -282,7 +370,7 @@ def _refused_client(server) -> None:
 
 
 @scenario("mcp_http_auth", database=True, drop=H.UVICORN_LINES + H.MCP_LINES,
-          env=lambda c: mcp_env(c, KB_MCP_TRANSPORT="http", KB_MCP_PORT=str(c.port),
+          env=lambda c: mcp_env(c, KB_MCP_TRANSPORT="http", KB_MCP_PORT="0",
                                 KB_MCP_AUTH="internal-secret",
                                 KB_MCP_INTERNAL_SECRET=INTERNAL_SECRET,
                                 KB_MCP_PUBLIC_HOSTNAME="kb.example.com"),

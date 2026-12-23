@@ -1,0 +1,18 @@
+usage: kb import [-h] [--config PATH] FILE
+
+Load FILE, written by kb export, into the database the config names, which
+must hold no memory yet. Every line is checked before it is written, and the
+file is applied whole or not at all. Migrates the database first, as kb sync
+does. Vectors and other derived layers are not in the file: kb-embed-backfill
+and kb-consolidate rebuild them. Exit 1 for a database that cannot be reached
+or holds memories already, and for a file of another format version or with a
+line that is refused.
+
+positional arguments:
+  FILE           the file kb export wrote
+
+options:
+  -h, --help     show this help message and exit
+  --config PATH  the kb.toml to read; without it, the file KB_CONFIG names,
+                 else kb.toml in the working directory, else no file (the
+                 environment and sources.toml)

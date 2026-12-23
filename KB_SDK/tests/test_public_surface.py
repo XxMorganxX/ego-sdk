@@ -13,6 +13,19 @@ the two environment variables every shipped command reads for its logging, and i
 the same three; the module does not print it. The exit statuses of `kb` are not pinned
 here: the tests of each command assert them.
 
+The memory API (`Memories`, what it returns and what it raises) is pinned in
+`PUBLIC_SURFACE` with everything else, and has no recorded file of its own. One pin has
+one way to be changed and one rule for announcing it: a second file would need its own
+baseline, its own comparison and its own changelog rule, and the two could then disagree
+about the same class. So `Memories` and `AsyncMemories` are described as `Engine` is,
+member by member under keys like `Memories.search` and `AsyncMemories.search` (a
+coroutine's kind says it is one); an error that defines no constructor is its bases and its
+`code`; a result type is its constructor (the fields, their types and their `Literal`
+values) and the signatures of its renderings; and the limits a caller can run into are
+the `limits` of `Memories`, read from the constants the facade enforces. The annotations
+are source strings on every Python version, because the modules that define them use
+`from __future__ import annotations`.
+
 The names are loaded on first use. `import ego_os` runs before any of its modules can,
 and one of the commands this package owns must never load a database driver, so an eager
 re-export would make that impossible to keep."""
@@ -28,6 +41,7 @@ import shutil
 import subprocess
 import sys
 import tomllib
+import typing
 from pathlib import Path
 
 import pytest
@@ -36,14 +50,31 @@ import ego_os
 
 ROOT = Path(__file__).resolve().parents[2]
 
-NAMES = ["CategoryPreference", "ConceptPreferences", "ConfigError", "Database",
-         "DescriptionPreferences", "DocumentPreferences", "Embedding", "Engine", "EngineConfig",
-         "Enrichment", "EntityPreferences", "ExampleNames", "Files", "Ingest", "JsonFormatter",
-         "LoadedConfig", "Mcp", "Preferences", "Receiver", "Secret", "Source", "Telemetry",
-         "load_config"]
+# The memory API: `Memories` and its async form `AsyncMemories`, the five types they
+# return, the seven errors they raise, the type of a prose field, and the three names for
+# text that goes to a model and comes back.
+MEMORY_API = ["AsyncMemories", "Confidence", "Conflict", "Hit", "InvalidRequest", "Memories",
+              "MemoriesError", "Memory", "NotFound", "Page", "SearchResults", "StartupError",
+              "TooLarge", "UNTRUSTED_NOTE", "Unavailable", "UntrustedText", "memory_id",
+              "unframe"]
+
+NAMES = sorted([
+    "CategoryPreference", "ConceptPreferences", "ConfigError", "Database",
+    "DescriptionPreferences", "DocumentPreferences", "Embedding", "Engine", "EngineConfig",
+    "Enrichment", "EntityPreferences", "ExampleNames", "Files", "Http", "Ingest",
+    "JsonFormatter",
+    "LoadedConfig", "Mcp", "Preferences", "Receiver", "Secret", "Source", "Telemetry",
+    "load_config", *MEMORY_API])
 
 # The module each exported name is the object of, where that is not `kb_core.config`.
-DEFINED_IN = {"Engine": "kb_core.engine", "JsonFormatter": "kb_core.logs"}
+DEFINED_IN = {"Engine": "kb_core.engine", "JsonFormatter": "kb_core.logs",
+              **dict.fromkeys(MEMORY_API, "kb_core.memories")}
+
+# The classes whose members are pinned one by one, under keys like `Engine.sync`, each
+# with the special members a caller uses that `_member_names` leaves out.
+MEMBER_CLASSES = {"Engine": ("__enter__", "__exit__"),
+                  "Memories": ("__init__", "__enter__", "__exit__"),
+                  "AsyncMemories": ("__init__", "__aenter__", "__aexit__")}
 
 # Every console script of the three packages that had one before this package existed,
 # with its target, copied from their pyproject files. This package adds `kb` and must
@@ -103,6 +134,15 @@ VERSION_MODULES = {
 EXAMPLES = sorted((ROOT / "KB_SDK" / "examples" / "typed_host").glob("*.py"))
 # What the example host may call on an engine: the members a host is meant to use.
 ENGINE_MEMBERS = {"open", "migrate", "sync", "push", "close"}
+# The examples that open an engine themselves, and the one that only uses the memory API.
+ENGINE_EXAMPLES = [path for path in EXAMPLES if path.name != "memories_worker.py"]
+MEMORIES_EXAMPLE = ROOT / "KB_SDK" / "examples" / "typed_host" / "memories_worker.py"
+# What a host calls on `Memories`: everything the class has for a caller.
+MEMORIES_MEMBERS = {"open", "close", "engine", "add", "get", "search", "list", "update",
+                    "delete"}
+# What a host calls on `AsyncMemories`: the same six verbs, as coroutines.
+VERBS = ("add", "get", "search", "list", "update", "delete")
+ASYNC_MEMORIES_MEMBERS = {"open", "aclose", "sync", *VERBS}
 # Wheel package directories that carry no `py.typed`, each with the reason.
 NOT_HOST_API = {
     "KB_Core/dashboard": "the dashboard application, which a host runs and does not import; "
@@ -139,7 +179,7 @@ def test_importing_the_package_loads_no_engine_code():
 
 def test_the_public_names_are_the_engine_objects():
     import importlib
-    assert sorted(ego_os.__all__) == NAMES
+    assert sorted(ego_os.__all__) == NAMES and len(NAMES) == len(set(NAMES)) == 42
     assert sorted(ego_os._NAMES) == NAMES       # the list and the table it is loaded from
     assert set(NAMES) <= set(dir(ego_os))
     assert set(DEFINED_IN) < set(NAMES)
@@ -363,10 +403,46 @@ def test_the_module_getattr_is_hidden_from_a_type_checker():
 
 
 def test_the_type_check_reads_the_host_and_the_first_example():
-    assert [path.name for path in EXAMPLES] == ["first_sync.py", "host.py"]
+    assert [path.name for path in EXAMPLES] == ["first_sync.py", "host.py",
+                                                "memories_worker.py"]
+    assert [path.name for path in ENGINE_EXAMPLES] == ["first_sync.py", "host.py"]
+    # Each is named to the type check, once, and nothing else is.
+    script = (ROOT / "scripts" / "ci" / "typecheck.sh").read_text(encoding="utf-8")
+    assert re.findall(r'^check "\$host_dir" (\S+)$', script, flags=re.MULTILINE) == [
+        "host.py", "first_sync.py", "memories_worker.py"]
 
 
-@pytest.mark.parametrize("example", EXAMPLES, ids=lambda path: path.name)
+def test_the_memory_example_imports_only_public_names():
+    """The memory API's example is held as the engine's are: it imports the standard
+    library and public names of `ego_os`, and it never opens an engine or reaches through
+    one. It calls only what `Memories` has for a caller, hands a model nothing but a
+    `for_model()` rendering, and reads no field of a memory that is prose without it."""
+    tree = ast.parse(MEMORIES_EXAMPLE.read_text(encoding="utf-8"))
+    taken: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                assert alias.name.split(".")[0] in sys.stdlib_module_names, alias.name
+        elif isinstance(node, ast.ImportFrom):
+            assert node.level == 0 and node.module == "ego_os", ast.unparse(node)
+            taken |= {alias.name for alias in node.names}
+    assert "Memories" in taken and taken <= set(ego_os.__all__), sorted(taken)
+    assert not taken & {"Engine", "EngineConfig"}
+
+    attributes = [node for node in ast.walk(tree) if isinstance(node, ast.Attribute)]
+    assert not {node.attr for node in attributes} & {"kb", "engine", "pool"}
+    on_memories = {node.attr for node in attributes if isinstance(node.value, ast.Name)
+                   and node.value.id in ("memories", "Memories")}
+    assert {"open", "add", "search"} <= on_memories <= MEMORIES_MEMBERS, sorted(on_memories)
+    # The prose of a memory goes to the model through the rendering, never as a field.
+    assert not {node.attr for node in attributes} & {"content", "summary", "snippet"}
+    model_calls = [node for node in ast.walk(tree) if isinstance(node, ast.Call)
+                   and isinstance(node.func, ast.Name) and node.func.id == "my_model"]
+    assert len(model_calls) == 1
+    assert ast.unparse(model_calls[0].args[0]) == "found.for_model()"
+
+
+@pytest.mark.parametrize("example", ENGINE_EXAMPLES, ids=lambda path: path.name)
 def test_the_example_host_imports_only_public_names(example):
     """An example is the caller the type check stands for, so it may lean on nothing a
     host is not meant to use: it imports the standard library and public names of
@@ -551,7 +627,8 @@ def _describe_model(model: type) -> dict:
 
 def _describe_member(owner: type, name: str) -> dict:
     """One member of a class: what kind of thing it is, the signature of a callable, and
-    the type a property returns."""
+    the type a property returns. A coroutine function's kind says so (`async method`,
+    `async classmethod`): awaiting a call is part of how it is called."""
     raw = inspect.getattr_static(owner, name)
     if isinstance(raw, property):
         returns = inspect.signature(raw.fget).return_annotation
@@ -559,9 +636,12 @@ def _describe_member(owner: type, name: str) -> dict:
                 "returns": returns if isinstance(returns, str) else inspect.formatannotation(returns)}
     if isinstance(raw, (classmethod, staticmethod)):
         kind = "classmethod" if isinstance(raw, classmethod) else "staticmethod"
+        if inspect.iscoroutinefunction(raw.__func__):
+            kind = f"async {kind}"
         return {"kind": kind, "signature": str(inspect.signature(getattr(owner, name)))}
     if inspect.isfunction(raw):
-        return {"kind": "method", "signature": str(inspect.signature(raw))}
+        kind = "async method" if inspect.iscoroutinefunction(raw) else "method"
+        return {"kind": kind, "signature": str(inspect.signature(raw))}
     return {"kind": "attribute"}
 
 
@@ -576,24 +656,67 @@ def _member_names(cls: type) -> list[str]:
     return sorted(names)
 
 
+def _memory_limits() -> dict:
+    """The limits of the memory API that the stability statement promises, read from the
+    constants the facade enforces. The defaults of `limit` are in the signatures."""
+    import kb_core.memories.facade as facade
+
+    return {"search_limit_max": facade.SEARCH_LIMIT_MAX,
+            "list_limit_max": facade.LIST_LIMIT_MAX,
+            "content_bytes_max": facade.MAX_CONTENT_BYTES,
+            "under_label_chars_max": facade.LABEL_MAX_CHARS,
+            "under_labels_max": facade.UNDER_MAX_LABELS,
+            "key_chars_max": facade.KEY_MAX_CHARS}
+
+
+def _defines_no_constructor(cls: type) -> bool:
+    """Whether no class of ours in `cls`'s ancestry defines `__init__`: the constructor
+    is then a builtin's, and its signature follows the Python version, not this package."""
+    return not any("__init__" in vars(base) for base in cls.__mro__
+                   if base.__module__ != "builtins")
+
+
 def _describe_surface() -> dict:
-    """Every exported name as its caller sees it. Every member of `Engine` is here, so any
-    change to one is noticed; which of them are promised is the README's to say."""
+    """Every exported name as its caller sees it. Every member of `Engine`, `Memories`
+    and `AsyncMemories` is here, so any change to one is noticed; which of them are
+    promised is the README's to say."""
     surface = {}
     for name in sorted(ego_os.__all__):
         thing = getattr(ego_os, name)
-        if name == "Engine":
-            members = sorted({*_member_names(thing), "__enter__", "__exit__"})
+        if name in MEMBER_CLASSES:
+            members = sorted({*_member_names(thing), *MEMBER_CLASSES[name]})
             surface[name] = {"kind": "class",
                              "members": {member: _describe_member(thing, member)
                                          for member in members}}
+            if name == "Memories":
+                surface[name] = {"kind": "class", "limits": _memory_limits(),
+                                 "members": surface[name]["members"]}
+        elif isinstance(thing, str):
+            # A constant is its type. Its text is not pinned: it is a sentence.
+            surface[name] = {"kind": "constant", "type": "str"}
+        elif isinstance(thing, typing.NewType):
+            surface[name] = {"kind": "newtype", "supertype": thing.__supertype__.__name__}
         elif isinstance(thing, type) and hasattr(thing, "model_json_schema"):
             surface[name] = _describe_model(thing)
+        elif (isinstance(thing, type) and issubclass(thing, BaseException)
+              and _defines_no_constructor(thing)):
+            # Its constructor is `Exception`'s, so what a caller has is what it can catch
+            # the error as and the `code` that names it.
+            surface[name] = {"kind": "exception",
+                             "bases": [base.__name__ for base in thing.__bases__],
+                             "code": getattr(thing, "code", None)}
         elif isinstance(thing, type):
             kind = ("exception" if issubclass(thing, BaseException)
                     else "dataclass" if dataclasses.is_dataclass(thing) else "class")
             surface[name] = {"kind": kind, "signature": str(inspect.signature(thing)),
                              "members": _member_names(thing)}
+            renderings = [member for member in ("to_dict", "for_model")
+                          if kind == "dataclass" and inspect.isfunction(
+                              inspect.getattr_static(thing, member, None))]
+            if renderings:
+                surface[name]["renderings"] = {
+                    member: str(inspect.signature(getattr(thing, member)))
+                    for member in renderings}
         else:
             surface[name] = {"kind": "function", "signature": str(inspect.signature(thing))}
     return surface
@@ -691,25 +814,27 @@ def _changed_keys(surface: dict, command: dict, tools: list[str], baseline_surfa
                   baseline_command: dict, baseline_tools: list[str]) -> list[str]:
     """The keys at which a surface differs from a baseline, sorted: an entry that changed,
     or one that only one side has. A key is an exported name, `Engine.<member>` for a
-    member of `Engine` (and `Engine` for the class itself), `kb` for the command's own
-    options, `kb <subcommand path>` for a subcommand's, and the name of an MCP tool that
-    only one side registers."""
+    member of `Engine`, `Memories.<member>` for one of `Memories` and
+    `AsyncMemories.<member>` for one of `AsyncMemories` (and the bare name for the class
+    itself, which for `Memories` includes its limits), `kb` for the
+    command's own options, `kb <subcommand path>` for a subcommand's, and the name of an
+    MCP tool that only one side registers."""
     keys: set[str] = set(tools) ^ set(baseline_tools)
     for name in {*surface, *baseline_surface}:
         now, then = surface.get(name, _MISSING), baseline_surface.get(name, _MISSING)
-        if name != "Engine":
+        if name not in MEMBER_CLASSES:
             if now != then:
                 keys.add(name)
             continue
         members_now = {} if now is _MISSING else now.get("members", {})
         members_then = {} if then is _MISSING else then.get("members", {})
-        keys |= {f"Engine.{member}" for member in {*members_now, *members_then}
+        keys |= {f"{name}.{member}" for member in {*members_now, *members_then}
                  if members_now.get(member, _MISSING) != members_then.get(member, _MISSING)}
         rest_now, rest_then = (
             entry if entry is _MISSING else {k: v for k, v in entry.items() if k != "members"}
             for entry in (now, then))
         if rest_now != rest_then:
-            keys.add("Engine")
+            keys.add(name)
     keys |= {path for path in {*command, *baseline_command}
              if command.get(path, _MISSING) != baseline_command.get(path, _MISSING)}
     return sorted(keys)
@@ -774,6 +899,66 @@ _HOW_TO_CHANGE = (
 
 # What a caller of the exported names sees. `_describe_surface` builds it from the code.
 PUBLIC_SURFACE = {
+    "AsyncMemories": {
+        "kind": "class",
+        "members": {
+            "__aenter__": {"kind": "async method", "signature": "(self) -> 'AsyncMemories'"},
+            "__aexit__": {"kind": "async method", "signature": "(self, *exc: 'object') -> 'None'"},
+            "__init__": {
+                "kind": "method",
+                "signature": (
+                    "(self, memories: 'Memories', *, workers: 'int | None' = None) -> 'None'"),
+            },
+            "aclose": {"kind": "async method", "signature": "(self) -> 'None'"},
+            "add": {
+                "kind": "async method",
+                "signature": (
+                    "(self, content: 'str', *, key: 'str | None' = None, "
+                    "title: 'str | None' = None, under: 'str' = '', tags: 'Sequence[str]' = (), "
+                    "summary: 'str | None' = None, uri: 'str | None' = None, "
+                    "event_at: 'datetime | None' = None) -> 'Memory'"),
+            },
+            "delete": {"kind": "async method", "signature": "(self, id: 'UUID | str') -> 'bool'"},
+            "get": {
+                "kind": "async method",
+                "signature": (
+                    "(self, id: 'UUID | str', *, track_access: 'bool' = True) -> 'Memory | None'"),
+            },
+            "list": {
+                "kind": "async method",
+                "signature": (
+                    "(self, *, under: 'str | None' = None, tags: 'Sequence[str] | None' = None, "
+                    "kind: 'str | None' = None, source: 'str | None' = None, limit: 'int' = 50, "
+                    "cursor: 'str | None' = None) -> 'Page'"),
+            },
+            "open": {
+                "kind": "async classmethod",
+                "signature": (
+                    "(config: 'EngineConfig | LoadedConfig | None' = None, *, "
+                    "dsn: 'str | None' = None, pool: 'ConnectionPool | None' = None, "
+                    "max_size: 'int | None' = None, min_size: 'int | None' = None, "
+                    "env: 'Mapping[str, str] | None' = None, embed_timeout: 'float' = 15.0, "
+                    "workers: 'int | None' = None) -> 'AsyncMemories'"),
+            },
+            "search": {
+                "kind": "async method",
+                "signature": (
+                    "(self, query: 'str', *, under: 'str | None' = None, "
+                    "tags: 'Sequence[str] | None' = None, kind: 'str | None' = None, "
+                    "source: 'str | None' = None, since: 'datetime | None' = None, "
+                    "until: 'datetime | None' = None, include_dead: 'bool' = True, "
+                    "limit: 'int' = 20, track_access: 'bool' = True) -> 'SearchResults'"),
+            },
+            "sync": {"kind": "property", "returns": "Memories"},
+            "update": {
+                "kind": "async method",
+                "signature": (
+                    "(self, id: 'UUID | str', *, title: 'str | None' = None, "
+                    "content: 'str | None' = None, summary: 'str | None' = None, "
+                    "uri: 'str | None' = None, tags: 'Sequence[str] | None' = None) -> 'Memory'"),
+            },
+        },
+    },
     "CategoryPreference": {
         "kind": "model",
         "fields": {
@@ -790,11 +975,20 @@ PUBLIC_SURFACE = {
             "emphasize": {"required": False, "types": ["null", "string"], "default": None},
         },
     },
+    "Confidence": {
+        "kind": "dataclass",
+        "signature": (
+            "(*, "
+            "level: \"Literal['strong', 'weak', 'keyword', 'none', 'scoped', 'uncalibrated']\", "
+            "best_similarity: 'float | None') -> None"),
+        "members": ["best_similarity", "level"],
+    },
     "ConfigError": {
         "kind": "exception",
         "signature": "(field: 'str', message: 'str') -> 'None'",
         "members": [],
     },
+    "Conflict": {"kind": "exception", "bases": ["MemoriesError", "ValueError"], "code": "conflict"},
     "Database": {
         "kind": "model",
         "fields": {
@@ -890,6 +1084,7 @@ PUBLIC_SURFACE = {
             "embedding": {"required": False, "types": ["Embedding"]},
             "enrichment": {"required": False, "types": ["Enrichment"]},
             "telemetry": {"required": False, "types": ["Telemetry"]},
+            "http": {"required": False, "types": ["Http"]},
             "files": {"required": False, "types": ["Files"]},
             "preferences": {"required": False, "types": ["Preferences"]},
         },
@@ -927,12 +1122,35 @@ PUBLIC_SURFACE = {
             "enrichment": {"required": False, "types": ["null", "string"], "default": None},
         },
     },
+    "Hit": {
+        "kind": "dataclass",
+        "signature": (
+            "(*, memory: 'Memory', snippet: 'UntrustedText', similarity: 'float | None', "
+            "rank: 'float') -> None"),
+        "members": ["memory", "rank", "similarity", "snippet"],
+    },
+    "Http": {
+        "kind": "model",
+        "fields": {
+            "enabled": {"required": False, "types": ["boolean"], "default": False},
+            "host": {"required": False, "types": ["string"], "default": "127.0.0.1"},
+            "port": {"required": False, "types": ["integer"], "default": 8050},
+            "secret": {"required": False, "types": ["null", "object"], "default": None},
+            "pool_max": {"required": False, "types": ["integer"], "default": 8},
+            "max_inflight": {"required": False, "types": ["integer"], "default": 32},
+        },
+    },
     "Ingest": {
         "kind": "model",
         "fields": {
             "tick": {"required": False, "types": ["number", "string"], "default": 20.0},
             "receiver": {"required": False, "types": ["Receiver"]},
         },
+    },
+    "InvalidRequest": {
+        "kind": "exception",
+        "bases": ["MemoriesError", "ValueError"],
+        "code": "invalid_request",
     },
     "JsonFormatter": {
         "kind": "class",
@@ -970,6 +1188,121 @@ PUBLIC_SURFACE = {
             "port": {"required": False, "types": ["integer"], "default": 3000},
         },
     },
+    "Memories": {
+        "kind": "class",
+        "limits": {
+            "search_limit_max": 50,
+            "list_limit_max": 100,
+            "content_bytes_max": 1048576,
+            "under_label_chars_max": 255,
+            "under_labels_max": 32,
+            "key_chars_max": 512,
+        },
+        "members": {
+            "__enter__": {"kind": "method", "signature": "(self) -> 'Memories'"},
+            "__exit__": {"kind": "method", "signature": "(self, *exc: 'object') -> 'None'"},
+            "__init__": {
+                "kind": "method",
+                "signature": "(self, engine: 'Engine', *, embed_timeout: 'float' = 15.0) -> 'None'",
+            },
+            "add": {
+                "kind": "method",
+                "signature": (
+                    "(self, content: 'str', *, key: 'str | None' = None, "
+                    "title: 'str | None' = None, under: 'str' = '', tags: 'Sequence[str]' = (), "
+                    "summary: 'str | None' = None, uri: 'str | None' = None, "
+                    "event_at: 'datetime | None' = None) -> 'Memory'"),
+            },
+            "close": {"kind": "method", "signature": "(self) -> 'None'"},
+            "delete": {"kind": "method", "signature": "(self, id: 'UUID | str') -> 'bool'"},
+            "engine": {"kind": "property", "returns": "Engine"},
+            "get": {
+                "kind": "method",
+                "signature": (
+                    "(self, id: 'UUID | str', *, track_access: 'bool' = True) -> 'Memory | None'"),
+            },
+            "list": {
+                "kind": "method",
+                "signature": (
+                    "(self, *, under: 'str | None' = None, tags: 'Sequence[str] | None' = None, "
+                    "kind: 'str | None' = None, source: 'str | None' = None, limit: 'int' = 50, "
+                    "cursor: 'str | None' = None) -> 'Page'"),
+            },
+            "open": {
+                "kind": "classmethod",
+                "signature": (
+                    "(config: 'EngineConfig | LoadedConfig | None' = None, *, "
+                    "dsn: 'str | None' = None, pool: 'ConnectionPool | None' = None, "
+                    "max_size: 'int | None' = None, min_size: 'int | None' = None, "
+                    "env: 'Mapping[str, str] | None' = None, "
+                    "embed_timeout: 'float' = 15.0) -> 'Memories'"),
+            },
+            "search": {
+                "kind": "method",
+                "signature": (
+                    "(self, query: 'str', *, under: 'str | None' = None, "
+                    "tags: 'Sequence[str] | None' = None, kind: 'str | None' = None, "
+                    "source: 'str | None' = None, since: 'datetime | None' = None, "
+                    "until: 'datetime | None' = None, include_dead: 'bool' = True, "
+                    "limit: 'int' = 20, track_access: 'bool' = True) -> 'SearchResults'"),
+            },
+            "update": {
+                "kind": "method",
+                "signature": (
+                    "(self, id: 'UUID | str', *, title: 'str | None' = None, "
+                    "content: 'str | None' = None, summary: 'str | None' = None, "
+                    "uri: 'str | None' = None, tags: 'Sequence[str] | None' = None) -> 'Memory'"),
+            },
+        },
+    },
+    "MemoriesError": {"kind": "exception", "bases": ["Exception"], "code": "internal"},
+    "Memory": {
+        "kind": "dataclass",
+        "signature": (
+            "(*, id: 'UUID', key: 'str', source: 'str', path: 'str', title: 'str | None', "
+            "content: 'UntrustedText', summary: 'UntrustedText | None', tags: 'tuple[str, ...]', "
+            "uri: 'str | None', kind: 'str | None', event_at: 'datetime | None', "
+            "at: 'datetime | None', created_at: 'datetime', updated_at: 'datetime', "
+            "lifecycle: \"Literal['active', 'noise', 'dead']\", "
+            "status: \"Literal['none', 'pending', 'processing', 'done', 'failed']\", "
+            "embedded: 'bool') -> None"),
+        "members": [
+            "at",
+            "content",
+            "created_at",
+            "embedded",
+            "event_at",
+            "for_model",
+            "id",
+            "key",
+            "kind",
+            "lifecycle",
+            "path",
+            "source",
+            "status",
+            "summary",
+            "tags",
+            "title",
+            "to_dict",
+            "updated_at",
+            "uri",
+        ],
+        "renderings": {
+            "to_dict": "(self, *, frames: 'bool' = True) -> 'dict[str, Any]'",
+            "for_model": "(self) -> 'str'",
+        },
+    },
+    "NotFound": {
+        "kind": "exception",
+        "bases": ["MemoriesError", "LookupError"],
+        "code": "not_found",
+    },
+    "Page": {
+        "kind": "dataclass",
+        "signature": "(*, items: 'tuple[Memory, ...]', next_cursor: 'str | None') -> None",
+        "members": ["items", "next_cursor", "to_dict"],
+        "renderings": {"to_dict": "(self, *, frames: 'bool' = True) -> 'dict[str, Any]'"},
+    },
     "Preferences": {
         "kind": "model",
         "fields": {
@@ -993,6 +1326,17 @@ PUBLIC_SURFACE = {
             },
         },
     },
+    "SearchResults": {
+        "kind": "dataclass",
+        "signature": (
+            "(*, hits: 'tuple[Hit, ...]', confidence: 'Confidence', "
+            "embedder: \"Literal['ok', 'unavailable', 'off']\", truncated: 'bool') -> None"),
+        "members": ["confidence", "embedder", "for_model", "hits", "to_dict", "truncated"],
+        "renderings": {
+            "to_dict": "(self, *, frames: 'bool' = True) -> 'dict[str, Any]'",
+            "for_model": "(self) -> 'str'",
+        },
+    },
     "Secret": {
         "kind": "class",
         "signature": "(*, env_name: 'str | None' = None, literal: 'str | None' = None) -> 'None'",
@@ -1010,10 +1354,15 @@ PUBLIC_SURFACE = {
             "options": {"required": False, "types": ["object"]},
         },
     },
+    "StartupError": {"kind": "exception", "bases": ["MemoriesError"], "code": "not_ready"},
     "Telemetry": {
         "kind": "model",
         "fields": {"enabled": {"required": False, "types": ["boolean"], "default": False}},
     },
+    "TooLarge": {"kind": "exception", "bases": ["InvalidRequest"], "code": "too_large"},
+    "UNTRUSTED_NOTE": {"kind": "constant", "type": "str"},
+    "Unavailable": {"kind": "exception", "bases": ["MemoriesError"], "code": "unavailable"},
+    "UntrustedText": {"kind": "newtype", "supertype": "str"},
     "load_config": {
         "kind": "function",
         "signature": (
@@ -1021,6 +1370,8 @@ PUBLIC_SURFACE = {
             "env: 'Mapping[str, str] | None' = None, "
             "overrides: 'Mapping[str, Any] | None' = None) -> 'LoadedConfig'"),
     },
+    "memory_id": {"kind": "function", "signature": "(key: 'str') -> 'UUID'"},
+    "unframe": {"kind": "function", "signature": "(value: '_Text') -> '_Text'"},
 }
 
 # What the `kb` command line takes. `_describe_command` builds it from the parser.
@@ -1032,6 +1383,8 @@ KB_COMMAND = {
         "options": ["--config PATH", "--json", "--prompt NAME", "--prompts", "-h, --help"],
         "positionals": ["[PATH]"],
     },
+    "kb export": {"options": ["--config PATH", "--force", "-h, --help"], "positionals": ["FILE"]},
+    "kb import": {"options": ["--config PATH", "-h, --help"], "positionals": ["FILE"]},
     "kb init": {
         "options": [
             "--config PATH", "--database-url-env NAME", "--embed {openai-compatible,none}",
@@ -1413,7 +1766,8 @@ def test_the_public_surface_is_the_pinned_one():
     # A key names one thing: no tool is called what an exported name or a subcommand is.
     assert MCP_TOOLS == sorted(set(MCP_TOOLS))
     assert not set(MCP_TOOLS) & ({*PUBLIC_SURFACE, *KB_COMMAND}
-                                 | {f"Engine.{m}" for m in PUBLIC_SURFACE["Engine"]["members"]})
+                                 | {f"{name}.{m}" for name in MEMBER_CLASSES
+                                    for m in PUBLIC_SURFACE[name]["members"]})
 
 
 def test_two_interpreters_print_the_same_surface():
@@ -1560,6 +1914,23 @@ def test_the_stability_statement_lists_what_the_code_has():
     assert set(members) == {*ENGINE_MEMBERS, "__enter__", "__exit__"}, members
     assert "kb" not in members
 
+    # Every member of `Memories` is promised, so the list is the class.
+    members = _marked_names(readme, "memories-members")
+    assert len(members) == len(set(members)), members
+    assert sorted(members) == sorted(PUBLIC_SURFACE["Memories"]["members"]), _HOW_TO_CHANGE
+    assert set(members) == {*MEMORIES_MEMBERS, *MEMBER_CLASSES["Memories"]}, members
+    # And of `AsyncMemories`, which every member is promised too.
+    members = _marked_names(readme, "async-memories-members")
+    assert len(members) == len(set(members)), members
+    assert sorted(members) == sorted(PUBLIC_SURFACE["AsyncMemories"]["members"]), _HOW_TO_CHANGE
+    assert set(members) == {*ASYNC_MEMORIES_MEMBERS, *MEMBER_CLASSES["AsyncMemories"]}, members
+    # And each promised limit is written there as the facade enforces it.
+    statement = readme.split(f"\n## {ANNOUNCED_UNDER}\n", 1)[1]
+    limits = [span for span in _marked_names(statement, "memories-limits")
+              if re.fullmatch(r"[0-9,]+", span)]
+    assert sorted(limits) == sorted(
+        f"{value:,}" for value in PUBLIC_SURFACE["Memories"]["limits"].values()), limits
+
     tools = _marked_names(readme, "mcp-tools")
     assert len(tools) == len(set(tools)), tools
     assert sorted(tools) == MCP_TOOLS, _HOW_TO_CHANGE
@@ -1634,6 +2005,34 @@ def _without_engine_member(surface: dict, command: dict, tools: list) -> None:
     del surface["Engine"]["members"]["push"]
 
 
+def _altered_memories_search(surface: dict, command: dict, tools: list) -> None:
+    surface["Memories"]["members"]["search"]["signature"] = "(self, query: 'str') -> 'SearchResults'"
+
+
+def _new_memories_member(surface: dict, command: dict, tools: list) -> None:
+    surface["Memories"]["members"]["prune"] = {"kind": "method", "signature": "(self) -> 'int'"}
+
+
+def _async_search_made_sync(surface: dict, command: dict, tools: list) -> None:
+    surface["AsyncMemories"]["members"]["search"]["kind"] = "method"
+
+
+def _altered_async_open(surface: dict, command: dict, tools: list) -> None:
+    surface["AsyncMemories"]["members"]["open"]["signature"] = "() -> 'AsyncMemories'"
+
+
+def _raised_search_limit(surface: dict, command: dict, tools: list) -> None:
+    surface["Memories"]["limits"]["search_limit_max"] = 51
+
+
+def _renamed_error_code(surface: dict, command: dict, tools: list) -> None:
+    surface["NotFound"]["code"] = "missing"
+
+
+def _new_memory_field(surface: dict, command: dict, tools: list) -> None:
+    surface["Memory"]["members"].append("orchard")
+
+
 def _new_tool(surface: dict, command: dict, tools: list) -> None:
     tools.append("prune_orchard")
 
@@ -1650,6 +2049,13 @@ def _without_tool(surface: dict, command: dict, tools: list) -> None:
     (_extra_option, "kb config show"),
     (_new_subcommand, "kb orchard"),
     (_without_engine_member, "Engine.push"),
+    (_altered_memories_search, "Memories.search"),
+    (_new_memories_member, "Memories.prune"),
+    (_async_search_made_sync, "AsyncMemories.search"),
+    (_altered_async_open, "AsyncMemories.open"),
+    (_raised_search_limit, "Memories"),
+    (_renamed_error_code, "NotFound"),
+    (_new_memory_field, "Memory"),
     (_new_tool, "prune_orchard"),
     (_without_tool, "get_memory"),
 ])
@@ -1699,12 +2105,218 @@ def test_several_changes_are_each_found():
     tools[tools.index("expand")] = "widen"
     command["kb"]["options"].append("--orchard")
     del surface["Engine"]
+    _altered_memories_search(surface, command, tools)
+    _raised_search_limit(surface, command, tools)
     keys = _changed_keys(surface, command, tools, PUBLIC_SURFACE, KB_COMMAND, MCP_TOOLS)
     assert keys == sorted(["Engine", "Orchard", "Secret", "Source", "kb", "kb config show",
                            "prune_orchard", "get_memory", "expand", "widen",
+                           "Memories", "Memories.search",
                            *(f"Engine.{member}" for member in PUBLIC_SURFACE["Engine"]["members"])])
     text = _changelog("Changed: `Secret` and `kb config show`.")
     assert _unannounced(keys, text) == [key for key in keys if key not in ("Secret", "kb config show")]
+
+
+# ---- the memory API ----------------------------------------------------------------------------
+#
+# `PUBLIC_SURFACE` holds the memory API as text. The tests below hold what that text cannot
+# say by itself: that the two ways in take the same arguments, that the errors are the
+# table the guide prints, that a type's recorded fields are its real ones, and that the
+# package under the names holds no engine logic of its own.
+
+MEMORIES_PACKAGE = ROOT / "KB_Core" / "src" / "kb_core" / "memories"
+
+# Each error of the memory API: the classes it can be caught as, and its `code`.
+MEMORY_ERRORS = {
+    "MemoriesError": (("Exception",), "internal"),
+    "StartupError": (("MemoriesError",), "not_ready"),
+    "InvalidRequest": (("MemoriesError", "ValueError"), "invalid_request"),
+    "TooLarge": (("InvalidRequest",), "too_large"),
+    "NotFound": (("MemoriesError", "LookupError"), "not_found"),
+    "Conflict": (("MemoriesError", "ValueError"), "conflict"),
+    "Unavailable": (("MemoriesError",), "unavailable"),
+}
+
+
+def test_the_memory_api_is_the_eighteen_names_of_one_package():
+    import kb_core.memories
+
+    assert sorted(kb_core.memories.__all__) == sorted(MEMORY_API) and len(MEMORY_API) == 18
+    assert sorted(name for name, module in ego_os._NAMES.items()
+                  if module == "kb_core.memories") == sorted(MEMORY_API)
+    # What stays private stays unexported: the engine's own types and helpers.
+    for private in ("KnowledgeBase", "Node", "NodeRecord", "Record", "Frame", "sanitize_slug",
+                    "signed_headers", "QueryVectors", "check_size"):
+        assert private not in ego_os.__all__
+        with pytest.raises(AttributeError):
+            getattr(ego_os, private)
+
+
+def test_open_takes_what_engine_open_takes():
+    """`Memories.open` repeats `Engine.open`, parameter for parameter, except `policy`
+    (whose type is not public): a keyword `Engine.open` gains has to be given to the
+    memory API in the same change."""
+    engine = inspect.signature(ego_os.Engine.open).parameters
+    memories = inspect.signature(ego_os.Memories.open).parameters
+    assert "policy" in engine and "policy" not in memories
+    for name, parameter in engine.items():
+        if name == "policy":
+            continue
+        assert name in memories, f"Memories.open lacks Engine.open's parameter {name!r}"
+        assert (memories[name].kind, memories[name].default, memories[name].annotation) == (
+            parameter.kind, parameter.default, parameter.annotation), name
+    assert set(memories) - set(engine) == {"embed_timeout"}
+    assert list(memories)[:len(engine) - 1] == [name for name in engine if name != "policy"]
+    # The constructor takes an engine the host opened, and the same one extra keyword.
+    constructor = inspect.signature(ego_os.Memories).parameters
+    assert list(constructor) == ["engine", "embed_timeout"]
+    assert constructor["embed_timeout"].default == memories["embed_timeout"].default == 15.0
+
+    # The async form opens with exactly the same parameters, and one more of its own.
+    in_async = inspect.signature(ego_os.AsyncMemories.open).parameters
+    assert list(in_async) == [*memories, "workers"]
+    for name, parameter in memories.items():
+        assert in_async[name] == parameter, name
+    assert in_async["workers"].kind is inspect.Parameter.KEYWORD_ONLY
+    assert in_async["workers"].default is None
+    constructor = inspect.signature(ego_os.AsyncMemories).parameters
+    assert list(constructor) == ["memories", "workers"]
+    assert constructor["workers"].default is None
+
+
+def test_the_errors_have_the_recorded_bases_and_codes():
+    assert sorted(MEMORY_ERRORS) == sorted(
+        name for name in MEMORY_API if isinstance(getattr(ego_os, name), type)
+        and issubclass(getattr(ego_os, name), BaseException))
+    codes = set()
+    for name, (bases, code) in MEMORY_ERRORS.items():
+        error = getattr(ego_os, name)
+        assert tuple(base.__name__ for base in error.__bases__) == bases, name
+        assert error.code == code and error("why").code == code, name
+        assert PUBLIC_SURFACE[name] == {"kind": "exception", "bases": list(bases), "code": code}
+        assert issubclass(error, ego_os.MemoriesError) and str(error("why")) == "why"
+        codes.add(code)
+    assert len(codes) == len(MEMORY_ERRORS)                   # one code names one class
+    # What a host that already catches the builtin classes relies on.
+    assert issubclass(ego_os.NotFound, LookupError) and not issubclass(ego_os.NotFound, KeyError)
+    assert issubclass(ego_os.InvalidRequest, ValueError)
+    assert issubclass(ego_os.TooLarge, ego_os.InvalidRequest)
+    assert issubclass(ego_os.Conflict, ValueError)
+    for name in ("MemoriesError", "StartupError", "Unavailable"):
+        assert not issubclass(getattr(ego_os, name), (ValueError, LookupError)), name
+
+
+def test_the_result_types_have_the_recorded_fields():
+    """The recorded constructor of each result type is its fields, in order, with their
+    annotations as written. Evaluated, the `Literal` fields hold exactly the values the
+    guide lists, and the prose fields are `UntrustedText`."""
+    results = {"Memory", "Hit", "SearchResults", "Confidence", "Page"}
+    assert results == {name for name in MEMORY_API
+                       if dataclasses.is_dataclass(getattr(ego_os, name))}
+    for name in results:
+        kind = getattr(ego_os, name)
+        fields = dataclasses.fields(kind)
+        assert all(field.kw_only for field in fields), name
+        assert kind.__dataclass_params__.frozen, name
+        recorded = PUBLIC_SURFACE[name]["signature"]
+        written = ", ".join(f"{field.name}: {field.type!r}" for field in fields)
+        assert recorded == f"(*, {written}) -> None", name
+        # The members are the fields and the renderings, and nothing else.
+        renderings = PUBLIC_SURFACE[name].get("renderings", {})
+        assert sorted(PUBLIC_SURFACE[name]["members"]) == sorted(
+            [*(field.name for field in fields), *renderings]), name
+
+    hints = {name: typing.get_type_hints(getattr(ego_os, name)) for name in results}
+    literals = {
+        ("Memory", "lifecycle"): {"active", "noise", "dead"},
+        ("Memory", "status"): {"none", "pending", "processing", "done", "failed"},
+        ("Confidence", "level"): {"strong", "weak", "keyword", "none", "scoped", "uncalibrated"},
+        ("SearchResults", "embedder"): {"ok", "unavailable", "off"},
+    }
+    found = {(name, field): set(typing.get_args(hint)) for name, fields in hints.items()
+             for field, hint in fields.items() if typing.get_origin(hint) is typing.Literal}
+    assert found == literals
+    prose = {(name, field) for name, fields in hints.items() for field, hint in fields.items()
+             if ego_os.UntrustedText in (hint, *typing.get_args(hint))}
+    assert prose == {("Memory", "content"), ("Memory", "summary"), ("Hit", "snippet")}
+    assert ego_os.UntrustedText.__supertype__ is str
+    assert set(PUBLIC_SURFACE["Memory"]["renderings"]) == {"to_dict", "for_model"}
+    assert set(PUBLIC_SURFACE["SearchResults"]["renderings"]) == {"to_dict", "for_model"}
+    assert set(PUBLIC_SURFACE["Page"]["renderings"]) == {"to_dict"}
+    assert isinstance(ego_os.UNTRUSTED_NOTE, str) and ego_os.UNTRUSTED_NOTE
+
+
+def test_the_memory_api_names_no_scope():
+    """Room is left for scopes and none is built: no verb takes a parameter named for
+    one and no result has a field named for one, so nothing recorded here can be read as
+    keeping one caller's memories from another. (`scoped` is a confidence level: it says
+    a filter selected the rows, and is a value, not a name.)"""
+    def names_in(entry: dict) -> list[str]:
+        signatures = [entry.get("signature", ""), *entry.get("renderings", {}).values()]
+        members = entry.get("members", [])
+        if isinstance(members, dict):
+            signatures += [member.get("signature", "") for member in members.values()]
+        named = [name for signature in signatures
+                 for name in re.findall(r"(\w+): ", signature)]
+        return [*named, *members, *entry.get("limits", {})]
+
+    assert "under" in names_in(PUBLIC_SURFACE["Memories"])    # the reader reads names
+    assert "content" in names_in(PUBLIC_SURFACE["Memory"])
+    for name in MEMORY_API:
+        assert "scope" not in name.lower()
+        assert not [found for found in names_in(PUBLIC_SURFACE[name])
+                    if "scope" in found.lower()], name
+    for source in sorted(MEMORIES_PACKAGE.glob("*.py")):
+        tree = ast.parse(source.read_text(encoding="utf-8"))
+        named = [node.arg for node in ast.walk(tree) if isinstance(node, ast.arg)]
+        named += [node.target.id for node in ast.walk(tree)
+                  if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name)]
+        assert not [name for name in named if "scope" in name.lower()], source.name
+
+
+def test_the_memory_api_holds_no_sql():
+    """The package is a caller of the engine. It runs no statement, takes no connection
+    and builds neither a pool nor a `KnowledgeBase`: `Engine` does all of that, so there
+    is one place where each is done. Read from the syntax tree, so a mention in a
+    docstring is not a call."""
+    banned = {"execute", "executemany", "connection", "cursor", "ConnectionPool",
+              "KnowledgeBase", "connect", "open_pool"}
+    sources = sorted(MEMORIES_PACKAGE.glob("*.py"))
+    assert {"__init__.py", "errors.py", "facade.py", "framing.py", "query.py",
+            "types.py"} <= {source.name for source in sources}
+    for source in sources:
+        tree = ast.parse(source.read_text(encoding="utf-8"))
+        called = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call):
+                function = node.func
+                called.add(function.attr if isinstance(function, ast.Attribute)
+                           else function.id if isinstance(function, ast.Name) else "")
+        assert not called & banned, (source.name, sorted(called & banned))
+        # Nor does a statement stand ready in a string.
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Constant) and isinstance(node.value, str):
+                assert not re.search(r"\b(SELECT|INSERT INTO|UPDATE \w+ SET|DELETE FROM)\b",
+                                     node.value), (source.name, node.value[:60])
+        # Standard library and the engine only: no extra is needed to import it.
+        for node in ast.walk(tree):
+            modules = ([alias.name for alias in node.names] if isinstance(node, ast.Import)
+                       else [node.module] if isinstance(node, ast.ImportFrom) and node.module
+                       else [])
+            for module in modules:
+                top = module.split(".")[0]
+                assert top in sys.stdlib_module_names or top in (
+                    "kb_core", "psycopg", "psycopg_pool"), (source.name, module)
+
+
+def test_the_readme_s_error_table_is_the_errors():
+    """The guide's table of errors is the classes: each row names one, what it can be
+    caught as and its code, and no class is left out."""
+    readme = README.read_text(encoding="utf-8")
+    section = readme.split("\n## Reading and writing memories\n", 1)[1].split("\n## ", 1)[0]
+    rows = re.findall(r"^\| `(\w+)` \| ([^|]*) \| `(\w+)` \|", section, flags=re.MULTILINE)
+    assert {name: (tuple(re.findall(r"`(\w+)`", bases)), code)
+            for name, bases, code in rows} == MEMORY_ERRORS
+    assert len(rows) == len(MEMORY_ERRORS)
 
 
 if __name__ == "__main__":

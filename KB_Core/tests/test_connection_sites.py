@@ -112,12 +112,12 @@ def test_no_entry_point_migrates_except_through_the_setting():
 # (docs/operations.md, "Migrations", has the same table). A command of the `kb` program is
 # listed by its subcommand. `kb mcp --attach` is a mode of `kb mcp` that opens no database.
 MIGRATES_OR_REFUSES = {      # applies them under `auto`; under `manual` refuses a stale schema
-    "kb sync", "kb-mcp-sync", "kb serve", "kb mcp", "kb-mcp", "kb-mcp-ingestd",
+    "kb sync", "kb import", "kb-mcp-sync", "kb serve", "kb mcp", "kb-mcp", "kb-mcp-ingestd",
     "kb-mcp-reanalyzed", "kb-mcp-entity-resolved", "kb-mcp-consolidated", "kb-consolidate",
     "kb-denoise-instances", "kb-entity-hygiene", "kb-dashboard-api"}
 REFUSES_WITHOUT_MIGRATING = {    # never applies one; under `manual` refuses a stale schema
     "kb-embed-backfill", "kb-prune-instances", "kb-reset-entities", "kb-turns-rebuild",
-    "kb usage"}
+    "kb usage", "kb export"}     # `kb export` refuses one under `auto` too
 REPORTS = {"kb-healthcheck"}     # under `manual` names what is missing as a problem
 OPERATOR = {"kb migrate", "kb-tenant", "kb-backup"}    # works whatever the setting says
 NO_DATABASE = {                  # never opens the owner's database

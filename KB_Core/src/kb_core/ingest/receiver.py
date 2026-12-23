@@ -58,23 +58,27 @@ _PLACEHOLDER_PREFIXES = ("change-me", "changeme", "replace-me", "replaceme", "yo
 
 
 class InsecureSecretError(ValueError):
-    """KB_INGEST_SECRET is unset, too short, or a known placeholder."""
+    """A shared secret is unset, too short, or a known placeholder."""
 
 
-def require_secret(value: str | None) -> str:
-    """Return the ingest HMAC key, or refuse to run with one anyone could guess."""
+def require_secret(value: str | None, *, name: str = "KB_INGEST_SECRET") -> str:
+    """Return a shared secret, or refuse to run with one anyone could guess.
+
+    `name` is what the refusal calls the secret: the variable the operator has to set.
+    Left out, it is the ingest HMAC key's variable, and the four messages are the ones
+    this function always gave."""
     hint = "generate one with: openssl rand -hex 32"
     if value is None or not value.strip():
-        raise InsecureSecretError(f"KB_INGEST_SECRET is unset or empty; {hint}")
+        raise InsecureSecretError(f"{name} is unset or empty; {hint}")
     low = value.strip().lower()
     if (low in _PLACEHOLDERS or low.startswith(_PLACEHOLDER_PREFIXES)
             or "<" in low or ">" in low):
-        raise InsecureSecretError(f"KB_INGEST_SECRET is a placeholder value; {hint}")
+        raise InsecureSecretError(f"{name} is a placeholder value; {hint}")
     if len(value) < MIN_SECRET_LEN:
         raise InsecureSecretError(
-            f"KB_INGEST_SECRET is shorter than {MIN_SECRET_LEN} characters; {hint}")
+            f"{name} is shorter than {MIN_SECRET_LEN} characters; {hint}")
     if len(set(value)) < 4:
-        raise InsecureSecretError(f"KB_INGEST_SECRET has almost no entropy; {hint}")
+        raise InsecureSecretError(f"{name} has almost no entropy; {hint}")
     return value
 
 

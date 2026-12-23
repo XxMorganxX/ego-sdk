@@ -264,6 +264,29 @@ def test_require_secret_accepts_a_generated_secret():
     assert require_secret("0123456789abcdef" * 4) == "0123456789abcdef" * 4
 
 
+_HINT = "generate one with: openssl rand -hex 32"
+
+
+@pytest.mark.parametrize("value, said", [
+    (None, "is unset or empty"),
+    ("   ", "is unset or empty"),
+    ("change-me-" + "a" * 40, "is a placeholder value"),
+    ("abcd" * 7, f"is shorter than {MIN_SECRET_LEN} characters"),
+    ("ab" * 32, "has almost no entropy"),
+])
+def test_the_four_refusals_are_the_lines_they_were_and_take_another_name(value, said):
+    """The receiver's four messages, word for word: the keyword that lets another
+    listener name its own variable defaults to the receiver's, and changes only the
+    name."""
+    with pytest.raises(InsecureSecretError) as refused:
+        require_secret(value)
+    assert str(refused.value) == f"KB_INGEST_SECRET {said}; {_HINT}"
+    with pytest.raises(InsecureSecretError) as refused:
+        require_secret(value, name="ORCHARD_HTTP_SECRET")
+    assert str(refused.value) == f"ORCHARD_HTTP_SECRET {said}; {_HINT}"
+    assert "KB_INGEST_SECRET" not in str(refused.value)
+
+
 def test_build_receiver_refuses_a_weak_secret():
     with pytest.raises(InsecureSecretError):
         build_receiver(_FakeInbox(), secret="dev-secret")

@@ -810,11 +810,71 @@ class KnowledgeBase:
             self.reconcile_instances()      # GC any instance left with zero support, post-commit
         return node
 
-    def _persist_node(self, conn: psycopg.Connection, record: NodeRecord) -> Node:
+    def add_note(self, *, key: str, content: str, title: str | None = None,
+                 under: str = "", tags: "Iterable[str]" = (), summary: str | None = None,
+                 uri: str | None = None, event_at: "datetime | None" = None) -> Node:
+        """Write the note a program keeps under `key`: create it, or replace it whole.
+
+        The note is an agent note (`AGENT_SOURCE`, type 'note'), so it is queued for
+        enrichment like one an MCP agent writes, and its id is `node_id(AGENT_SOURCE,
+        key)`. Its label is `m_` plus the 32 hex digits of that id, so two notes with one
+        title never collide and a new title never moves a note. Its path is `under` plus
+        that label. It runs the transaction `upsert` runs, with three differences:
+
+        - `under` must lead through folders: an `under` that is `entities` or below it,
+          or in which any segment that exists is not a 'folder', raises ValidationError
+          and writes nothing.
+        - A note with nodes filed beneath it is not moved: a different `under` then raises
+          PathConflict and writes nothing (`_persist_node` rewrites only the one row).
+        - `source_created_at` is the time of the first write of `key` and is kept on every
+          later write; `source_updated_at` is the time of this call. Both are stored only
+          when the content changes (the hash gate of `_persist_node`), so a note first
+          written with no time gains one when its content next changes.
+
+        Every field left out is cleared on a replace. Raises ValidationError for blank
+        content, as `upsert` does."""
+        if under == ENTITY_ROOT or under.startswith(ENTITY_ROOT + "."):
+            raise ValidationError(
+                f"a note cannot be filed under {ENTITY_ROOT}: that tree holds entities")
+        nid = node_id(AGENT_SOURCE, key)
+        record = NodeRecord(source=AGENT_SOURCE, external_id=key, type="note",
+                            content=content, slug="m_" + nid.hex, parent_path=under,
+                            title=title, summary=summary, uri=uri, tags=list(tags),
+                            event_at=event_at)
+        validate(record, self._registry)
+        path = join_path(under, record.slug)
+        retracted = False
+        with self._pool.connection() as conn, conn.transaction():
+            prior = conn.execute(
+                "SELECT path::text AS path, source_created_at FROM nodes "
+                "WHERE id = %s FOR UPDATE", (nid,)).fetchone()
+            if prior is not None and prior["path"] != path:
+                child = conn.execute(
+                    "SELECT 1 FROM nodes WHERE parent_id = %s LIMIT 1", (nid,)).fetchone()
+                if child is not None:
+                    raise PathConflict(
+                        f"{prior['path']} has nodes filed beneath it and cannot move to "
+                        f"{path}")
+            now = datetime.now(timezone.utc)
+            created = prior["source_created_at"] if prior is not None else None
+            record = dataclasses.replace(record, source_created_at=created or now,
+                                         source_updated_at=now)
+            node = self._persist_node(conn, record, folders_only=True)
+            # The same reconcile upsert runs: a move may cross an analysis_excluded boundary.
+            if prior is not None and prior["path"] != node.path:
+                old_excluded = self._effective_excluded(conn, prior["path"])
+                retracted = self._reconcile_exclusion_subtree(conn, node.path, old_excluded)
+        if retracted:
+            self.reconcile_instances()      # GC any instance left with zero support, post-commit
+        return node
+
+    def _persist_node(self, conn: psycopg.Connection, record: NodeRecord,
+                      folders_only: bool = False) -> Node:
         """Write one node within an OPEN transaction (validate() is the caller's job).
 
         Shared by upsert() and upsert_entity() so node persistence + lifecycle logging
-        stay identical across writers.
+        stay identical across writers. `folders_only` is passed to `_ensure_dirs`: True
+        refuses a parent path that leads through a node that is not a folder.
         """
         # Postgres text cannot hold U+0000 (psycopg rejects the row before sending it);
         # swap it for the visible ␀ in every text column, BEFORE hashing, so a re-sync of
@@ -833,7 +893,7 @@ class KnowledgeBase:
         # holds stays 'processing' (the worker's claimed-hash settle queues it again).
         # Every other record writes the status it always wrote.
         queue = record.source == AGENT_SOURCE and record.type == "note"
-        parent_id = self._ensure_dirs(conn, record.parent_path)
+        parent_id = self._ensure_dirs(conn, record.parent_path, folders_only)
         prior = conn.execute(
             "SELECT content_hash FROM nodes WHERE id = %s", (nid,)
         ).fetchone()
@@ -941,16 +1001,27 @@ class KnowledgeBase:
             )
         return _row_to_node(row)
 
-    def _ensure_dirs(self, conn: psycopg.Connection, parent_path: str) -> UUID | None:
+    def _ensure_dirs(self, conn: psycopg.Connection, parent_path: str,
+                     folders_only: bool = False) -> UUID | None:
         """mkdir -p: ensure every segment of parent_path exists; return the parent id.
 
         An existing node at a segment (of any type) is reused as the parent; only
         genuinely missing segments are created as 'folder' nodes. Concurrency-safe:
         `ON CONFLICT DO NOTHING` absorbs a race on any unique constraint (id, path, or
         (parent_id, slug)), and on a lost race we reuse whatever node now holds the path.
+
+        `folders_only=True` refuses, with ValidationError, a parent_path in which any
+        segment is held by a node that is not a 'folder': checked before anything is
+        created, and once more after, so a node another writer put there meanwhile is
+        refused too (the caller's transaction then rolls back what this call created).
         """
         if not parent_path:
             return None
+        if folders_only:
+            self._refuse_non_folder_parent(conn, parent_path)
+            made = self._ensure_dirs(conn, parent_path)
+            self._refuse_non_folder_parent(conn, parent_path)
+            return made
         parent_id: UUID | None = None
         for dir_path in [*ancestor_paths(parent_path), parent_path]:
             existing = conn.execute(
@@ -983,6 +1054,19 @@ class KnowledgeBase:
                     "SELECT id FROM nodes WHERE path = %s::ltree", (dir_path,)
                 ).fetchone()["id"]
         return parent_id
+
+    @staticmethod
+    def _refuse_non_folder_parent(conn: psycopg.Connection, parent_path: str) -> None:
+        """ValidationError when any segment of `parent_path` (itself or an ancestor) is
+        held by a node that is not a 'folder'. Reads only."""
+        row = conn.execute(
+            "SELECT path::text AS path, type FROM nodes "
+            "WHERE path @> %(p)s::ltree AND type <> 'folder' ORDER BY path LIMIT 1",
+            {"p": parent_path}).fetchone()
+        if row is not None:
+            raise ValidationError(
+                f"{row['path']} is a {row['type']}, not a folder; a note can be filed "
+                f"only under folders")
 
     def reidentify(self, pairs: "list[tuple[UUID, str]]") -> int:
         """Loss-free re-key: give nodes a new external_id (hence a new deterministic id) in
@@ -1157,7 +1241,7 @@ class KnowledgeBase:
                since: "datetime | None" = None, until: "datetime | None" = None,
                embedding: "list[float] | None" = None,
                include_dead: bool = True,
-               limit: int = 20) -> list[SearchResult]:
+               limit: int = 20, track_access: bool = True) -> list[SearchResult]:
         """Ranked memory search: FTS alone, or hybrid when the caller supplies a query
         embedding — FTS and embedding-kNN run as independent arms and are fused by
         reciprocal rank (RRF_K), so conceptual matches surface even when the words
@@ -1171,6 +1255,10 @@ class KnowledgeBase:
         default because historical-lookup questions legitimately want them (filtering
         them unconditionally costs ~0.11 must_recall on those items); pass False for
         "what is the CURRENT state of X" questions.
+
+        Every result is recorded as accessed (`_record_access`), which feeds the keyword
+        arm's recency factor. track_access=False records nothing: the search then
+        writes nothing to `nodes`.
         """
         # One filter block shared by both arms, so a facet/time scope can never let a
         # vector match leak past it.
@@ -1365,16 +1453,27 @@ class KnowledgeBase:
                              similarity=r["similarity"])
                 for r in rows
             ]
-        self._record_access([res.node.id for res in results])
+        if track_access:
+            self._record_access([res.node.id for res in results])
         return results
 
     def list(self, *, under: str | None = None, source: str | None = None,
              type: str | None = None, tags: list[str] | None = None,
              kind: str | None = None,
              limit: int = 50, offset: int = 0,
-             with_content: bool = True) -> list[Node]:
+             with_content: bool = True, after: str | None = None) -> list[Node]:
         # with_content=False: metadata only (content '' / summary None) -- see _COLUMNS_NO_BODY.
+        # after: only the rows whose path sorts after it (keyset paging). ORDER BY path
+        # here sorts the OUTPUT column, `path::text AS path`, so the order is text order
+        # in the database's collation, not ltree's (see order_by_path), and the predicate
+        # compares the same text the same way. Without `after` the statement is exactly
+        # what it always was.
         cols = _COLUMNS if with_content else _COLUMNS_NO_BODY
+        keyset = "\n                  AND path::text > %(after)s::text" if after is not None else ""
+        params = {"under": under, "source": source, "type": type, "tags": tags,
+                  "kind": kind, "limit": limit, "offset": offset}
+        if after is not None:
+            params["after"] = after
         with self._pool.connection() as conn:
             cur = conn.execute(
                 f"""
@@ -1383,12 +1482,11 @@ class KnowledgeBase:
                   AND (%(source)s::text IS NULL OR source = %(source)s::text)
                   AND (%(type)s::text IS NULL OR type = %(type)s::text)
                   AND (%(tags)s::text[] IS NULL OR tags @> %(tags)s::text[])
-                  AND (%(kind)s::text IS NULL OR doc_kind = %(kind)s::text)
+                  AND (%(kind)s::text IS NULL OR doc_kind = %(kind)s::text){keyset}
                 ORDER BY path
                 LIMIT %(limit)s OFFSET %(offset)s
                 """,
-                {"under": under, "source": source, "type": type, "tags": tags,
-                 "kind": kind, "limit": limit, "offset": offset},
+                params,
             )
             return [_row_to_node(r) for r in cur.fetchall()]
 
@@ -2234,7 +2332,13 @@ class KnowledgeBase:
             self.reconcile_instances()      # GC any instance left with zero support, post-commit
         return self.get(id)
 
-    def delete(self, id: UUID, *, recursive: bool = False) -> int:
+    def delete(self, id: UUID, *, recursive: bool = False, reconcile: bool = True) -> int:
+        """Delete a node (with `recursive`, its subtree) and return how many rows went.
+
+        The DELETE commits on its own; then, unless the node was an entity, the entity
+        sweep (`reconcile_instances`) runs as a separate step. reconcile=False skips that
+        sweep, for a caller that runs it itself and must tell a failed delete from a
+        failed sweep."""
         node = self.get(id)
         if node is None:
             return 0
@@ -2257,7 +2361,7 @@ class KnowledgeBase:
         # Deleting memories severs their entity links via cascade; collect any instance thereby
         # left with zero support so a delete doesn't leak orphaned entity nodes. Skipped when the
         # deleted node IS an entity (a different operation — never recreates the others).
-        if deleted and node.source != ENTITY_SOURCE:
+        if deleted and node.source != ENTITY_SOURCE and reconcile:
             self.reconcile_instances()
         return deleted
 

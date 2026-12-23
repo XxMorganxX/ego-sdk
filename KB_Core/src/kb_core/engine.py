@@ -284,6 +284,24 @@ def require_migrated(engine: Engine) -> None:
         raise MigrationsPending(pending, engine.schema)
 
 
+def pending_migration_names(engine: Engine) -> list[str]:
+    """The migrations this engine's schema lacks, in the order `migrate` would apply
+    them; empty when the schema is current.
+
+    One read of the catalog and the version table on a pooled connection
+    (`kb_core.db.pending_migrations`). It writes nothing and creates nothing, reads no
+    setting (the answer is the same whatever `[database] migrate` says) and leaves the
+    engine open whatever it finds: the caller decides what a stale schema means. It is
+    what the memory API asks before it serves, where `require_migrated` is the check of
+    the shipped entry points under `migrate = "manual"`.
+
+    Raises what the read raises: `SchemaRefusal("install-elsewhere")` for a database
+    that holds the engine in another schema, and the driver's own error when the
+    database cannot be reached."""
+    with engine.pool.connection() as conn:
+        return pending_migrations(conn, schema=engine.schema)
+
+
 def migrate_at_start(engine: Engine) -> list[str]:
     """What an entry point does about migrations as it starts; returns the versions it
     applied.

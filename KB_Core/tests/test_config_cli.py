@@ -191,15 +191,16 @@ def test_show_prints_every_leaf_with_its_provenance(monkeypatch, tmp_path, capsy
     assert "source.orders.enabled = true  [default]" in lines
     assert f'database.url = "<secret:env KB_DATABASE_URL>"  [file:{EXAMPLE.resolve()}]' in lines
     # Every leaf the loader recorded, except a preference nothing set, the LLM-pass
-    # switch while it is on, the migrate setting while it is `auto` and the telemetry
-    # switch while it is off, has its line, and nothing else is printed. The example sets
-    # no preference, leaves the switch on and writes neither the migrate key nor the
-    # telemetry one (its [telemetry] table is a comment).
+    # switch while it is on, the migrate setting while it is `auto`, the telemetry
+    # switch while it is off and the HTTP API's settings while it is off, has its line,
+    # and nothing else is printed. The example sets no preference, leaves the switch on
+    # and writes neither the migrate key, the telemetry one nor the [http] table (its
+    # [telemetry] and [http] tables are comments).
     loaded = load_config(EXAMPLE)
-    assert not loaded.config.telemetry.enabled
+    assert not loaded.config.telemetry.enabled and not loaded.config.http.enabled
     assert [line.split(" = ")[0] for line in lines[1:]] == \
         [leaf for leaf in loaded.provenance
-         if not leaf.startswith("preferences.")
+         if not leaf.startswith(("preferences.", "http."))
          and leaf not in ("enrichment.llm_passes", "database.migrate", "telemetry.enabled")]
 
 
@@ -492,6 +493,65 @@ def test_show_reports_an_error_as_check_does(tmp_path, capsys):
 
 # ---- who applies the migrations ---------------------------------------------------------
 
+def test_show_prints_the_http_section_only_when_it_is_enabled(tmp_path, capsys):
+    """Left out, or written with `enabled = false`, the `[http]` table adds nothing to
+    `show`, in text or as JSON: an install that does not run the HTTP API prints what it
+    printed before the section existed, whatever else the table says. Enabled, the whole
+    section is printed after the telemetry switch's place and before `[files]`, with the
+    secret as its reference and never a value. `check` accepts all three."""
+    p = tmp_path / "kb.toml"
+    base = '[database]\nschema = "public"\n'
+    p.write_text(base)
+    assert main(["show", str(p)]) == 0
+    before = capsys.readouterr().out
+    assert not [line for line in before.splitlines() if line.startswith("http.")]
+    assert main(["show", str(p), "--json"]) == 0
+    values_before = json.loads(capsys.readouterr().out)["values"]
+    assert not [leaf for leaf in values_before if leaf.startswith("http")]
+
+    off = ('\n[http]\nenabled = false\nhost = "0.0.0.0"\nport = 8123\n'
+           'secret = { env = "ORCHARD_HTTP_SECRET" }\npool_max = 2\nmax_inflight = 3\n')
+    p.write_text(base + off)
+    assert main(["show", str(p)]) == 0
+    assert capsys.readouterr().out == before
+    assert main(["show", str(p), "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["values"] == values_before
+    assert main(["check", str(p)]) == 0
+    capsys.readouterr()
+    # The loader still records every leaf: only what `show` prints leaves them out.
+    assert load_config(p, env={}).provenance["http.port"] == f"file:{p.resolve()}"
+
+    p.write_text(base + off.replace("enabled = false", "enabled = true"))
+    assert main(["show", str(p)]) == 0
+    lines = capsys.readouterr().out.splitlines()
+    origin = f"[file:{p.resolve()}]"
+    section = [line for line in lines if line.startswith("http.")]
+    assert section == [
+        f"http.enabled = true  {origin}", f'http.host = "0.0.0.0"  {origin}',
+        f"http.port = 8123  {origin}",
+        f'http.secret = "<secret:env ORCHARD_HTTP_SECRET>"  {origin}',
+        f"http.pool_max = 2  {origin}", f"http.max_inflight = 3  {origin}"]
+    assert lines[lines.index(section[-1]) + 1].startswith("files.")
+    assert [line for line in lines if not line.startswith("http.")] == before.splitlines()
+    assert main(["show", str(p), "--json"]) == 0
+    values = json.loads(capsys.readouterr().out)["values"]
+    assert values["http.secret"]["value"] == "<secret:env ORCHARD_HTTP_SECRET>"
+    assert {leaf: row for leaf, row in values.items()
+            if not leaf.startswith("http.")} == values_before
+    assert main(["check", str(p)]) == 0
+    capsys.readouterr()
+
+    # Enabled with nothing else written: the defaults, each marked as one.
+    p.write_text(base + "\n[http]\nenabled = true\n")
+    assert main(["show", str(p)]) == 0
+    section = [line for line in capsys.readouterr().out.splitlines()
+               if line.startswith("http.")]
+    assert section == [
+        f"http.enabled = true  {origin}", 'http.host = "127.0.0.1"  [default]',
+        "http.port = 8050  [default]", "http.secret = null  [default]",
+        "http.pool_max = 8  [default]", "http.max_inflight = 32  [default]"]
+
+
 def test_show_prints_the_migrate_setting_only_when_it_is_manual(tmp_path, capsys):
     """Left out or written as `auto`, the key adds nothing to `show`, so an install that
     does not use it prints what it printed before the key existed. `manual` is one line,
@@ -621,7 +681,7 @@ def test_describe_gives_each_leaf_in_model_order_as_plain_data():
     rows = describe(loaded)
     assert [leaf for leaf, _, _ in rows] == \
         [leaf for leaf in loaded.provenance
-         if not leaf.startswith("preferences.")
+         if not leaf.startswith(("preferences.", "http."))
          and leaf not in ("enrichment.llm_passes", "database.migrate", "telemetry.enabled")]
     by_leaf = {leaf: (value, origin) for leaf, value, origin in rows}
     assert by_leaf["database.url"] == ("<secret:env KB_DATABASE_URL>", "default")

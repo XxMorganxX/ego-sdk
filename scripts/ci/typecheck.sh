@@ -8,9 +8,10 @@
 # README's full install: the wheel of ego-os named with `[graph,server]`, and the
 # four sibling files; third-party packages at the versions KB_SDK/uv.lock records
 # for every extra; `telemetry` is left out, as no command needs it),
-# and runs `mypy --strict` against that environment on the two files
-# of KB_SDK/examples/typed_host: host.py, the example host, and first_sync.py,
-# the example the guides show first. The source tree is never on mypy's path:
+# and runs `mypy --strict` against that environment on the three files
+# of KB_SDK/examples/typed_host: host.py, the example host, first_sync.py,
+# the example the guides show first, and memories_worker.py, the README's
+# example of the memory API. The source tree is never on mypy's path:
 # what is checked is what an installed host sees.
 #
 # A check that cannot fail proves nothing, so two canaries must be REJECTED,
@@ -86,6 +87,8 @@ echo "typecheck: mypy ${MYPY_VERSION} --strict on KB_SDK/examples/typed_host/hos
 check "$host_dir" host.py
 echo "typecheck: mypy ${MYPY_VERSION} --strict on KB_SDK/examples/typed_host/first_sync.py"
 check "$host_dir" first_sync.py
+echo "typecheck: mypy ${MYPY_VERSION} --strict on KB_SDK/examples/typed_host/memories_worker.py"
+check "$host_dir" memories_worker.py
 
 mkdir "$work/canary"
 cat > "$work/canary/unknown_name.py" <<'EOF'

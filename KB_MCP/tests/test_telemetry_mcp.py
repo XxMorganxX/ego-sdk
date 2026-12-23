@@ -1,10 +1,10 @@
 """Telemetry across the packages: one sync, one enrichment pass, one search through the
-engine and one through a strategy, and MCP tool calls, recorded by an in-memory exporter
-and reader of this process's own.
+engine and one through a strategy, MCP tool calls and one request to the HTTP API,
+recorded by an in-memory exporter and reader of this process's own.
 
-This suite's environment holds the engine, the strategies and the MCP server together, so
-the spans are seen nesting across them: the search a tool runs is a child of the tool's
-call. The names, units, attribute keys and value sets are those of `kb_core.telemetry`,
+This suite's environment holds the engine, the strategies, the MCP server and the HTTP
+API together, so the spans are seen nesting across them: the search a tool runs is a
+child of the tool's call, and the search a request runs is a child of the request. The names, units, attribute keys and value sets are those of `kb_core.telemetry`,
 which `KB_SDK/README.md` lists.
 """
 from __future__ import annotations
@@ -21,10 +21,17 @@ from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
 from kb_core import telemetry
+from kb_core.config import Http
 from kb_core.domain import NodeRecord
+from kb_core.engine import Engine
+from kb_core.httpapi.app import build_api
+from kb_core.httpapi.auth import bind_plan
 from kb_core.ingest.anthropic_client import AnthropicInferenceClient
 from kb_core.ingest.enrichment import EnrichmentWorker
 from kb_core.ingest.llm import LLMEnricher, LLMPass
+from kb_core.memories.aio import AsyncMemories
+from kb_core.memories.facade import Memories
+from kb_core.policy import Policy
 from kb_core.sync import SyncService
 from kb_mcp.server import build_server
 from kb_retrieval import registry
@@ -111,6 +118,39 @@ def _schemas(server) -> dict:
             for t in asyncio.run(server.list_tools())}
 
 
+def _search_over_http(pool) -> int:
+    """One `POST /v1/search` to the HTTP API as an application, on a loopback plan with
+    no secret, over this suite's database: the status it answered. No socket is bound."""
+    http = Http(enabled=True)
+    sent: list[dict] = []
+
+    async def receive() -> dict:
+        return {"type": "http.request", "more_body": False,
+                "body": json.dumps({"query": QUERY}).encode()}
+
+    async def send(message: dict) -> None:
+        sent.append(message)
+
+    async def ask() -> None:
+        memories = Memories(Engine.open(pool=pool, policy=Policy(),
+                                        env={"KB_EMBED_ENABLED": "0"}))
+        api = AsyncMemories(memories, workers=1)
+        try:
+            await build_api(api, bind_plan(http, {}), http)({
+                "type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1",
+                "method": "POST", "scheme": "http", "path": "/v1/search",
+                "raw_path": b"/v1/search", "query_string": b"", "root_path": "",
+                "headers": [(b"host", b"127.0.0.1:8050"),
+                            (b"content-type", b"application/json")],
+                "server": ("127.0.0.1", 8050), "client": ("127.0.0.1", 50000)},
+                receive, send)
+        finally:
+            await api.aclose()
+
+    asyncio.run(ask())
+    return sent[0]["status"]
+
+
 def _work(kb, pool, server) -> None:
     SyncService(kb, pool).sync(_Adapter())
     client = AnthropicInferenceClient(model="claude-example", client=_Api())
@@ -121,6 +161,7 @@ def _work(kb, pool, server) -> None:
     registry.get_strategy("hybrid", kb).search(Query(text=QUERY))
     _call(server, "search_memories", {"query": QUERY})
     _call(server, "search_graph", {"query": QUERY, "judge": "none"})
+    assert _search_over_http(pool) == 200
 
 
 def test_the_whole_engine_reports_exactly_the_documented_spans_and_metrics(otel, kb, pool):
@@ -137,11 +178,22 @@ def test_the_whole_engine_reports_exactly_the_documented_spans_and_metrics(otel,
     assert {c.attributes[telemetry.ATTR_OUTCOME] for c in calls.values()} == {"ok"}
     searches = [s for s in spans if s.name == telemetry.SPAN_RETRIEVAL_SEARCH]
     under = {s.attributes[telemetry.ATTR_RETRIEVAL_STRATEGY]:
-             by_id[s.parent.span_id].attributes.get(telemetry.ATTR_MCP_TOOL)
-             for s in searches if s.parent is not None}
+             by_id[s.parent.span_id].attributes[telemetry.ATTR_MCP_TOOL]
+             for s in searches if s.parent is not None
+             and by_id[s.parent.span_id].name == telemetry.SPAN_MCP_CALL}
     assert under == {"engine": "search_memories", "cluster-crawl": "search_graph"}
+
+    # And the search an HTTP request ran is a child of that request, which carries its
+    # route as a template and its outcome.
+    (request,) = [s for s in spans if s.name == telemetry.SPAN_HTTP_REQUEST]
+    assert dict(request.attributes) == {telemetry.ATTR_HTTP_ROUTE: "/v1/search",
+                                        telemetry.ATTR_OUTCOME: "ok"}
+    assert request.parent is None
+    assert [s.attributes[telemetry.ATTR_RETRIEVAL_STRATEGY] for s in searches
+            if s.parent is not None
+            and s.parent.span_id == request.context.span_id] == ["engine"]
     strategies = sorted(s.attributes[telemetry.ATTR_RETRIEVAL_STRATEGY] for s in searches)
-    assert strategies == ["cluster-crawl", "engine", "engine", "hybrid"]
+    assert strategies == ["cluster-crawl", "engine", "engine", "engine", "hybrid"]
 
     points = otel.points()
     assert {name for name, *_ in points} == set(telemetry.METRICS)

@@ -450,6 +450,34 @@ class Telemetry(_Section):
     enabled: StrictBool = False
 
 
+class Http(_Section):
+    """The HTTP read and search API (`kb_core.httpapi`): `POST /v1/search`,
+    `GET /v1/memories/{id}`, `GET /v1/memories`. It needs the `server` extra.
+
+    Off is the default, and no variable sets any key here, so an install with no
+    `kb.toml` never starts it. On, it is served without a credential only where `host` is
+    `127.0.0.1`, `localhost` or `::1` and no `secret` is set. With a `secret`, every route
+    but `/healthz` needs `Authorization: Bearer <secret>`. Any other host with no secret,
+    and a secret whose variable is unset or empty, is refused at start: no setting opens
+    the listener (`kb_core.httpapi.auth.bind_plan`).
+
+    `secret` is a reference to an environment variable in a file, as every secret is; a
+    program that builds its config in Python may pass `Secret.value(...)`. It must pass
+    the push receiver's strength rule. It is a bearer token over plain HTTP: off loopback
+    put TLS in front of the listener.
+
+    `pool_max` is the listener's database connections and worker threads; `max_inflight`
+    is how many requests may be in flight before the next is answered 429. Both may
+    change meaning between releases."""
+
+    enabled: StrictBool = False
+    host: StrictStr = "127.0.0.1"
+    port: _Port = 8050
+    secret: Secret | None = None
+    pool_max: Annotated[StrictInt, Field(ge=1)] = 8
+    max_inflight: Annotated[StrictInt, Field(ge=1)] = 32
+
+
 class Files(_Section):
     """Files that replace a shipped default. `None` means the default is used."""
 
@@ -469,6 +497,7 @@ class EngineConfig(_Section):
     embedding: Embedding = Field(default_factory=Embedding)
     enrichment: Enrichment = Field(default_factory=Enrichment)
     telemetry: Telemetry = Field(default_factory=Telemetry)
+    http: Http = Field(default_factory=Http)
     files: Files = Field(default_factory=Files)
     # Values the engine renders into its own prompt sentences; see `config.preferences`.
     preferences: Preferences = Field(default_factory=Preferences)

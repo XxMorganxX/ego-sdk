@@ -27,7 +27,8 @@ service's environment answers for that service.
   resolved, supported or not, and needs no connector to import to do it: it is how a file
   is read that `check` has just turned down. A preference is printed once something gives
   it a value, `enrichment.llm_passes` once it is false, `database.migrate` once it is
-  `manual`, and `telemetry.enabled` once it is true.
+  `manual`, `telemetry.enabled` once it is true, and the `http` settings once
+  `http.enabled` is true.
 - **`show --prompts`** adds, after the values, the size of every system prompt as it is
   sent (with the reply schema sentence where the client appends one), the file each came
   from, and the prompt overlay files in use, which the preference limits do not reach.
@@ -125,12 +126,15 @@ _MIGRATE = "database.migrate"
 # The provenance key of the telemetry switch.
 _TELEMETRY = "telemetry.enabled"
 
+# Provenance keys of the HTTP API's settings start with this.
+_HTTP = "http."
+
 
 def shown_leaves(loaded: LoadedConfig) -> list[str]:
     """The leaves `show` prints, in model order: every leaf the loader recorded
     provenance for, except a preference that nothing set, the LLM-pass switch while it
-    is on, the migrate setting while it is `auto` and the telemetry switch while it is
-    off.
+    is on, the migrate setting while it is `auto`, the telemetry switch while it is
+    off and every setting of the HTTP API while that listener is off.
 
     A preference is printed as an ordinary leaf once a file, a variable or code gives it a
     value. One that is still its default is left out, so an install that sets none prints
@@ -140,16 +144,21 @@ def shown_leaves(loaded: LoadedConfig) -> list[str]:
     key out has the passes off, and its line says so. The migrate setting
     follows the same rule: it is printed only when it is `manual`, so an install that
     leaves it out, or writes `auto`, prints what it printed before the key existed. So
-    does the telemetry switch: it is printed only when it is on.
+    does the telemetry switch: it is printed only when it is on. The `http` section is
+    printed, whole, only when `http.enabled` is true: the listener is off unless a config
+    switches it on, and an install that leaves it off prints what it printed before the
+    section existed.
     `LoadedConfig.provenance` still carries every leaf."""
     passes_on = loaded.config.enrichment.llm_passes
     migrate_auto = loaded.config.database.migrate == "auto"
     telemetry_off = not loaded.config.telemetry.enabled
+    http_off = not loaded.config.http.enabled
     return [leaf for leaf, origin in loaded.provenance.items()
             if not (leaf.startswith(_PREFERENCES) and origin == "default")
             and not (leaf == _LLM_PASSES and passes_on)
             and not (leaf == _MIGRATE and migrate_auto)
-            and not (leaf == _TELEMETRY and telemetry_off)]
+            and not (leaf == _TELEMETRY and telemetry_off)
+            and not (leaf.startswith(_HTTP) and http_off)]
 
 
 def describe(loaded: LoadedConfig) -> list[tuple[str, object, str]]:
@@ -544,8 +553,8 @@ def _parser(prog: str = _PROG) -> argparse.ArgumentParser:
         "show", help="print the resolved values and where each came from",
         description="Print the resolved values and where each came from: a preference "
                     "once something sets it, enrichment.llm_passes when it is false, "
-                    "database.migrate when it is manual and telemetry.enabled when it "
-                    "is true. A secret is "
+                    "database.migrate when it is manual, telemetry.enabled when it "
+                    "is true and the http settings when http.enabled is true. A secret is "
                     "shown as its reference. A source option is shown as written when "
                     "its connector's Options model declares it and does not type it as "
                     "a secret; otherwise its text is shown as <secret> or <hidden>.")

@@ -5,6 +5,7 @@ and how each server is ended are in `output_scenarios.py`. Each scenario is run 
 ways, and each way is a test of its own, so a scenario that needs a database gets a new
 one every time.
 """
+import dataclasses
 import json
 from pathlib import Path
 
@@ -29,11 +30,11 @@ def raw(request, tmp_path):
     def capture(name: str, mode: str) -> tuple:
         scenario = SCENARIOS[name]
         database = request.getfixturevalue("database") if scenario.database else None
-        context = H.Context(tmp=tmp_path, port=H.free_port(), dead_port=H.free_port(),
-                            dsn=database)
-        if scenario.seed is not None:
-            scenario.seed(context, database)
-        got = H.capture(DRIVER, name, H.environment(scenario, context), tmp_path, mode)
+        with H.reserved_port() as dead_port:
+            context = H.Context(tmp=tmp_path, dead_port=dead_port, dsn=database)
+            if scenario.seed is not None:
+                scenario.seed(context, database)
+            got = H.capture(DRIVER, name, H.environment(scenario, context), tmp_path, mode)
         return got, context
     return capture
 
@@ -95,6 +96,37 @@ def test_a_module_kb_serve_starts_is_pinned_both_ways(module):
     the `kb-mcp` script imports it under its own name. It has a scenario of both kinds."""
     starts = {scenario.starts for scenario in SCENARIOS.values() if scenario.module == module}
     assert starts >= {"module", "main"}, f"{module} is started only as {sorted(starts)}"
+
+
+def test_every_module_kb_serve_starts_is_one_the_goldens_pin():
+    """The two scenario files between them name exactly the modules `kb serve` can start,
+    the optional `http` service included, so a service added to the command without a
+    pinned default output fails here. The engine's list is read from its file: this
+    package's tests cannot import the engine's `tests` package."""
+    import ast
+
+    import ego_os.serve
+
+    source = (Path(__file__).resolve().parents[2] / "KB_Core" / "tests"
+              / "output_scenarios.py").read_text(encoding="utf-8")
+    (engine,) = [ast.literal_eval(node.value) for node in ast.parse(source).body
+                 if isinstance(node, ast.Assign)
+                 and [target.id for target in node.targets
+                      if isinstance(target, ast.Name)] == ["MODULES"]]
+    assert not set(engine) & set(MODULES)
+    assert {*engine, *MODULES} == set(ego_os.serve.MODULES.values())
+    assert set(ego_os.serve.MODULES) == {*ego_os.serve.SERVICES,
+                                         *ego_os.serve.OPTIONAL_SERVICES}
+
+
+def test_no_server_scenario_is_handed_a_chosen_port(tmp_path):
+    """Both HTTP servers bind port 0 and the requests go to the port each bound: a port
+    chosen before the process starts can be taken first, and the server would stop at
+    start with none of its lines (see "Ports" in the harness's docstring)."""
+    servers = {name for name, scenario in SCENARIOS.items() if H.starts_a_server(scenario)}
+    assert servers == {"mcp_http", "mcp_http_auth"}
+    assert H.chosen_ports(SCENARIOS, tmp_path) == []
+    assert "port" not in {field.name for field in dataclasses.fields(H.Context)}
 
 
 def test_the_stdio_server_writes_only_the_protocol_to_stdout(raw):

@@ -36,6 +36,7 @@ step says otherwise.
 | `healthcheck` | `kb-healthcheck`: a periodic one-shot probe with alerts | — |
 | `backup` | `kb-backup run`: a periodic one-shot, `age`-encrypted `pg_dump` | — |
 | `agent-gateway` | `kb-agent-gateway`: the surface for hosted `kb-agent`s (not needed for a single user) | 8040 (`KB_GATEWAY_PORT`) |
+| `http` | `python -m kb_core.httpapi`: the read and search HTTP API. Off by default, and a service of `kb serve` only: `kb-run` and `kb-svc.sh` do not know it ([recipe](setup/recipes/http-api.md)) | 8050 (`[http] port`) |
 
 Every service binds `127.0.0.1`. Postgres runs under Docker Compose (service `db`) and
 Ollama runs as its own process. Both are prerequisites the scripts wait for; they never
@@ -95,6 +96,15 @@ are not started, and neither are `frontend`, `mcp-public`, `agent-gateway`, `hea
 or `backup`. An install whose routing uses a local inference server runs that server
 itself and names it in `KB_INFERENCE_URL`.
 
+**A sixth, only when the config asks for it.** `http`, the read and search HTTP API
+([recipe](setup/recipes/http-api.md)), is a service only where the `kb.toml` says
+`[http] enabled = true`. No variable switches it on, so an install with no `kb.toml`,
+and every config that leaves the table out, starts the five above and nothing else.
+Enabled, it joins the default selection, `--except http` leaves it out, and
+`--only http` runs it alone; `--only http` with the setting off is refused in one line
+with exit status 1. It makes no model call of its own, so it keeps running when the LLM
+passes are off.
+
 **With `[enrichment] llm_passes = false`** (see [Configuration](#configuration-kbtoml)),
 which is also what a `kb.toml` that leaves the key out has,
 `reanalyze`, `resolve` and `consolidate` do not run: they only make model calls. Plain
@@ -112,9 +122,9 @@ ever, so the command first checks what would stop one and refuses with one line 
 and exit status 1:
 
 1. the optional packages the selection needs are installed: the `graph` extra when
-   `consolidate` runs, the `server` extra when `mcp` runs or when `ingest` runs with the
-   receiver enabled. A service is never left out because its packages are missing: the
-   line names the extra and how to run without the service
+   `consolidate` runs, the `server` extra when `mcp` or `http` runs or when `ingest` runs
+   with the receiver enabled. A service is never left out because its packages are
+   missing: the line names the extra and how to run without the service
    ([Installing](../KB_SDK/README.md#installing));
 2. the config and every enabled source, as `kb config check` judges them;
 3. the variable the config reads the database URL from is set;
@@ -123,8 +133,10 @@ and exit status 1:
 5. `[mcp] host` is `127.0.0.1`, `localhost` or `::1`, when `mcp` runs. The listener is
    unauthenticated, and for those three names it turns away a request whose `Host` header
    does not name this machine. The settings of the authenticated listener (`KB_MCP_AUTH`,
-   `KB_MCP_PUBLIC_HOSTNAME`) are not passed on to it;
-6. nothing already listens on the listener's port or the receiver's;
+   `KB_MCP_PUBLIC_HOSTNAME`) are not passed on to it. When `http` runs, `[http] host` is
+   one of those three names unless `[http] secret` is set, and a secret that is set
+   resolves to a value that is not guessable;
+6. nothing already listens on the listener's port, the receiver's or the HTTP API's;
 7. the inference routing file validates, and the key variable of its OpenAI-compatible
    endpoint is set, when, with embedding on, the embedder is that endpoint or, with the
    LLM passes on, a completion task routes to it. Off means nothing is asked for;
@@ -985,6 +997,15 @@ start. Sources and the `[mcp]` table are added by hand. The options are listed u
   option of a connector that cannot be imported on this machine or declares no `Options`
   model, and any key the model does not declare. References, numbers and booleans are
   still shown there.
+- **The HTTP API.** `[http] enabled = true` starts the read and search HTTP API as the
+  `http` service of [`kb serve`](#kb-serve); `host` (default `127.0.0.1`), `port`
+  (default 8050) and `secret` (a reference, as above) say where it listens and who may
+  call it, and `pool_max` and `max_inflight` bound its connections and its requests in
+  flight. It is `false` when a `kb.toml` leaves it out, no variable sets any of its
+  keys, and a tenant's process never has it. Without a secret it starts only on a
+  loopback name. `show` prints the `http.*` keys only once `enabled` is true. The routes,
+  the two ways it authenticates and its limits are in
+  [`setup/recipes/http-api.md`](setup/recipes/http-api.md).
 - **Embedding.** `[embedding] enabled` takes the place of `KB_EMBED_ENABLED` when a
   `kb.toml` is named. If the variable is also set and disagrees, the file applies and the
   process says so at start. It is `false` when a `kb.toml` leaves it out: nothing is
@@ -1125,8 +1146,8 @@ version, `kb migrate --list`, `kb migrate`, start the services.
 
 | Under `manual` | Commands |
 |---|---|
-| Applies nothing, and refuses to start on a schema that lacks a migration. Under `auto` these are the commands that apply them. | `kb serve` and every service it starts; `kb sync` and `kb-mcp-sync`; `kb mcp` and `kb-mcp`; `kb-mcp-ingestd`, `kb-mcp-reanalyzed`, `kb-mcp-entity-resolved`, `kb-mcp-consolidated`; `kb-consolidate`, `kb-denoise-instances`, `kb-entity-hygiene`; `kb-dashboard-api`, for the owner's database |
-| Refuses to run on a schema that lacks a migration. These never apply a migration under either setting, and under `auto` they run as they always did, with no check. | `kb-embed-backfill`, `kb-prune-instances`, `kb-reset-entities`, `kb-turns-rebuild`; `kb usage`, which only reads |
+| Applies nothing, and refuses to start on a schema that lacks a migration. Under `auto` these are the commands that apply them. | `kb serve` and every service it starts; `kb sync` and `kb-mcp-sync`; `kb import`; `kb mcp` and `kb-mcp`; `kb-mcp-ingestd`, `kb-mcp-reanalyzed`, `kb-mcp-entity-resolved`, `kb-mcp-consolidated`; `kb-consolidate`, `kb-denoise-instances`, `kb-entity-hygiene`; `kb-dashboard-api`, for the owner's database |
+| Refuses to run on a schema that lacks a migration. These never apply a migration under either setting, and under `auto` they run as they always did, with no check. | `kb-embed-backfill`, `kb-prune-instances`, `kb-reset-entities`, `kb-turns-rebuild`; `kb usage`, which only reads; `kb export`, which only reads, and which checks under `auto` too: it refuses there as well, since it reads every column the migrations made |
 | Reports it: a problem that names the missing versions and `kb migrate`, beside whatever else it found. | `kb-healthcheck` |
 | Keeps working, so that a backup can be taken before the migrations are applied. | `kb migrate`, which applies them; `kb-backup run`; `kb-backup restore`, which applies the pending migrations to the database it restored, as part of the restore, whatever the setting; `kb-tenant` |
 | Never opens the owner's database, so nothing changes. | `kb init`, `kb config`, `kb mcp --attach`, `kb-run` (the services it starts are in the first row), `kb-policy`, `kb-library`, `kb-agent`, `kb-agent-gateway` |
@@ -1269,6 +1290,13 @@ level, outages and the MCP server's part are in
   own as that schema alone, and `restore --schema <name>` refuses, before it writes
   anything, an archive that is not exactly that schema
   ([`ops/backup-restore.md`](ops/backup-restore.md)).
+- **`kb export FILE`** is not a backup. It writes the memories, entities and links of one
+  database in a portable file that `kb import` loads into an empty database, of this
+  install or another, and it leaves out vectors, concepts, the owner's curation and the
+  history of every pass. The file is in clear text, not encrypted. Use `kb-backup` to keep
+  a copy you can restore as it was, and `kb export` to move the memories or to read them
+  with another program
+  ([`setup/recipes/portable-export.md`](setup/recipes/portable-export.md)).
 
 Hosting other people on one machine (`kb-tenant`, `agent-gateway`, `KB_Agent`) exists in
 the code but is not a supported, documented setup in this release.
@@ -1294,8 +1322,9 @@ PGPASSWORD=kb_test createdb -h localhost -p 5433 -U kb_test kb_mcp_test_retrieva
 plus a structure-only check of the golden eval sets), `python-compat` (the same suites
 in three passes: Python 3.11 with each package's dependencies at the lowest versions
 their declared bounds resolve to, Python 3.12 at the locked versions, and Python 3.14 at
-the newest versions the bounds allow), `typecheck` (mypy on the example host and the
-guides' first example in `KB_SDK/examples/typed_host`, against the built wheels), `kb-inference`,
+the newest versions the bounds allow), `typecheck` (mypy on the example host, the
+guides' first example and the memory API's example in `KB_SDK/examples/typed_host`,
+against the built wheels), `kb-inference`,
 `evals-tests`, `frontend` and `gitleaks`. Every job runs on each push and each pull
 request except `python-compat`, whose three passes take most of an hour: it runs for a
 pull request and on `main`, and a push to any other branch reports it as skipped, so a

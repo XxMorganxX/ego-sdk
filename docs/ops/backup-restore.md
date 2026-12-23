@@ -15,6 +15,13 @@ backup runs, and is deleted even when the run fails.
 The **private** key never lives on the host. A copied disk or a copied backup directory is
 unreadable without it, and so is every restore.
 
+**`kb-backup` or `kb export`.** `kb export FILE` writes the memories, entities and links
+of one database in a portable file, in clear text, that `kb import` loads into an empty
+database. It is not a backup: it leaves out vectors, concepts, the owner's curation and the
+history of every pass, and it is not encrypted. Keep using `kb-backup` for a copy to
+restore; use `kb export` to move the memories to another install or another program
+([`../setup/recipes/portable-export.md`](../setup/recipes/portable-export.md)).
+
 **What `kb-backup` does not cover.** Copy these by hand into your password manager:
 
 - `KB_Core/tenants.toml` (it holds every tenant's agent secret),

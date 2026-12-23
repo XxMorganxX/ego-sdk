@@ -168,12 +168,13 @@ TYPECHECK = CI_DIR / "typecheck.sh"
 _has_typecheck = pytest.mark.skipif(
     not MIRRORED and not TYPECHECK.is_file(),
     reason="this tree has no example host and no script that type-checks it")
-# What mypy says about each file when everything is as it should be: the host and the
-# guides' first example pass, and each canary is rejected with the one error code the
-# script names for it.
+# What mypy says about each file when everything is as it should be: the host, the
+# guides' first example and the memory API's example pass, and each canary is rejected
+# with the one error code the script names for it.
 _MYPY_AS_IT_SHOULD_BE = {
     "host.py": (0, "Success: no issues found in 1 source file"),
     "first_sync.py": (0, "Success: no issues found in 1 source file"),
+    "memories_worker.py": (0, "Success: no issues found in 1 source file"),
     "unknown_name.py": (1, 'unknown_name.py:1: error: Module "ego_os" has no attribute '
                            '"NotAName"  [attr-defined]'),
     "wrong_return.py": (1, 'wrong_return.py:5: error: Incompatible return value type (got '
@@ -252,8 +253,8 @@ def test_typecheck_script_checks_the_host_against_an_environment_built_from_the_
     assert f"{work}/wheels/*.whl" not in uv[4]
 
     mypy = [c for c in calls if c.startswith("uvx ")]
-    assert [c.split()[-1] for c in mypy] == ["host.py", "first_sync.py", "unknown_name.py",
-                                             "wrong_return.py"]
+    assert [c.split()[-1] for c in mypy] == ["host.py", "first_sync.py", "memories_worker.py",
+                                             "unknown_name.py", "wrong_return.py"]
     for c in mypy:
         assert re.match(r"uvx --from mypy==\d+\.\d+\.\d+ mypy ", c), c
         assert f"--config-file {ROOT.resolve()}/KB_SDK/examples/typed_host/mypy.ini" in c
@@ -297,6 +298,11 @@ _BAD_TYPECHECKS = {
         {"first_sync": (1, 'first_sync.py:13: error: Unexpected keyword argument "sources" '
                            'for "EngineConfig"; did you mean "source"?  [call-arg]')},
         ["[call-arg]"]),
+    # A verb called with an argument it does not take.
+    "a memory example that does not pass": (
+        {"memories_worker": (1, 'memories_worker.py:30: error: Unexpected keyword argument '
+                                '"scope" for "search" of "Memories"  [call-arg]')},
+        ["[call-arg]"]),
 }
 
 
@@ -316,6 +322,10 @@ def test_typecheck_script_fails_on(tmp_path, case):
     if "first_sync" in answers:
         assert [c.split()[-1] for c in calls if c.startswith("uvx ")] == ["host.py",
                                                                          "first_sync.py"]
+    if "memories_worker" in answers:
+        # It stops there: no canary is run after an example that does not pass.
+        assert [c.split()[-1] for c in calls if c.startswith("uvx ")] == [
+            "host.py", "first_sync.py", "memories_worker.py"]
 
 
 # --- the passes over other Python and dependency versions ---------------------------

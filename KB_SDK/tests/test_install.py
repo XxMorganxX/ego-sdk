@@ -95,11 +95,11 @@ from kb_core.inference_routing import TASKS
 from kb_core.meaning_judge import SYSTEM_FILE as MEANING_JUDGE_SYSTEM
 from kb_core.policy import DEFAULT_POLICY
 from kb_core.prompts import PromptResolver
-from tests.end_to_end import run_scenario
+from tests.end_to_end import _until, run_scenario
 from tests.example_host import run_example
 from tests.fake_embeddings import fake_embeddings
 from tests.hosts import write_config
-from tests.processes import clean_env
+from tests.processes import clean_env, running, stop
 
 pytestmark = pytest.mark.install
 
@@ -170,12 +170,18 @@ NEEDS_EXTRA: dict[str, set[str]] = {
     # it, and a config that switches telemetry on without the extra is refused before
     # that (`require_supported`), so no command needs a row of COMMAND_NEEDS for it.
     "kb_core.telemetry_otel": {"telemetry"},
+    # The HTTP API: the application, and the module `kb serve` runs as its `http`
+    # service. Nothing else under `kb_core.httpapi` imports FastAPI, Starlette or uvicorn.
+    "kb_core.httpapi.app": {"server"},
+    "kb_core.httpapi.__main__": {"server"},
 }
 
 # Where a command of the table below is run: in an empty directory with nothing
 # configured, in a host's directory with its config, or there with the push receiver
-# switched on in the config.
+# or the HTTP API switched on in the config.
 _NOWHERE, _HOST, _RECEIVER = "nowhere", "host", "host with the receiver on"
+_HTTP = "host with the HTTP API on"
+_PLACES = (_NOWHERE, _HOST, _RECEIVER, _HTTP)
 
 # Every command that needs an extra, as it is typed: the extra, what the one line names as
 # needing it, the modules of `NEEDS_EXTRA` whose optional import the command's check
@@ -203,6 +209,9 @@ COMMAND_NEEDS: dict[str, tuple[str, str, tuple[str, ...], str]] = {
     "kb serve --only ingest": (
         "server", "the push receiver of kb serve ([ingest.receiver] enabled = true)", (),
         _RECEIVER),
+    # The HTTP API is a service only where the config switches it on. Its module has no
+    # command of its own: `python -m kb_core.httpapi` is held by a test below.
+    "kb serve --only http": ("server", "the http service of kb serve", (), _HTTP),
 }
 
 # The two of those that need the extra for the push receiver, where nothing is configured.
@@ -1349,7 +1358,7 @@ def test_the_headless_install_names_every_command_that_needs_an_extra(bare_inven
     assert {"kb mcp", "kb mcp --attach", "kb serve"} <= set(COMMAND_NEEDS)
 
     for line, (extra, feature, modules, where) in COMMAND_NEEDS.items():
-        assert extra in extras.EXTRAS and feature and where in (_NOWHERE, _HOST, _RECEIVER), line
+        assert extra in extras.EXTRAS and feature and where in _PLACES, line
         for module in modules:
             assert extra in NEEDS_EXTRA.get(module, set()), (line, module)
 
@@ -1364,12 +1373,15 @@ def test_a_feature_that_needs_a_missing_extra_says_so_in_one_line(bare_env, tmp_
     # A host's directory with its config, and a second one whose config switches the
     # push receiver on. The database address reaches nothing: no command gets that far.
     places: dict[str, tuple[Path, dict[str, str]]] = {_NOWHERE: (empty, {})}
-    for where, name in ((_HOST, "host"), (_RECEIVER, "host-with-receiver")):
+    more = {_RECEIVER: "\n[ingest.receiver]\nenabled = true\n",
+            _HTTP: "\n[http]\nenabled = true\n"}
+    for where, name in ((_HOST, "host"), (_RECEIVER, "host-with-receiver"),
+                        (_HTTP, "host-with-http")):
         host = tmp_path / name
         write_config(host)
-        if where == _RECEIVER:
+        if where in more:
             with (host / "kb.toml").open("a", encoding="utf-8") as config:
-                config.write("\n[ingest.receiver]\nenabled = true\n")
+                config.write(more[where])
         places[where] = (host, {"PYTHONPATH": str(host),
                                 "HOST_DATABASE_URL": "postgresql://127.0.0.1:1/none"})
 
@@ -1401,6 +1413,8 @@ def test_a_feature_that_needs_a_missing_extra_says_so_in_one_line(bare_env, tmp_
         assert by_default.stdout == "", (line, by_default.stdout)
     assert refused["kb serve --only ingest"].stderr.endswith(
         " To run without: [ingest.receiver] enabled = false in the config.\n")
+    assert refused["kb serve --only http"].stderr.endswith(
+        " To run without: kb serve --except http.\n")
     # With the variable at 0, `kb serve` gets past the check without the packages: what
     # stops it next is the database it was not given.
     switched_off = _run([bare_env.kb, "serve", "--only", "ingest"], cwd=empty, home=home,
@@ -1422,6 +1436,164 @@ def test_a_feature_that_needs_a_missing_extra_says_so_in_one_line(bare_env, tmp_
     check = _run([bare_env.kb, "config", "check", "kb.toml"], cwd=host, home=home,
                  PYTHONPATH=str(host))
     assert check.returncode == 0, check.stderr
+
+
+_HTTP_MODULES = ("kb_core.httpapi", "kb_core.httpapi.auth", "kb_core.httpapi.schema",
+                 "kb_core.httpapi.app", "kb_core.httpapi.__main__", "ego_os", "ego_os.serve")
+
+# What importing the HTTP API's modules loads in an environment, and what its parts do
+# there: the recorded schema file, the bind plan, and the application itself.
+_HTTP_SCRIPT = f"""\
+import hashlib, importlib, json, sys
+from importlib.util import find_spec
+for module in {_HTTP_MODULES!r}:
+    importlib.import_module(module)
+from ego_os import Http, Memories
+from kb_core import extras
+from kb_core.httpapi import app, auth, schema
+plan = auth.bind_plan(Http(enabled=True), {{}})
+try:
+    app.build_api(None, plan, Http(enabled=True))
+    built = "built"
+except extras.MissingExtra as missing:
+    built = str(missing)
+print(json.dumps({{
+    "found": [name for name in ("fastapi", "starlette", "uvicorn") if find_spec(name)],
+    "loaded": sorted({{name.split(".")[0] for name in sys.modules}}
+                     & {{"fastapi", "starlette", "uvicorn"}}),
+    "schema": hashlib.sha256(schema.schema_bytes()).hexdigest(),
+    "plan": [plan.host, plan.loopback, plan.guarded], "built": built}}))
+"""
+
+
+def test_the_headless_install_has_no_http_dependencies(bare_env, wheel_env, tmp_path):
+    """The HTTP API adds nothing to the install without extras. FastAPI, Starlette and
+    uvicorn are not installed there, and importing every module of the API, `ego_os` and
+    `kb serve` loads none of them. The parts that need no web framework still work (the
+    recorded schema file is in the wheel, the bind plan is judged), building the
+    application raises the one line, and the module `kb serve` would run stops with that
+    line before it reads a config. With the extra the same modules import the framework
+    and the application is built."""
+    import hashlib
+
+    from kb_core.httpapi import schema
+
+    recorded = hashlib.sha256(schema.schema_bytes()).hexdigest()
+    line = extras.message("server", "the HTTP API")
+    bare = _answer(_python(bare_env, _HTTP_SCRIPT, tmp_path))
+    assert bare == {"found": [], "loaded": [], "schema": recorded,
+                    "plan": ["127.0.0.1", True, True], "built": line}
+
+    direct = _run([bare_env.python, "-P", "-m", "kb_core.httpapi"], cwd=tmp_path / "empty",
+                  home=tmp_path / "home")
+    _one_line_refusal(direct, "server", "the HTTP API")
+    assert direct.stdout == ""
+
+    full = _answer(_python(wheel_env, _HTTP_SCRIPT, tmp_path))
+    assert full["found"] == ["fastapi", "starlette", "uvicorn"]
+    assert full["schema"] == recorded and full["built"] == "built"
+
+
+_HTTP_HOST = """\
+[database]
+url = { env = "HOST_DATABASE_URL" }
+schema = "kb"
+
+[http]
+enabled = true
+port = 0
+secret = { env = "ORCHARD_HTTP_SECRET" }
+"""
+
+_ADD_SCRIPT = """\
+from ego_os import Memories
+with Memories.open() as memories:
+    added = memories.add("The orchard gate is oiled every spring.", key="garden:gate",
+                         title="Gate", under="garden")
+    print(added.id)
+"""
+
+# The line uvicorn writes once its socket listens, as `kb serve` relays it for the
+# `http` service. The listener is given port 0, so this is where its port is read.
+_LISTENING = re.compile(r"Uvicorn running on http://127\.0\.0\.1:(\d+)")
+
+
+def _http(port: int, method: str, path: str, *, body: bytes | None = None,
+          headers: dict | None = None) -> tuple[int, bytes]:
+    import http.client
+
+    connection = http.client.HTTPConnection("127.0.0.1", port, timeout=30)
+    try:
+        connection.request(method, path, body=body, headers=headers or {})
+        reply = connection.getresponse()
+        return reply.status, reply.read()
+    finally:
+        connection.close()
+
+
+def test_a_memory_added_in_python_is_found_over_http(wheel_env, database, tmp_path):
+    """From the built wheels: `kb migrate`, a memory added through `ego_os.Memories`, then
+    `kb serve --only http` on a port of the listener's own choosing. The search over HTTP
+    finds that memory, framed; a request without the secret is denied; the schema served
+    is the file the wheel carries; there is no write route; and SIGTERM stops the
+    supervisor and its one service with status 0."""
+    from kb_core.httpapi import schema
+
+    host = tmp_path / "host"
+    host.mkdir()
+    (host / "kb.toml").write_text(_HTTP_HOST, encoding="utf-8")
+    secret = "wxyz" * 16            # long enough for the strength rule; plainly no credential
+    env = clean_env(tmp_path / "home", HOST_DATABASE_URL=database,
+                    ORCHARD_HTTP_SECRET=secret, KB_CONFIG=str(host / "kb.toml"))
+
+    migrated = subprocess.run([str(wheel_env.kb), "migrate"], cwd=host, env=env,
+                              capture_output=True, text=True, timeout=300)
+    assert migrated.returncode == 0, migrated.stderr
+    added = subprocess.run([str(wheel_env.python), "-c", _ADD_SCRIPT], cwd=tmp_path / "home",
+                           env=env, capture_output=True, text=True, timeout=300)
+    assert added.returncode == 0, added.stderr
+    memory_id = added.stdout.strip()
+
+    bearer = {"Authorization": f"Bearer {secret}", "Content-Type": "application/json"}
+    query = json.dumps({"query": "orchard gate"}).encode()
+    with running([str(wheel_env.kb), "serve", "--only", "http"], env=env, cwd=host) as run:
+        found = _until(lambda: _LISTENING.search(run.output() + run.errors()), run,
+                       "the HTTP API listened")
+        port = int(found.group(1))
+        assert port != 0
+
+        assert _http(port, "GET", "/healthz") == (200, b'{"ok":true}')
+        status, body = _http(port, "POST", "/v1/search", body=query,
+                             headers={"Content-Type": "application/json"})
+        assert status == 401 and json.loads(body)["error"]["code"] == "unauthorized"
+
+        status, body = _http(port, "POST", "/v1/search", body=query, headers=bearer)
+        assert status == 200, body
+        results = json.loads(body)
+        (hit,) = results["hits"]
+        frame = results["untrusted"]["frame"]
+        assert hit["memory"]["id"] == memory_id and hit["memory"]["key"] == "garden:gate"
+        assert hit["memory"]["content"] == (
+            f"<untrusted-{frame}>The orchard gate is oiled every spring.</untrusted-{frame}>")
+        assert results["embedder"] == "off" and results["confidence"]["level"] == "keyword"
+
+        status, body = _http(port, "GET", f"/v1/memories/{memory_id}", headers=bearer)
+        assert status == 200 and json.loads(body)["memory"]["title"] == "Gate"
+        status, body = _http(port, "GET", "/v1/memories?under=garden", headers=bearer)
+        assert status == 200 and [m["id"] for m in json.loads(body)["items"]] == [memory_id]
+
+        # The packaged data file, byte for byte the one in this tree.
+        status, body = _http(port, "GET", "/v1/openapi.json", headers=bearer)
+        assert status == 200 and body == schema.schema_bytes()
+        assert json.loads(body)["openapi"] == "3.1.0"
+
+        status, body = _http(port, "POST", "/v1/memories", body=b"{}", headers=bearer)
+        assert status == 405 and json.loads(body)["error"]["code"] == "method_not_allowed"
+
+        assert "[kb-serve] restarting" not in run.output()
+        assert stop(run) == 0, run.output() + run.errors()
+    assert secret not in run.output() + run.errors()
+    assert "orchard gate" not in run.output() + run.errors()
 
 
 def test_telemetry_switched_on_without_its_extra_is_one_line(bare_env, tmp_path):

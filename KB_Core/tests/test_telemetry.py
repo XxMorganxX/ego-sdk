@@ -501,6 +501,52 @@ def test_note_spans_are_children_of_the_batch_on_the_thread_pool(otel, kb, pool)
     assert {n.context.trace_id for n in notes} == {batch.context.trace_id}
 
 
+def test_a_request_to_the_http_api_is_one_span_and_its_search_a_child(otel, kb, pool):
+    """Each request to the HTTP API is one `kb.http.request` span that carries the route
+    as its template (never the path, which holds a memory's id) and the outcome. The
+    search a request runs is a child of it, across the hop to the worker thread that
+    runs the verb. A denied request has a span too, and nothing private is in any."""
+    from kb_core.memories import Memories
+    from tests.httpapi_support import BEARER, build, client, with_secret
+    from tests.legacy_policy import LEGACY_POLICY
+
+    memories = Memories(Engine.open(pool=pool, policy=LEGACY_POLICY,
+                                    env={"KB_EMBED_ENABLED": "0"}))
+    added = memories.add(NOTE_BODY, key="harbour:ledger", under="harbour")
+    http, env = with_secret()
+    api = client(build(memories, http, env))
+    answers = [
+        api.post("/v1/search", json={"query": QUERY}, headers=BEARER),
+        api.get(f"/v1/memories/{added.id}", headers=BEARER),
+        api.get(f"/v1/memories?under=harbour&cursor={QUERY}", headers=BEARER),
+        api.get(f"/v1/memories/{added.id}"),
+        api.get("/v1/tides/of/the/quay", headers=BEARER),
+        api.get("/healthz"),
+    ]
+    assert [answer.status_code for answer in answers] == [200, 200, 422, 401, 404, 200]
+    requests = [s for s in otel.spans() if s.name == telemetry.SPAN_HTTP_REQUEST]
+    assert [(s.attributes[telemetry.ATTR_HTTP_ROUTE], s.attributes[telemetry.ATTR_OUTCOME])
+            for s in sorted(requests, key=lambda s: s.start_time)] == [
+        ("/v1/search", "ok"), ("/v1/memories/{id}", "ok"), ("/v1/memories", "refused"),
+        ("/v1/memories/{id}", "refused"), ("other", "refused"), ("/healthz", "ok")]
+    for span in requests:
+        assert set(span.attributes) == set(telemetry.SPANS[span.name])
+        assert span.parent is None and span.status.status_code is StatusCode.UNSET
+    (search,) = [s for s in otel.spans() if s.name == telemetry.SPAN_RETRIEVAL_SEARCH]
+    first = min(requests, key=lambda s: s.start_time)
+    assert search.parent.span_id == first.context.span_id
+    assert search.context.trace_id == first.context.trace_id
+    _assert_in_contract(otel)
+    written = json.dumps([[s.name, dict(s.attributes), s.status.description,
+                           [e.name for e in s.events]] for s in otel.spans()])
+    for private in (*SECRETS, str(added.id), "harbour", BEARER["Authorization"]):
+        assert private not in written
+    # The outcome follows the status: a refusal is the caller's, an error the server's.
+    from kb_core.httpapi.app import _outcome
+    assert [_outcome(status) for status in (200, 401, 404, 429, 500, 503)] == [
+        "ok", "refused", "refused", "refused", "error", "error"]
+
+
 def test_each_outcome_of_a_note_is_its_own_value(otel, kb, pool):
     from tests.test_enrichment import _ProviderDown
 
@@ -757,11 +803,15 @@ def test_every_entry_point_opens_its_engine_through_open_or_exit():
     """A daemon, command or server `main` that went back to `Engine.open` would end a
     config refusal with a traceback. Outside the engine itself and the library's tenant
     pools (which raise to their caller), no module of the engine or the MCP server
-    calls `Engine.open` directly."""
+    calls `Engine.open` directly. The memory API's `Memories.open` is the one other
+    caller: it is a library entry, not a `main`, and raises every start-up fault to its
+    host as `StartupError`."""
     import re
 
     roots = [CORE / "src" / "kb_core", CORE.parent / "KB_MCP" / "src" / "kb_mcp"]
-    allowed = {"engine.py", "tenancy.py", "cli.py"}  # cli.py: the sync command catches ConfigError itself
+    # cli.py: the sync command catches ConfigError itself. facade.py: kb_core/memories,
+    # where `Memories.open` turns a config refusal into StartupError for the host.
+    allowed = {"engine.py", "tenancy.py", "cli.py", "facade.py"}
     direct = [str(p.relative_to(CORE.parent)) for root in roots for p in root.rglob("*.py")
               if p.name not in allowed
               and re.search(r"^[^#\n]*\bEngine\.open\(", p.read_text(encoding="utf-8"),

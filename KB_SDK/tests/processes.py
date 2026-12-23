@@ -7,8 +7,8 @@ Three rules, kept here so that no test has to restate them:
   system's own tools, a home directory inside the test's own directory, and addresses
   that reach nothing for every service it might otherwise find by default: the database
   port a missing DSN falls back to, the inference server, the tenant registry file.
-- **A port nobody else has.** `free_port` asks the system for one. No test names a fixed
-  port, because a fixed port may belong to an install running on the same machine.
+- **A port nobody else has.** `free_port` picks one below the range the system gives to
+  outgoing connections. No test names a fixed port, because a fixed port may belong to an install running on the same machine.
 - **Stopped whatever happens.** `running` starts a process in a session of its own and
   stops the whole group when the block ends, pass or fail: SIGTERM, a wait, then SIGKILL.
   A test never signals a process it did not start.
@@ -24,6 +24,7 @@ Three rules, kept here so that no test has to restate them:
 from __future__ import annotations
 
 import os
+import random
 import signal
 import socket
 import subprocess
@@ -38,12 +39,30 @@ from pathlib import Path
 _GRACE = 15.0
 
 
+# Below every system's ephemeral range (Linux starts at 32768, macOS and Windows at
+# 49152), so the port a connection made meanwhile is given cannot be this one.
+_PORT_LOW, _PORT_HIGH = 20000, 30000
+_handed_out: set[int] = set()
+
+
 def free_port() -> int:
-    """A loopback port nothing listens on right now. It is released before this returns,
-    so the caller's process can bind it; nothing else is expected to take it in between."""
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
+    """A loopback port nothing listens on right now, outside the range the system gives
+    to outgoing connections. It is released before this returns, so the caller's process
+    can bind it. Asking the system for port 0 and closing the socket would hand back a
+    port from that range, which a connection another process opens in the gap can take;
+    here the only thing that can is another caller, and none gets the same port twice."""
+    for _ in range(200):
+        port = random.randrange(_PORT_LOW, _PORT_HIGH)
+        if port in _handed_out:
+            continue
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            try:
+                s.bind(("127.0.0.1", port))
+            except OSError:
+                continue
+        _handed_out.add(port)
+        return port
+    raise RuntimeError("no free loopback port between %d and %d" % (_PORT_LOW, _PORT_HIGH))
 
 
 def clean_env(home: Path, **extra: str) -> dict[str, str]:

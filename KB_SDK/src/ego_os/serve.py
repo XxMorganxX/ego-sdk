@@ -15,6 +15,16 @@ With `[enrichment] llm_passes = false` in the config, the three in the middle on
 model calls and do not run: the default is `ingest` and `mcp`, `--except` may still name
 the three, and `--only` naming one of them is refused in one line naming the setting.
 
+One more service runs only where the config switches it on:
+
+    http          the HTTP read and search API (`kb_core.httpapi`), with `[http] enabled = true`
+
+It is off for every install with no `kb.toml` and for every config that does not say
+otherwise, so those start the five and nothing else. With it on, `http` joins the
+default selection, after the five; `--except http` leaves it out and `--only http` runs
+it alone. `--only` naming `http` while the setting is off is refused in one line naming
+the setting. It makes no model call, so `llm_passes = false` leaves it running.
+
 The dashboard API and the local inference server are not started: neither is needed to
 ingest, embed or serve an agent, the dashboard has a web application beside it that an
 installed package does not carry, and the inference server is a separate program that a
@@ -26,7 +36,8 @@ for ever. So everything that would stop a child at start-up is checked here firs
 order, and the first failure is one line on stderr and exit status 1:
 
 1. The optional packages the selection needs. `consolidate` needs the `graph` extra;
-   `mcp` needs the `server` extra, and so does `ingest` when the receiver is on. A
+   `mcp` needs the `server` extra, and so do `http` and, when the receiver is on,
+   `ingest`. A
    service whose packages are not installed is never left out quietly: the start is
    refused with the line every missing extra gives (`kb_core.extras.message`), which
    names the requirement to install, followed by how to run without that service.
@@ -40,9 +51,12 @@ order, and the first failure is one line on stderr and exit status 1:
    authentication, and the MCP library checks the Host header of a request (what stops a
    web page in a browser on the same machine from reaching it) only for a listener bound
    to `127.0.0.1`, `localhost` or `::1`. Any other host is refused, another loopback
-   address included.
-6. The ports of the listener and of the receiver: something already listening there
-   would make the child fail to bind.
+   address included. The HTTP API, when it is selected, is held to the rule its own
+   module applies (`kb_core.httpapi.auth.bind_plan`): on one of those three hosts it is
+   served without a credential, on any other it needs `[http] secret`, and a secret
+   that is set must resolve to a value the receiver's rule for a key accepts.
+6. The ports of the listener, of the receiver and of the HTTP API: something already
+   listening there would make the child fail to bind.
 7. The inference routing file and the key variable of its OpenAI-compatible endpoint. A
    daemon and the listener both refuse to start with a routing file that does not
    validate, and, while embedding is on, with the key variable of a remote embedder
@@ -164,6 +178,7 @@ from kb_core.config import (
 from kb_core.config.cli import check_loaded, check_preferences_loaded
 from kb_core.db import SchemaRefusal, pending_migrations
 from kb_core.engine import Engine, engine_env, migrate_at_start, policy_error_for
+from kb_core.httpapi.auth import LOOPBACK_HOSTS, BindRefused, bind_plan
 from kb_core.inference_probe import (
     PROBE_TIMEOUT,
     claude_cli_unready,
@@ -193,6 +208,14 @@ SERVICES = ("ingest", "reanalyze", "resolve", "consolidate", "mcp")
 # `[enrichment] llm_passes = false`.
 MODEL_SERVICES = ("reanalyze", "resolve", "consolidate")
 
+# The services that run only where the config switches them on: the HTTP API, with
+# `[http] enabled = true`. Never part of the default selection otherwise, and started
+# after the five.
+OPTIONAL_SERVICES = ("http",)
+
+# Every name `--only` and `--except` know, in the order services are started and listed.
+_KNOWN = (*SERVICES, *OPTIONAL_SERVICES)
+
 # The module each service is, run as `python -m <module>` by this interpreter. No console
 # script is looked up, so a child is the code this process was installed with.
 MODULES = {
@@ -201,6 +224,7 @@ MODULES = {
     "resolve": "kb_core.entity_resolve_daemon",
     "consolidate": "kb_core.consolidate_daemon",
     "mcp": "kb_mcp.server",
+    "http": "kb_core.httpapi",
 }
 
 # The hosts the unauthenticated listener may be bound to: the ones for which the MCP
@@ -229,27 +253,52 @@ class ServeRefusal(Exception):
 
 
 def select_services(only: str | None, excluded: str | None) -> list[str]:
-    """The services to run: `only` (all five when None) less `excluded`, in `SERVICES`
-    order whatever order was typed. Both are comma-separated; blanks around a name and
-    empty items are ignored.
+    """The services to run: `only` (the five of `SERVICES` when None) less `excluded`,
+    in the order they are started whatever order was typed. Both are comma-separated;
+    blanks around a name and empty items are ignored.
 
-    Raises `ValueError`, listing the five names, for a name that is not one of them and
-    for a selection that leaves nothing to run."""
-    known = ", ".join(SERVICES)
+    `http`, the service a config switches on, is a name both options know, and is in
+    the answer only when `only` names it: whether it joins a default selection is the
+    config's to say, which is not read here (`with_http`).
 
-    def names(text: str | None) -> set[str]:
-        found = {item.strip() for item in (text or "").split(",")} - {""}
-        unknown = sorted(found - set(SERVICES))
-        if unknown:
-            raise ValueError(f"unknown service {', '.join(map(repr, unknown))}; "
-                             f"the services are {known}")
-        return found
-
-    chosen = set(SERVICES) if only is None else names(only)
-    chosen -= names(excluded)
+    Raises `ValueError`, listing the names, for a name that is not one of them and for a
+    selection that leaves nothing to run."""
+    known = ", ".join(_KNOWN)
+    chosen = set(SERVICES) if only is None else _names(only)
+    chosen -= _names(excluded)
     if not chosen:
         raise ValueError(f"no service is left to run; the services are {known}")
-    return [service for service in SERVICES if service in chosen]
+    return [service for service in _KNOWN if service in chosen]
+
+
+def _names(text: str | None) -> set[str]:
+    """The service names in one option as typed, or `ValueError` for one that is not a
+    service."""
+    found = {item.strip() for item in (text or "").split(",")} - {""}
+    unknown = sorted(found - set(_KNOWN))
+    if unknown:
+        raise ValueError(f"unknown service {', '.join(map(repr, unknown))}; "
+                         f"the services are {', '.join(_KNOWN)}")
+    return found
+
+
+def with_http(services: Sequence[str], *, only: str | None, excluded: str | None,
+              enabled: bool) -> list[str]:
+    """The services to run once the config's `[http] enabled` is known.
+
+    Off, `services` as they are, which is the selection every install had before the
+    HTTP API existed; and `ServeRefusal` naming the setting when `only` asked for
+    `http`, because a child started with the setting off would stop at once, for ever.
+    `--except http` is accepted either way. On, `http` joins a default selection, last,
+    unless `excluded` names it; with `only`, it runs when `only` names it."""
+    if not enabled:
+        if "http" in services:
+            raise ServeRefusal("http.enabled is false; --only names the http service, "
+                               "which runs only with [http] enabled = true")
+        return list(services)
+    if only is None and "http" not in _names(excluded) and "http" not in services:
+        return [*services, "http"]
+    return list(services)
 
 
 def drop_model_services(services: Sequence[str], *, only: str | None,
@@ -336,24 +385,36 @@ def start_up_checks(loaded: LoadedConfig, services: Sequence[str],
     with_receiver = "ingest" in services and receiver.enabled
     if with_receiver:
         try:
-            require_secret(receiver.secret.resolve(env))
+            # The check words its refusal for the variable it is told. A config that
+            # reads the key from another one than the engine's own is told about the
+            # variable it has to set.
+            require_secret(receiver.secret.resolve(env),
+                           name=receiver.secret.env_name or _RECEIVER_SECRET_ENV)
         except InsecureSecretError as exc:
-            # The check words its refusal for the engine's own variable. A config that
-            # reads the key from another one is told about the variable it has to set.
-            named = receiver.secret.env_name or _RECEIVER_SECRET_ENV
-            raise ServeRefusal(str(exc).replace(_RECEIVER_SECRET_ENV, named)) from exc
+            raise ServeRefusal(str(exc)) from exc
 
     with_listener = "mcp" in services
     if with_listener and config.mcp.host not in MCP_HOSTS:
         # The value is not repeated: what the operator needs is the three that are taken.
         raise ServeRefusal("[mcp] host must be 127.0.0.1, localhost or ::1 for the listener "
                            "kb serve starts (it serves without authentication)")
+    with_api = "http" in services
+    if with_api:
+        # The one rule, made by the function the child's own `main` calls again: there
+        # is no way to start the HTTP API open.
+        try:
+            bind_plan(config.http, env)
+        except BindRefused as exc:
+            raise ServeRefusal(str(exc)) from exc
 
     if with_listener and _in_use(config.mcp.host, config.mcp.port):
         raise ServeRefusal(f"[mcp] port {config.mcp.port} on {config.mcp.host} is in use")
     if with_receiver and _in_use(receiver.host, receiver.port):
         raise ServeRefusal(
             f"[ingest] receiver port {receiver.port} on {receiver.host} is in use")
+    if with_api and _in_use(config.http.host, config.http.port):
+        raise ServeRefusal(
+            f"[http] port {config.http.port} on {config.http.host} is in use")
 
     # The routing as the children will read it: the file `[files] inference` names when
     # the config names one. Loading the embedder's settings validates the whole file
@@ -419,6 +480,9 @@ def _check_extras(services: Sequence[str], loaded: LoadedConfig) -> None:
     if "mcp" in services and extras.missing("server", "kb_mcp", "mcp"):
         short.append(("server", "the mcp service of kb serve"))
         leave_out.append("mcp")
+    if "http" in services and extras.missing("server", "fastapi", "starlette", "uvicorn"):
+        short.append(("server", "the http service of kb serve"))
+        leave_out.append("http")
     without = [f"kb serve --except {','.join(leave_out)}"] if leave_out else []
     if ("ingest" in services and loaded.config.ingest.receiver.enabled
             and extras.missing("server", "fastapi", "starlette", "uvicorn")):
@@ -681,6 +745,24 @@ def claude_cli_warnings(loaded: LoadedConfig, env: Mapping[str, str], *,
     ]
 
 
+def http_url(host: str, port: int) -> str:
+    """The address of the HTTP API bound to `host` and `port`. An IPv6 address is put in
+    brackets, as a URL requires."""
+    return f"http://{f'[{host}]' if ':' in host else host}:{port}"
+
+
+def http_warnings(loaded: LoadedConfig, services: Sequence[str]) -> list[str]:
+    """One line when the HTTP API is selected and bound off this machine's loopback
+    names. By then the start-up checks have made sure it has a secret; the line says
+    what a secret does not do. Empty otherwise."""
+    api = loaded.config.http
+    if "http" not in services or api.host in LOOPBACK_HOSTS:
+        return []
+    return [f"the HTTP API is bound to {api.host!r}, which other machines may reach; its "
+            "secret is a bearer token sent over plain HTTP, so put TLS in front of it (a "
+            "reverse proxy or a tunnel)"]
+
+
 def main(config: str | None = None, *, only: str | None = None,
          excluded: str | None = None, env: Mapping[str, str] | None = None) -> int:
     """Run `kb serve` and return its exit status.
@@ -703,6 +785,8 @@ def main(config: str | None = None, *, only: str | None = None,
 
     try:
         loaded = load_config(command_config_path(config, env=env), env=env)
+        services = with_http(services, only=only, excluded=excluded,
+                             enabled=loaded.config.http.enabled)
         services = drop_model_services(services, only=only,
                                        llm_passes=loaded.config.enrichment.llm_passes)
         dsn = start_up_checks(loaded, services, env)
@@ -711,7 +795,8 @@ def main(config: str | None = None, *, only: str | None = None,
     except (ConfigError, ServeRefusal) as exc:
         _say(str(exc))
         return 1
-    for line in (*inference_warnings(loaded, env), *claude_cli_warnings(loaded, env)):
+    for line in (*inference_warnings(loaded, env), *claude_cli_warnings(loaded, env),
+                 *http_warnings(loaded, services)):
         _say(f"warning: {line}")
 
     where = loaded.path if loaded.path is not None else "the environment (no kb.toml)"
@@ -726,6 +811,9 @@ def main(config: str | None = None, *, only: str | None = None,
         listener = loaded.config.mcp
         print(f"[{_LABEL}] MCP listener: {listener_url(listener.host, listener.port)}",
               flush=True)
+    if "http" in services:
+        api = loaded.config.http
+        print(f"[{_LABEL}] HTTP API: {http_url(api.host, api.port)}", flush=True)
     print(f"[{_LABEL}] starting: {', '.join(services)} (Ctrl-C stops everything)", flush=True)
 
     return Supervisor(

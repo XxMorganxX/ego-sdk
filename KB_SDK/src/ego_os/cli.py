@@ -8,6 +8,8 @@
     kb sync SOURCE [--config PATH] [--no-prune] [--dry-run]
     kb migrate [--config PATH] [--list]
     kb usage [--config PATH] [--days N] [--json]
+    kb export FILE [--config PATH] [--force]
+    kb import FILE [--config PATH]
     kb mcp [--config PATH]
     kb mcp --attach [--url URL] [--wait SECONDS] [--config PATH]
     kb serve [--config PATH] [--only A,B] [--except A,B]
@@ -81,6 +83,25 @@ message under `kb usage:`, is a database that cannot be reached or that has no
 a routing file that cannot be read, and a config that switches telemetry on where the
 OpenTelemetry API cannot be imported; the message never holds the database URL.
 
+`export` writes every memory, entity and link of the database to FILE in the portable
+format (`kb_core.portable`, `ego-os.portable` version 1): one JSON object per line, the
+notes in clear text, no secret, written owner-only (0600) through a temporary file in
+FILE's directory and never to a standard stream. It reads and never writes the database
+and applies no migration: a schema that lacks one is refused under either `[database]
+migrate` setting. `import` loads such a file into a database that holds no memory yet,
+in one transaction, after applying the pending migrations as `kb sync` does (under
+`manual`, a schema that lacks one is refused). It checks every line of the file before
+writing it and never puts a value of the file into SQL. Neither calls a model; vectors
+and concepts are rebuilt afterwards. Each prints one line with the number of records of
+each kind. Exit status 1, with one message under `kb export:` or `kb import:`, is a
+database that cannot be reached or that the engine refuses, a schema that lacks a
+migration as above, a FILE that exists already (export, without `--force`), a record the
+format cannot hold (export, by its id), a file of another format version, a line that is
+refused (import, by its number), a database that already holds memories (import), a file
+that cannot be written or read, and a config that switches telemetry on where the
+OpenTelemetry API cannot be imported; no message holds the database URL or a value from
+the file. `-` and a directory for FILE are usage errors.
+
 **Which config.** The path given on the command line, else the file `KB_CONFIG` names,
 else `kb.toml` in the working directory when there is one, else none (the environment and
 `sources.toml`, as an install without a `kb.toml` is configured). The working-directory
@@ -112,11 +133,12 @@ those entry points already take it:
 
 Nothing else is written, and `kb config` writes nothing: it passes the path as an
 argument. `kb serve` writes nothing either: it builds each child's environment as a new
-mapping and leaves its own alone. Nor do `kb migrate` and `kb usage`: each opens the
-engine itself, with the config it loaded, and hands over to no entry point.
+mapping and leaves its own alone. Nor do `kb migrate`, `kb usage`, `kb export` and
+`kb import`: each opens the engine itself, with the config it loaded, and hands over to
+no entry point.
 
-**The database URL is required.** `kb sync`, `kb migrate`, `kb usage` and `kb mcp` all
-refuse, as a usage error naming the variable the config reads the URL from, when that
+**The database URL is required.** `kb sync`, `kb migrate`, `kb usage`, `kb export`,
+`kb import` and `kb mcp` all refuse, as a usage error naming the variable the config reads the URL from, when that
 variable is not set. None of them falls back to an address built from other variables; `kb-mcp` run under
 its own name still does.
 
@@ -293,6 +315,37 @@ def _parser() -> argparse.ArgumentParser:
                        help="print one JSON object instead of lines")
     usage.set_defaults(run=_usage, parser=usage)
 
+    export = commands.add_parser(
+        "export", parents=[common],
+        help="write every memory, entity and link to a portable file",
+        description="Write every memory, entity and link of the database to FILE, one "
+                    "JSON object per line (format ego-os.portable, version 1), readable "
+                    "by its owner only. The file holds the notes in clear text and no "
+                    "secret. Vectors and other layers derived from the text are not "
+                    "written: they are rebuilt after an import. Reads only, and applies "
+                    "no migration. Exit 1 for a database that cannot be reached or lacks "
+                    "a migration, a FILE that exists already (without --force), and a "
+                    "record that cannot be written.")
+    export.add_argument("file", metavar="FILE",
+                        help="the file to write; never standard output")
+    export.add_argument("--force", action="store_true",
+                        help="replace FILE when it exists already")
+    export.set_defaults(run=_export, parser=export)
+
+    import_ = commands.add_parser(
+        "import", parents=[common],
+        help="load a file kb export wrote into an empty database",
+        description="Load FILE, written by kb export, into the database the config names, "
+                    "which must hold no memory yet. Every line is checked before it is "
+                    "written, and the file is applied whole or not at all. Migrates the "
+                    "database first, as kb sync does. Vectors and other derived layers "
+                    "are not in the file: kb-embed-backfill and kb-consolidate rebuild "
+                    "them. Exit 1 for a database that cannot be reached or holds memories "
+                    "already, and for a file of another format version or with a line "
+                    "that is refused.")
+    import_.add_argument("file", metavar="FILE", help="the file kb export wrote")
+    import_.set_defaults(run=_import, parser=import_)
+
     mcp = commands.add_parser(
         "mcp", parents=[common],
         help="run the MCP server over stdio, or attach a stdio client to a running listener",
@@ -316,8 +369,9 @@ def _parser() -> argparse.ArgumentParser:
         help="run the engine's services and a local MCP listener in the foreground",
         description="Check the config, migrate the database, then run the engine's "
                     "services in the foreground until stopped: ingest, reanalyze, resolve, "
-                    "consolidate, and mcp, an MCP listener on this machine. A start that "
-                    "could only fail is refused first (exit 1).")
+                    "consolidate, and mcp, an MCP listener on this machine; and http, the "
+                    "HTTP read and search API, where the config has [http] enabled = true. "
+                    "A start that could only fail is refused first (exit 1).")
     serve.add_argument("--only", metavar="A,B", default=None,
                        help="run only these services (comma-separated)")
     serve.add_argument("--except", dest="excluded", metavar="A,B", default=None,
@@ -624,6 +678,144 @@ def _usage(args: argparse.Namespace) -> int:
         if provider["paused_until"] is not None:
             print(f"paused: {provider['provider']} until {provider['paused_until']} "
                   f"({provider['pause_reason']})")
+    return 0
+
+
+# ---- kb export and kb import ------------------------------------------------------------
+
+def _portable_file(args: argparse.Namespace) -> str:
+    """FILE of `kb export` and `kb import`, or a usage error: `-` (neither command uses a
+    standard stream for the file) and a directory."""
+    if args.file == "-":
+        args.parser.error("FILE is -: name a file; the memories are never written to or "
+                          "read from a standard stream")
+    if os.path.isdir(args.file):
+        args.parser.error("FILE is a directory: name a file")
+    return str(args.file)
+
+
+def _counts(counts: dict[str, int]) -> str:
+    return " ".join(f"{kind}={number}" for kind, number in counts.items())
+
+
+def _export(args: argparse.Namespace) -> int:
+    """`kb export FILE`: every memory, entity and link, written to FILE in the portable
+    format (`kb_core.portable`).
+
+    The config, the URL and the database are resolved and opened as `kb usage` does,
+    so a database that does not answer and one the engine refuses are each the one line
+    that command gives, under this command's name, with exit status 1 and never the
+    database URL. Nothing is applied: a schema that lacks a migration is refused under
+    either `[database] migrate` setting, under `manual` with the line every command gives
+    and under `auto` with one naming `kb migrate`, because the file is read by named
+    columns.
+
+    The file is written by the engine, owner-only, through a temporary file in its own
+    directory, and only once it is complete. FILE that exists already is refused without
+    `--force`, as is a record the format cannot hold, by its id; exit status 1. Success
+    is one line on stdout with the number of records of each kind and FILE as typed.
+    The rows are read from the engine's pool with no `KnowledgeBase` built."""
+    target = _portable_file(args)
+    loaded = _load_config(args.config, args.parser)
+    dsn = _database_url(loaded, args.parser)
+
+    from ego_os import serve
+    from kb_core import portable, telemetry
+    from kb_core.config import ConfigError
+    from kb_core.engine import Engine, pending_migration_names, require_migrated
+
+    found: list[dict[str, int]] = []
+
+    def write(engine: Engine) -> list[str]:
+        require_migrated(engine)
+        pending = pending_migration_names(engine)
+        if pending:
+            span = pending[0] if len(pending) == 1 else f"{pending[0]} to {pending[-1]}"
+            raise serve.ServeRefusal(
+                f"the database lacks {len(pending)} migration{'' if len(pending) == 1 else 's'}"
+                f" ({span}); run kb migrate first")
+        found.append(portable.export_to(engine.pool, target, force=args.force))
+        return []
+
+    try:
+        serve.migrate_database(loaded, dsn, os.environ, action=write,
+                               doing="reading the memories")
+    except ConfigError as exc:
+        if exc.field == telemetry.CONFIG_FIELD:   # a missing extra: one line, status 1
+            print(f"kb export: {exc}", file=sys.stderr, flush=True)
+            return 1
+        args.parser.error(str(exc))
+    except serve.ServeRefusal as exc:
+        print(f"kb export: {exc}", file=sys.stderr, flush=True)
+        return 1
+    except portable.PortableError as exc:
+        print(f"kb export: {target}: {exc}", file=sys.stderr, flush=True)
+        return 1
+    except OSError as exc:
+        print(f"kb export: {target} cannot be written ({exc.strerror or type(exc).__name__})",
+              file=sys.stderr, flush=True)
+        return 1
+    print(f"exported {_counts(found[0])} to {target}")
+    return 0
+
+
+def _import(args: argparse.Namespace) -> int:
+    """`kb import FILE`: load a file `kb export` wrote into the empty database the config
+    names (`kb_core.portable`).
+
+    The file's first line is checked before the database is opened, so a file of another
+    format version is refused with one line naming its version, and nothing is touched.
+    Then the database is opened as `kb sync` opens it: the migrations are applied unless
+    `[database] migrate = "manual"`, and then a schema that lacks one is refused with the
+    line every command gives. A database that already holds a memory is refused with the
+    number it holds. Every line is checked before it is written and the file is applied
+    in one transaction: a line that is refused is named, by its number, and nothing is
+    imported. Exit status 1 for each of those, never with a value from the file or the
+    database URL. Success is one line on stdout with the number of records of each kind
+    and FILE as typed. No `KnowledgeBase` is built and no model is called."""
+    source = _portable_file(args)
+    loaded = _load_config(args.config, args.parser)
+    dsn = _database_url(loaded, args.parser)
+
+    from ego_os import serve
+    from kb_core import portable, telemetry
+    from kb_core.config import ConfigError
+    from kb_core.engine import Engine, migrate_at_start
+
+    found: list[dict[str, int]] = []
+
+    def load(engine: Engine) -> list[str]:
+        migrate_at_start(engine)
+        found.append(portable.import_from(engine.pool, source))
+        return []
+
+    try:
+        portable.read_header(source)
+        serve.migrate_database(loaded, dsn, os.environ, action=load, doing="the import")
+    except ConfigError as exc:
+        if exc.field == telemetry.CONFIG_FIELD:   # a missing extra: one line, status 1
+            print(f"kb import: {exc}", file=sys.stderr, flush=True)
+            return 1
+        args.parser.error(str(exc))
+    except serve.ServeRefusal as exc:
+        print(f"kb import: {exc}", file=sys.stderr, flush=True)
+        return 1
+    except portable.VersionRefused as exc:
+        print(f"kb import: {source} is format version {exc.version}; this engine reads "
+              f"version {portable.VERSION}", file=sys.stderr, flush=True)
+        return 1
+    except portable.NotEmpty as exc:
+        print(f"kb import: {exc}", file=sys.stderr, flush=True)
+        return 1
+    except portable.PortableError as exc:
+        print(f"kb import: {source}: {exc}; nothing was imported", file=sys.stderr,
+              flush=True)
+        return 1
+    except OSError as exc:
+        print(f"kb import: {source} cannot be read ({exc.strerror or type(exc).__name__})",
+              file=sys.stderr, flush=True)
+        return 1
+    print(f"imported {_counts(found[0])} from {source}")
     return 0
 
 

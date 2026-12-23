@@ -331,6 +331,15 @@ extra to run, and the MCP server with its `kb-mcp` command comes with `ego-os` o
   `kb_core.gateway.app`, `kb-dashboard` is `dashboard.api.app` and `kb-mcp.auth` is
   `kb_mcp.auth`. The lines `kb-agent-gateway` writes still say `kb-gateway`.
 
+**A config written for this version, read by an older engine**
+
+- **A `kb.toml` with an `[http]` table is refused by an engine that does not know the
+  table**, by `kb config check` and by every process that reads the file: an unknown key
+  is an error there, as it is here. So add the table only once every process that reads
+  that `kb.toml` runs this version, and take it out before going back to an older one.
+  A `kb.toml` without the table means what it meant, and with no `kb.toml` nothing
+  changes: the HTTP API is off unless the file says `[http] enabled = true`.
+
 ### Release readiness
 
 Wheels for pip and Poetry: one command builds a wheel of each of the five packages into a
@@ -509,7 +518,115 @@ means what it meant. The names of the spans, metrics, units and attributes are l
 `KB_SDK/README.md` under "Telemetry" and held to the code by a test, but they are not yet
 public. "Other changes" has the entry.
 
+The memory API is public: seventeen new names exported by `ego_os`, all additions. `Memories`
+adds, gets, searches, lists, updates and deletes memories from Python, so a host no longer
+reaches into `engine.kb`, which stays not public. Every member of the class is public:
+`Memories.__init__` (over an engine the host opened), `Memories.open` (which takes what
+`Engine.open` takes, except `policy`, and one keyword more, `embed_timeout`),
+`Memories.close`, `Memories.__enter__` and `Memories.__exit__`, the property
+`Memories.engine`, and the six verbs `Memories.add`, `Memories.get`, `Memories.search`,
+`Memories.list`, `Memories.update` and `Memories.delete`, each with its parameter names,
+their order, which are keyword only, their defaults and its return type. The types they
+return are `Memory`, `Hit`, `SearchResults`, `Confidence` and `Page`, public with their
+fields, the types of those fields and the values of `Memory.lifecycle`, `Memory.status`,
+`Confidence.level` and `SearchResults.embedder`; `Memory`, `SearchResults` and `Page`
+have `to_dict(*, frames=True)`, and `Memory` and `SearchResults` have `for_model()`.
+`UntrustedText` is the type of the prose fields (a `NewType` over `str`),
+`UNTRUSTED_NOTE` the sentence that tells a model what a frame is (a `str`; its text is not
+public), `unframe` takes frames off text handed back, and `memory_id` gives the id a key
+writes. The errors are `MemoriesError` (code `internal`), `StartupError` (`not_ready`),
+`InvalidRequest` (`invalid_request`, also a `ValueError`), `TooLarge` (`too_large`, an
+`InvalidRequest`), `NotFound` (`not_found`, also a `LookupError`), `Conflict` (`conflict`,
+also a `ValueError`) and `Unavailable` (`unavailable`); the bases and the code of each
+are public, the text of a message is not. Also public, as limits of `Memories`: `limit`
+is 1 to 50 for a search and 1 to 100 for a listing, `content` and `summary` are at most
+1 MiB of UTF-8 each on a write, a label of `under` is 1 to 255 characters and there are
+at most 32 of them, and a key is 1 to 512 characters. `KB_SDK/README.md` lists all of it
+under "Public API and stability" and describes it under "Reading and writing memories".
+The contract test records the class member by member, as it does `Engine`, an error as
+its bases and code, and a result type as its fields and renderings. No existing name,
+member, field, default, subcommand, option or MCP tool name changed. "Other changes" has
+the entry.
+
+The memory API has an async form: `AsyncMemories`, one more name exported by `ego_os`, an
+addition. Every member is public: `AsyncMemories.__init__` (over a `Memories` the host
+built, with the keyword `workers`), `AsyncMemories.open` (a coroutine that takes what
+`Memories.open` takes and `workers`), `AsyncMemories.aclose`, `AsyncMemories.__aenter__`
+and `AsyncMemories.__aexit__`, the property `AsyncMemories.sync`, and the six verbs
+`AsyncMemories.add`, `AsyncMemories.get`, `AsyncMemories.search`, `AsyncMemories.list`,
+`AsyncMemories.update` and `AsyncMemories.delete`, coroutines with exactly the parameter
+names, order, defaults and return types of the `Memories` verbs, raising the same
+classes. The contract test records a coroutine's kind as `async method` or
+`async classmethod`. `KB_SDK/README.md` lists the members under "Public API and
+stability" and describes them under "From an asyncio host". No existing name, member,
+field, default, subcommand, option or MCP tool name changed, and the signatures of
+`Memories` are as they were. "Other changes" has the entry.
+
+The HTTP read and search API is public, and so is the config that switches it on. `Http`
+is a new exported name and a new config model, the `kb.toml` table `[http]`: `enabled`
+(`False` unless written), `host` (`"127.0.0.1"`), `port` (`8050`), `secret` (a reference
+to a variable, none unless written), `pool_max` (`8`) and `max_inflight` (`32`).
+`EngineConfig` has a new field, `http`, holding it. Of those keys `enabled`, `host`,
+`port` and `secret` are public with their defaults; `pool_max` and `max_inflight` are
+settings that may still change. `http` is a new service name of `kb serve`, accepted by
+`--only` and `--except`; it is selected only where the config enables it, so the default
+selection of every existing install is the five services it was. Over HTTP, what is
+public is the routes `POST /v1/search`, `GET /v1/memories/{id}`, `GET /v1/memories`,
+`GET /v1/openapi.json` and `GET /healthz`, the fields of each request and response as
+the served schema file gives them, the status and `code` of every error, and the
+`Authorization: Bearer` header. A route, a response field and an error `code` under an
+existing status can be added without a breaking change; a request field the API does not
+know is refused. The contract is the recorded file `kb_core/httpapi/openapi_v1.json`,
+which the listener serves byte for byte and the engine's tests hold the code to; the
+contract test of `ego_os` records `Http` and the new field and nothing of the routes.
+Not public: everything importable from `kb_core.httpapi`, the text of an error message,
+the size limits of a body and of `query`, the response headers beyond `Retry-After` and
+the log lines. The message `kb serve` gives for a service name it does not know, and for
+a selection that leaves nothing, now lists six names where it listed five; the exit
+status is 2 as before. No existing name, field, default, subcommand, option, exit status
+or MCP tool name changed. "Other changes" has the entry.
+
+The kb command has two new subcommands, `kb export` and `kb import`, each an addition.
+`kb export FILE [--config PATH] [--force]` writes the database's memories, entities and
+links to `FILE`; `--force` lets it replace a file that exists. `kb import FILE [--config
+PATH]` loads such a file into a database that holds no memory yet. Both exit 0 when done,
+1 for a refusal with one line on stderr, and 2 for a usage error, which includes `-` or a
+directory for `FILE`. The file format is public too: `ego-os.portable` format version 1,
+its record kinds, their fields, the types of those and which may be null, as the export
+recipe (`docs/setup/recipes/portable-export.md`) gives them. This engine reads version 1
+and refuses any other with one line; a change a reader of version 1 would misread will be
+a new version. Not public: the text of a refusal, the order of the records beyond parents
+and link ends first, the bound on the length of a line, and the header's `engine` and
+`schema`. No existing name, field, default, subcommand, option, exit status or MCP tool
+name changed. "Other changes" has the entry.
+
 ### Other changes
+
+The text of one `kb serve` usage error changed: an unknown service name is now answered
+with `the services are ingest, reanalyze, resolve, consolidate, mcp, http` (six names, where
+it listed five), and `--except http` is accepted while `[http]` is off (it then removes
+nothing). The exit status is still 2. The HTTP listener reads the `Bearer` scheme name
+without regard to case, as HTTP does (`authorization: bearer <secret>` is accepted); the
+secret itself is still compared exactly. `kb export` without `--force` never replaces a
+file that appears while it runs. `kb import` into a database that holds rows says
+`already holds N nodes (memories, folders, entities)`, where it said `N memories`, and
+the memory API's start-up error for a schema that is behind gives the count and the first
+and last migration names, not every name.
+
+The engine can carry its memories to another install in a file of its own format:
+`kb export FILE` writes the notes, folders, entities, their mentions, class links and
+edges, one JSON object per line, and `kb import FILE` loads them into an empty database,
+whole or not at all. The import checks every line before it writes it, so a file from
+anywhere can be given to it; a line it refuses is named by its number and nothing is
+written. The file holds the notes in clear text and no secret, and is written owner-only
+through a temporary file. Vectors, chunks and concepts are not carried and are rebuilt
+with `kb-embed-backfill` and `kb-consolidate`; the analysis cursors are carried, so an
+import starts no model call. The owner's curation (blocked entities and merges, concept
+overrides and separations, the history of merges) is not carried and is lost. `kb export` only reads the database and refuses a
+schema that lacks a migration under either `[database] migrate` setting; `kb import`
+migrates first, as `kb sync` does. It is not a backup: `kb-backup` still makes the
+encrypted copy of a whole database. The library is `kb_core.portable`; the recipe is
+`docs/setup/recipes/portable-export.md`.
 
 The MCP server's instructions now carry a search workflow: which tool to call first for each
 kind of question, and when to stop. It is the `searching-the-kb` skill file in `ego-os-mcp`,
@@ -1484,6 +1601,104 @@ how such notes get class discovery and classification once the passes are on, an
 call while they stay off. A note the lane completed before its row named the passes is
 queued once. A failed manual re-crawl or re-analysis backfill of an agent note leaves its
 gate clock alone, so it does not make an analysed note read as one the gate judged.
+
+Test suites only: the recorded-output tests of the servers no longer pick a port in
+advance. The harness used to bind port 0, close the socket and hand that port to the push
+receiver, the agent gateway, the dashboard API and the MCP server over HTTP; another socket
+could take it first, and the server then stopped at start with exit status 1 and none of
+its lines, which is how the receiver's capture once failed on CI. Each server now binds
+port 0 itself and the requests go to the port it bound, the inference address nothing
+listens on is held for the whole capture, and a failed run is named by its exit status
+first. No product code and no recorded output changed.
+
+Engine internals, no behaviour change: the framing of untrusted text, the 1 MiB cap on a
+note's body and summary, and the query-vector recipe moved from `kb_mcp.server` into a new
+package, `kb_core.memories` (`framing` and `query`), so that the engine's own memory API can
+share them with the MCP server. `kb_mcp.server` still has every name it had for them, as the
+same objects, and its query embedder is still built by the engine's one factory for the
+database it serves, so it is counted and traced as before. The package is not public. An
+`ego-os-mcp` from this release needs the `ego-os-core` of the same release; install the five
+wheels together, as always.
+
+Engine internals, no behaviour change: `KnowledgeBase` (not public) gained `add_note`, the
+write of a note a program keeps under a key (an agent note labelled from its id, filed
+only under folders and never under `entities`, not moved away from nodes beneath it, and
+stamped with the time of its first write), and three keywords whose defaults are what the
+methods always did, down to the statements they send: `search(track_access=True)`,
+`list(after=None)` (keyset paging in the order `list` returns) and
+`delete(reconcile=True)`. Nothing calls them yet.
+
+A Python API for memories: `from ego_os import Memories`. `Memories.open()` opens the
+engine (the `kb.toml` that `KB_CONFIG` names, else the database `KB_DATABASE_URL` names)
+and `Memories(engine)` runs over one the host opened; `add`, `get`, `search`, `list`,
+`update` and `delete` are the engine's own write path and search, the ones the MCP tools
+use, so a worker and an agent see the same memories. A keyed `add` is safe to repeat and
+embeds nothing: the memory is found by its words at once, and by meaning after the ingest
+service has embedded it. A search says how good its result is (`confidence`) and how it
+ran (`embedder`: `ok`, `off` under `[embedding] enabled = false`, `unavailable`
+otherwise), and with `track_access=False` it writes nothing to the memories. Results
+hold stored text raw; `to_dict()` and `for_model()` render it inside
+`<untrusted-ID>...</untrusted-ID>` frames whose ID no text of the rendering holds, and
+`for_model()` is what the README hands a model. The API never migrates: on a schema that
+is behind it stops at start with `StartupError`, which names the missing migrations and
+`kb migrate`. Arguments are checked before the database is touched, and a verb raises
+only `MemoriesError` and its six subclasses. It prints nothing and logs under `kb_core`.
+There is no scope, tenant or namespace argument: `under` and a prefix in a key organise
+memories and isolate nothing, and the README says so. The engine gained one read-only
+helper for it, `kb_core.engine.pending_migration_names` (not public); `Engine` did not
+change. `KB_SDK/examples/typed_host/memories_worker.py` is the README's example: the type
+check reads it (`scripts/ci/typecheck.sh` names a third file) and the suite runs it.
+Nothing an existing install runs changes: no daemon, command or MCP tool calls the new
+code, and there is no migration.
+
+The memory API for asyncio hosts: `from ego_os import AsyncMemories`. Awaited,
+`AsyncMemories.open()` opens it as `Memories.open()` does, and `AsyncMemories(memories)`
+wraps a `Memories` the host built; the six verbs are coroutines that run the `Memories`
+verb in a thread pool of the object's own, sized to the database pool (`workers` when the
+host shares that pool), so no database call or query embedding blocks the event loop and
+the loop's default executor is left to the host. Opening and closing run in threads too,
+the caller's context variables (a tracing span among them) reach each call, cancelling a
+task drops a queued call but not a running one, and `aclose` waits for running calls
+before it closes what `open` opened. Standard library only: no new dependency, and asyncio
+is the one event loop supported. `KB_SDK/examples/typed_host/host.py` gains the README's
+asyncio example, so the type check reads it. Its tests hold a verb open on an event the
+test controls and count turns of the loop, so none depends on how fast the machine is.
+Nothing an existing install runs changes.
+
+An HTTP API for reading and searching memories, for a host that is not written in Python
+or runs in another process. It is off unless a `kb.toml` says `[http] enabled = true`
+(no variable switches it on), needs the `server` extra, and runs as the `http` service
+of `kb serve` or directly as `python -m kb_core.httpapi`. `POST /v1/search` takes the
+parameters of `Memories.search` as a JSON object and answers what that call returns;
+`GET /v1/memories/{id}` and `GET /v1/memories` are `get` and `list`; `GET
+/v1/openapi.json` serves the recorded OpenAPI 3.1 file; `GET /healthz` answers without a
+credential or the database. There is no write route and no generated `/docs`. With no
+`[http] secret` the listener starts only on `127.0.0.1`, `localhost` or `::1`, serves
+any local process, and turns away a foreign `Host` (421) or `Origin` (403). With a
+secret, every route but `/healthz` needs `Authorization: Bearer <secret>`, compared in
+constant time, and a request without it gets one 401 body whatever the reason. A host off
+loopback without a secret, a secret whose variable is unset or blank, and a short or
+placeholder secret each refuse the start in one line, in `kb serve` and in the module
+run directly. It is one shared secret with full read access: there are no per-client
+keys and no way to limit a caller to part of the memories. Stored text is framed in
+every response unless the request says `frames=false`. A body is at most 64 KiB, a query
+4000 characters, a search 50 hits and a listing 100 items; an unknown field in a body or
+a query string is refused with 422, and past `[http] max_inflight` requests in flight
+(32) the answer is 429 with `Retry-After`. Every error has one shape,
+`{"error": {"code": ..., "message": ...}}`, the framework's own 404 and 405 included. The
+listener logs under `kb_core.httpapi`: a denied request at WARNING (method, route and
+reason, never the credential) and one line per request at INFO (method, route template,
+status, duration, kind of caller), which a default run does not print; no line holds a
+query, a path, a query string or a memory's text, and uvicorn's access log is off. With
+telemetry on, each request is a `kb.http.request` span with `kb.http.route` and
+`kb.outcome`, and the search it runs is its child. `kb config show` prints the `http.*`
+keys once `http.enabled` is true. The receiver's `require_secret` takes the name of the
+variable to put in its message, which is how this listener's refusals name its own; the
+receiver's messages are the lines they were. No new dependency and no migration.
+`docs/setup/recipes/http-api.md` is the reference, and the quickstart, the operator
+guide, `docs/exposure.md` and `SECURITY.md` each say what applies to them. Nothing an
+existing install runs changes: with no `kb.toml`, or a `kb.toml` without the table,
+`kb serve` starts the services it started and nothing listens on a new port.
 
 ## v0.1.0 — first public release
 

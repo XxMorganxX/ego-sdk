@@ -1,0 +1,2 @@
+policy: shipped defaults (no policy.toml)
+denied POST /v1/search: no Authorization header

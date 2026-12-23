@@ -126,6 +126,8 @@ CLI_OUTPUT: dict[tuple[str, str], int] = {
     ("KB_SDK/src/ego_os/attach.py", "_leave"): 1,
     ("KB_SDK/src/ego_os/attach.py", "run"): 1,
     ("KB_SDK/src/ego_os/cli.py", "_Version.__call__"): 1,
+    ("KB_SDK/src/ego_os/cli.py", "_export"): 5,
+    ("KB_SDK/src/ego_os/cli.py", "_import"): 7,
     ("KB_SDK/src/ego_os/cli.py", "_lacks_server"): 1,
     ("KB_SDK/src/ego_os/cli.py", "_migrate"): 4,
     ("KB_SDK/src/ego_os/cli.py", "_sync"): 1,
@@ -133,7 +135,7 @@ CLI_OUTPUT: dict[tuple[str, str], int] = {
     ("KB_SDK/src/ego_os/init.py", "_run"): 2,
     ("KB_SDK/src/ego_os/init.py", "run"): 2,
     ("KB_SDK/src/ego_os/serve.py", "_say"): 1,
-    ("KB_SDK/src/ego_os/serve.py", "main"): 4,
+    ("KB_SDK/src/ego_os/serve.py", "main"): 5,
 }
 
 

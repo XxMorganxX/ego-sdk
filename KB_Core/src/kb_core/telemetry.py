@@ -1,13 +1,14 @@
-"""OpenTelemetry spans and metrics for ingest, enrichment, retrieval and MCP calls: off
-unless a config switches them on, and then reported to the host's own providers.
+"""OpenTelemetry spans and metrics for ingest, enrichment, retrieval, MCP calls and
+requests to the HTTP API: off unless a config switches them on, and then reported to the
+host's own providers.
 
 **Off by default, and free when off.** Nothing here is on until `enable` is called, which
 `kb_core.engine.Engine.open` does for a config that says `[telemetry] enabled = true`. No
 variable switches it on, so an install with no `kb.toml` never is. Off, the instrumented
 code makes one call into this module per unit of work (a sync, a note, a search, a tool
-call), which checks one module global and returns: no attribute is built, no clock is
-read and no OpenTelemetry module is imported. This module imports only the standard
-library and `kb_core.extras`; the one module that imports OpenTelemetry is
+call, a request), which checks one module global and returns: no attribute is built, no
+clock is read and no OpenTelemetry module is imported. This module imports only the
+standard library and `kb_core.extras`; the one module that imports OpenTelemetry is
 `kb_core.telemetry_otel`, and only `enable` imports it.
 
 **On, the host decides where it goes.** The engine takes its tracer and meter from the
@@ -58,6 +59,7 @@ SPAN_ENRICHMENT_BATCH = "kb.enrichment.batch"
 SPAN_ENRICHMENT_NOTE = "kb.enrichment.note"
 SPAN_RETRIEVAL_SEARCH = "kb.retrieval.search"
 SPAN_MCP_CALL = "kb.mcp.call"
+SPAN_HTTP_REQUEST = "kb.http.request"
 
 # ---- attribute keys -----------------------------------------------------------------------
 
@@ -67,6 +69,7 @@ ATTR_OUTCOME = "kb.outcome"
 ATTR_RETRIEVAL_STRATEGY = "kb.retrieval.strategy"
 ATTR_RESULT_COUNT = "kb.retrieval.result_count"
 ATTR_MCP_TOOL = "kb.mcp.tool"
+ATTR_HTTP_ROUTE = "kb.http.route"
 ATTR_PROVIDER = "kb.provider"
 ATTR_TASK = "kb.task"
 ATTR_TOKEN_TYPE = "kb.token.type"
@@ -80,6 +83,7 @@ SPANS: dict[str, tuple[str, ...]] = {
     SPAN_ENRICHMENT_NOTE: (ATTR_OUTCOME,),
     SPAN_RETRIEVAL_SEARCH: (ATTR_RETRIEVAL_STRATEGY, ATTR_RESULT_COUNT),
     SPAN_MCP_CALL: (ATTR_MCP_TOOL, ATTR_OUTCOME),
+    SPAN_HTTP_REQUEST: (ATTR_HTTP_ROUTE, ATTR_OUTCOME),
 }
 
 # ---- metrics ------------------------------------------------------------------------------
@@ -140,6 +144,12 @@ TASKS = ("classify_memory", "concept_label", "curate_parse", "describe_entity",
          "discover_classes", "doc_kind", "embed", "entity_gate", "extract_entities",
          "meaning_gate", "merge_judge", OTHER)
 
+# `kb.http.route`: the routes of the HTTP API as their templates (a test holds them equal
+# to the application's), and `other` for a path that is none of them. Never a path a
+# request sent: a memory's id is not in any value.
+HTTP_ROUTES = ("/v1/search", "/v1/memories/{id}", "/v1/memories", "/v1/openapi.json",
+               "/healthz", OTHER)
+
 # Every attribute key and the values it may take: a tuple is a closed set, a string says
 # what the value is.
 ATTRIBUTES: dict[str, tuple[str, ...] | str] = {
@@ -149,6 +159,7 @@ ATTRIBUTES: dict[str, tuple[str, ...] | str] = {
     ATTR_RETRIEVAL_STRATEGY: STRATEGIES,
     ATTR_RESULT_COUNT: INTEGER,
     ATTR_MCP_TOOL: TOOL_NAME,
+    ATTR_HTTP_ROUTE: HTTP_ROUTES,
     ATTR_PROVIDER: (*PROVIDERS, OTHER),
     ATTR_TASK: TASKS,
     ATTR_TOKEN_TYPE: ("input", "output", "cache_read", "cache_write"),

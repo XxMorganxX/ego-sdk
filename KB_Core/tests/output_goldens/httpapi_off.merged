@@ -1,0 +1,1 @@
+[httpapi] config: http.enabled: the HTTP API is off; set [http] enabled = true in <tmp>/kb.toml to start it

@@ -1,0 +1,19 @@
+usage: kb export [-h] [--config PATH] [--force] FILE
+
+Write every memory, entity and link of the database to FILE, one JSON object
+per line (format ego-os.portable, version 1), readable by its owner only. The
+file holds the notes in clear text and no secret. Vectors and other layers
+derived from the text are not written: they are rebuilt after an import. Reads
+only, and applies no migration. Exit 1 for a database that cannot be reached
+or lacks a migration, a FILE that exists already (without --force), and a
+record that cannot be written.
+
+positional arguments:
+  FILE           the file to write; never standard output
+
+options:
+  -h, --help     show this help message and exit
+  --config PATH  the kb.toml to read; without it, the file KB_CONFIG names,
+                 else kb.toml in the working directory, else no file (the
+                 environment and sources.toml)
+  --force        replace FILE when it exists already

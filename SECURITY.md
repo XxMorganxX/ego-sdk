@@ -38,6 +38,9 @@ be crossed, for example:
   a bind that is not loopback),
 - bypassing the authenticated public MCP listener, the dashboard's access check,
   the ingest receiver's HMAC or the agent gateway's request signing,
+- reading through the HTTP API (off by default) without its shared secret, starting it
+  on an address other than loopback with no secret, or getting past its `Host` and
+  `Origin` check when it has none,
 - one tenant reading or changing another tenant's data,
 - ingested content (a note, an email, a webhook payload) that makes a connected agent
   or the enrichment pipeline act beyond what the owner asked for,

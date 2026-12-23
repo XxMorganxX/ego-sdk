@@ -521,6 +521,14 @@ Present these to the user in this order, as a list with one line each:
    lengths and document kinds, each rendered by the engine into its own sentences and
    checked when the config is read. Recipe:
    [`recipes/preferences.md`](recipes/preferences.md).
+9. **Optional: an HTTP API for another program.** A read and search API over HTTP
+   (search, get, list; no writes) for a service that is not an agent. It is off unless a
+   `kb.toml` enables it, it is a service of `kb serve` only, and whoever holds its one
+   secret reads every memory. Recipe: [`recipes/http-api.md`](recipes/http-api.md).
+10. **Optional: carry the memories to another install.** `kb export FILE` writes the
+    memories, entities and links in a portable file, and `kb import FILE` loads one into
+    an empty database. It is not a backup; vectors and concepts are rebuilt after an
+    import. Recipe: [`recipes/portable-export.md`](recipes/portable-export.md).
 
 Then deliver the closing report below.
 

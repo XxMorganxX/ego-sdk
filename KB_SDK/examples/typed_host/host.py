@@ -3,7 +3,9 @@
 This file is the caller that the packages' type information is for. It imports the
 standard library and the public names of `ego_os`, and nothing else, and it uses the
 engine only through what those names promise: `Engine.open` as a context manager,
-`migrate`, `sync` and `push`. Everything in it is invented: the Orchard Labs help desk,
+`migrate`, `sync` and `push`, and, for the part of the host that runs on asyncio, the
+memory API's async form, `AsyncMemories`, as `KB_SDK/README.md` shows it under "From an
+asyncio host" (a test holds the guide to this file). Everything in it is invented: the Orchard Labs help desk,
 its connector module `orchard_desk.connectors` (named by import path, as a `kb.toml`
 names one, and defined nowhere), and the variable that holds its database URL.
 
@@ -19,10 +21,14 @@ checker rejects both.
 """
 from __future__ import annotations
 
+import asyncio
 import sys
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from datetime import timedelta
 
 from ego_os import (
+    AsyncMemories,
     ConfigError,
     Database,
     Engine,
@@ -66,6 +72,24 @@ def main(argv: list[str]) -> int:
         print(f"the config was refused: {error}", file=sys.stderr)
         return 2
     return 0
+
+
+# The part of the host that serves requests on asyncio. `lifespan` is what an ASGI
+# application's lifespan hook holds; the handler is a coroutine of the host's own.
+@asynccontextmanager
+async def lifespan(app: object) -> AsyncIterator[AsyncMemories]:
+    # The schema is migrated at deploy time (kb migrate); open() refuses one that is behind.
+    async with await AsyncMemories.open(CONFIG, max_size=16) as memories:
+        yield memories
+
+
+async def remember_and_ask(memories: AsyncMemories, user: str, question: str) -> str:
+    await memories.add(f"{user} asked: {question}", under=f"users.u_{user}")
+    async with asyncio.timeout(5):                  # a call the host will not wait on
+        found = await memories.search(question, under=f"users.u_{user}", limit=5)
+    if found.confidence.level == "none":
+        return "nothing found"
+    return found.for_model()                        # framed text, for the host's model
 
 
 if __name__ == "__main__":
