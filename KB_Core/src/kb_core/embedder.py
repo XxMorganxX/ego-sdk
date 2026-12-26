@@ -99,15 +99,10 @@ class Embedder:
         return self.config.instruct(q)
 
     def identity(self) -> EmbeddingIdentity | None:
-        """What a database records about this embedder, or None while that is not yet
-        known. The configured model when the config names one (an endpoint may echo an
-        alias that changes); otherwise the name the client learned from a reply, which the
-        local client has only after its first call."""
-        model = self.config.model or self.embed_model
-        if not model:
-            return None
-        return EmbeddingIdentity(self.config.provider, model, EMBED_DIMENSIONS,
-                                 self.config.query_instruction)
+        """What a database records about this embedder (`EmbedderConfig.identity`), or None
+        while that is not yet known: the local client learns its model's name from its
+        first reply."""
+        return self.config.identity(self.embed_model)
 
     def embed(self, texts: list[str]) -> list[list[float]]:
         """One vector per text, in order, each exactly 1024 wide and made by the embedder

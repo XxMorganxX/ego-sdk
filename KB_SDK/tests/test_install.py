@@ -99,7 +99,7 @@ from tests.end_to_end import _until, run_scenario
 from tests.example_host import run_example
 from tests.fake_embeddings import fake_embeddings
 from tests.hosts import write_config
-from tests.processes import clean_env, running, stop
+from tests.processes import clean_env, free_port, running, stop
 
 pytestmark = pytest.mark.install
 
@@ -1632,8 +1632,9 @@ def test_telemetry_switched_on_without_its_extra_is_one_line(bare_env, tmp_path)
 def test_kb_init_writes_and_verifies_a_config_in_the_install_without_extras(bare_env, tmp_path):
     """`kb init` is the first command a new host runs, before it has chosen an extra. In
     the install without extras it writes the default config, and it writes one with an
-    embedding endpoint too: the routing writer, both loaders and the one-text embed that
-    verifies the model all run there, and the files pass `kb config check`."""
+    embedding endpoint and a folder of notes too: the routing writer, both loaders, the
+    one-text embed that verifies the model and the notes' connector all run there, and the
+    files pass `kb config check`."""
     home = tmp_path / "home"
     plain = tmp_path / "plain"
     done = _run([bare_env.kb, "init", "--database-url-env", "ORCHARD_KB_DATABASE_URL"],
@@ -1645,8 +1646,12 @@ def test_kb_init_writes_and_verifies_a_config_in_the_install_without_extras(bare
     assert config["enrichment"] == {"llm_passes": False}
 
     remote = tmp_path / "remote"
+    notes = tmp_path / "Notes"
+    notes.mkdir()
+    (notes / "Orchard.md").write_text("Pears in September.\n", encoding="utf-8")
     with fake_embeddings() as fake:
-        done = _run([bare_env.kb, "init", "--llm", "openai-compatible", "--embed",
+        done = _run([bare_env.kb, "init", "--notes", str(notes),
+                     "--llm", "openai-compatible", "--embed",
                      "openai-compatible", "--url", fake.openai_url, "--key-env",
                      "ORCHARD_LLM_KEY", "--llm-model", "example-chat", "--embed-model",
                      "example-embed"], cwd=remote, home=home,
@@ -1655,12 +1660,30 @@ def test_kb_init_writes_and_verifies_a_config_in_the_install_without_extras(bare
         (request,) = fake.requests
     assert request["path"] == "/v1/embeddings"
     assert "not verified" not in done.stdout
+    assert f"{notes} holds 1 Markdown file: " in done.stdout
     assert "fake-endpoint-key-for-tests-0000" not in done.stdout
     assert sorted(p.name for p in remote.iterdir()) == ["inference.toml", "kb.toml"]
     for place in (plain, remote):
         check = _run([bare_env.kb, "config", "check"], cwd=place, home=home,
                      ORCHARD_KB_DATABASE_URL="postgresql://127.0.0.1:1/none")
         assert check.returncode == 0, check.stderr
+
+
+def test_kb_doctor_runs_in_the_install_without_extras(bare_env, tmp_path):
+    """Every check runs with none of the optional packages, the listener's included: it
+    speaks MCP over plain HTTP."""
+    home, host = tmp_path / "home", tmp_path / "host"
+    done = _run([bare_env.kb, "init", "--database-url-env", "ORCHARD_KB_DATABASE_URL"],
+                cwd=host, home=home)
+    assert done.returncode == 0, done.stderr
+    with (host / "kb.toml").open("a", encoding="utf-8") as f:
+        f.write(f"\n[mcp]\nport = {free_port()}\n")
+    done = _run([bare_env.kb, "doctor"], cwd=host, home=home,
+                ORCHARD_KB_DATABASE_URL="postgresql://127.0.0.1:1/none")
+    assert (done.returncode, done.stderr) == (1, ""), done.stdout
+    assert [line.split()[0] for line in done.stdout.splitlines()] == [
+        "passed", "failed", "skipped", "skipped", "skipped", "skipped", "skipped"]
+    assert "ORCHARD_KB_DATABASE_URL names cannot be reached" in done.stdout
 
 
 # ---- the boundary: the app extension ----------------------------------------------------

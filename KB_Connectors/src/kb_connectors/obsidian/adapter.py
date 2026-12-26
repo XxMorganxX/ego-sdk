@@ -13,7 +13,7 @@ fallback is deterministic, so even a note without a frontmatter id keeps the sam
 """
 
 import os
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Annotated, Self
@@ -33,6 +33,23 @@ from kb_core.paths import join_path, sanitize_slug
 # It never repeats the layer: options are operator input.
 _UNUSABLE_LAYER = ("a layer needs at least one ASCII letter or digit; leave it empty to "
                    "place notes at the root")
+
+
+def iter_markdown(vault: Path,
+                  onerror: Callable[[OSError], None] | None = None) -> Iterator[Path]:
+    """Every note of `vault`: the files `ObsidianAdapter.fetch` reads, and the one rule for
+    which those are. A file or folder whose name starts with a dot is left out. `onerror`
+    is called with the error of a directory that cannot be listed; without it such a
+    directory yields nothing. Reads names only, never a file."""
+    # Symlinks are never followed (as in kb_agent's scanner): a linked note can live
+    # outside the vault, and stamping would then write an `id:` into that file.
+    for root, dirs, files in os.walk(vault, onerror=onerror):
+        dirs[:] = [d for d in dirs if not d.startswith(".")]
+        for name in files:
+            if name.endswith(".md") and not name.startswith("."):
+                path = Path(root) / name
+                if not os.path.islink(path):
+                    yield path
 
 
 class ObsidianAdapter:
@@ -161,15 +178,7 @@ class ObsidianAdapter:
             self.errors.append(f"{getattr(exc, 'filename', self._vault)}: "
                                f"directory not listed ({exc})")
 
-        # Symlinks are never followed (as in kb_agent's scanner): a linked note can live
-        # outside the vault, and stamping would then write an `id:` into that file.
-        for root, dirs, files in os.walk(self._vault, onerror=_onerror):
-            dirs[:] = [d for d in dirs if not d.startswith(".")]
-            for name in files:
-                if name.endswith(".md") and not name.startswith("."):
-                    path = Path(root) / name
-                    if not os.path.islink(path):
-                        yield path
+        return iter_markdown(self._vault, _onerror)
 
     def _to_record(self, path: Path) -> NodeRecord | None:
         # Any per-file failure is reported and skipped — it must never crash the walk.

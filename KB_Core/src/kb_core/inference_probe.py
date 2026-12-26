@@ -20,8 +20,8 @@ completion tasks are left out of every provider's list, and a provider that only
 route to is not asked at all. With embedding off it passes `embedding=False`, and the
 same holds for `embed`: an install with no embedder asks no embedding provider anything.
 "Does it embed" is asked
-here by `kb serve` alone, of a remote embedder, before it starts anything
-(`probe_remote_embed`). The two health signals still make their own request to the local
+here by `kb serve`, of a remote embedder, before it starts anything
+(`probe_remote_embed`), and by `kb init` and `kb doctor` (`embed_probe`). The two health signals still make their own request to the local
 server: each had one before this module, with its own time limit and its own wording,
 which an install's alerts were written against.
 `probe_local` is that question for a caller with no such history.
@@ -42,11 +42,14 @@ configured address only.
 
 `embed_probe` is the exception, and the one inference call site here (it has its row in
 the inference map): one real embed of one fixed text (`EMBED_PROBE_TEXT`), never a note,
-through the remote client the engine embeds with, built with this module's time limit.
+through the client the engine embeds with, built with this module's time limit or the
+caller's.
 `kb serve` asks it, through `probe_remote_embed`, which keeps only the refusal, and only
 when `embed` routes to a remote embedder and embedding is on. `kb init` asks it of the
 endpoint it is about to write into a routing file (`ego_os.init`), before any file is
-kept, and reads from it also whether the width was verified.
+kept, and reads from it also whether the width was verified. `kb doctor` asks it of
+whichever embedder the install has, the local server included, to say in one line why no
+vector came back.
 
 Nothing returned from here holds a credential. An address is shown as scheme, host, port
 and path; the reason for a failure has the token, the key and any password written into a
@@ -66,11 +69,13 @@ from __future__ import annotations
 
 import http.client
 import os
+import threading
 import urllib.error
 import urllib.parse
 import urllib.request
-from collections.abc import Mapping
-from dataclasses import dataclass
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, field
+from typing import Any
 
 from kb_core.config import config_path, load_config
 from kb_core.inference_routing import (
@@ -85,7 +90,12 @@ from kb_core.inference_routing import (
     load_openai_endpoint,
     load_routing,
 )
-from kb_core.ingest.inference import LOCAL_INFERENCE_URL, InferenceError, inference_auth_headers
+from kb_core.ingest.inference import (
+    LOCAL_INFERENCE_URL,
+    InferenceError,
+    ProviderUnavailable,
+    inference_auth_headers,
+)
 from kb_core.ingest.openai_embeddings import _NoRedirect
 
 # Seconds one probe may take. A start-up warning and a periodic check both wait for it, so
@@ -185,40 +195,110 @@ def probe_remote(config: EmbedderConfig, env: Mapping[str, str] | None = None, *
 
 @dataclass(frozen=True)
 class EmbedProbe:
-    """What one embed of the probe text showed about a remote embedder.
+    """What one embed of the probe text showed about an embedder.
 
     `refusal` is one line saying why the embedder will not embed for this install, or
     None. `verified` is whether a vector came back at the width every stored vector has.
     Both are empty when nothing answered, the request timed out, or the endpoint answered
     with a failure that is not a rejection: nothing is refused, and nothing was verified
-    either."""
+    either.
+
+    The rest is for a caller that reports the embedder's state (`kb doctor`), and takes no
+    part in comparing two probes. `failure` is one line for every way of getting no usable
+    vector, the refusal when there is one; None exactly when `verified`. `answered` is
+    False when nothing accepted the connection, `status` the HTTP status of an answer that
+    was an error, and `model` the name the client gives the model."""
     refusal: str | None
     verified: bool
+    target: str = field(default="", compare=False)
+    failure: str | None = field(default=None, compare=False)
+    answered: bool = field(default=True, compare=False)
+    status: int | None = field(default=None, compare=False)
+    model: str | None = field(default=None, compare=False)
 
 
 def embed_probe(config: EmbedderConfig, env: Mapping[str, str] | None = None, *,
                 timeout: float = PROBE_TIMEOUT) -> EmbedProbe:
     """One real embed of `EMBED_PROBE_TEXT`, through the client the engine embeds with,
-    given `timeout` for the request, and what it showed.
+    given `timeout` for the request, and what it showed. The client's limit is on each wait
+    for the endpoint, so one that sends a little now and then is given up on a second after
+    `timeout`, whatever it still sends.
 
     The refusal line starts with the address asked and gives the status of a rejection
     (400, 401, 403, 404) or the width of a vector that is not the one every stored vector
-    has. It never holds the key, the text sent, or anything the endpoint said."""
+    has. No line holds the key, the text sent, or anything the endpoint said."""
     env = os.environ if env is None else env
-    target = f"{_printable((config.url or '').rstrip('/'))}/embeddings"
+    if config.provider == LOCAL:
+        base, path = env.get("KB_INFERENCE_URL") or LOCAL_INFERENCE_URL, "embed"
+    else:
+        base, path = config.url or "", "embeddings"
+    if not _askable(base):
+        # Only KB_INFERENCE_URL gets here: the routing loader has checked a remote url. It
+        # is not repeated, because what it holds is not known to be an address.
+        return EmbedProbe(None, False, failure="KB_INFERENCE_URL is not an http:// or "
+                          "https:// address with a host", answered=False)
+    target = f"{_printable(base.rstrip('/'))}/{path}"
     client = build_embedding_client(env, config, timeout=timeout)
     try:
-        vectors = client.embed([EMBED_PROBE_TEXT])
-    except InferenceError as exc:
-        status = getattr(exc, "status", None)
+        vectors = _within(timeout + 1.0, lambda: client.embed([EMBED_PROBE_TEXT]))
+    except TimeoutError:
+        return EmbedProbe(None, False, target,
+                          f"{target} gave no vector (no answer within {timeout:g} seconds)")
+    except (ValueError, TypeError, AttributeError, LookupError):
+        # A program that answers 200 with something else than the local client reads: bytes
+        # that are not text, JSON that is not an object. The remote client refuses both.
+        # The error is not repeated: a token that cannot be a header is quoted in one.
+        return EmbedProbe(None, False, target, f"{target} gave no vector (the request could "
+                          "not be sent, or the answer is not one vector)")
+    except (InferenceError, http.client.HTTPException) as exc:
+        # An HTTPException is a program that does not speak HTTP, which only the local
+        # client lets through as it is. The remote client puts the status on its error; the
+        # local one raises its error from the HTTP error itself.
+        status = getattr(exc, "status", None) or getattr(exc.__cause__, "code", None)
         if status in _EMBED_REJECTED:
-            return EmbedProbe(f"{target} rejected a one-text embed (HTTP {status})", False)
-        return EmbedProbe(None, False)
+            line = f"{target} rejected a one-text embed (HTTP {status})"
+            return EmbedProbe(line, False, target, line, status=status)
+        if status is not None:
+            return EmbedProbe(None, False, target, f"{target} gave no vector (HTTP {status})",
+                              status=status)
+        if isinstance(exc, ProviderUnavailable):
+            return EmbedProbe(None, False, target, f"nothing answers at {target}",
+                              answered=False)
+        why = (f"no answer within {timeout:g} seconds" if "timed out" in str(exc)
+               else "the connection broke, or the answer is not one vector")
+        return EmbedProbe(None, False, target, f"{target} gave no vector ({why})")
+    if not isinstance(vectors, list) or len(vectors) != 1 or not isinstance(vectors[0], list):
+        # The remote client has refused such a reply itself; the local one hands it on.
+        return EmbedProbe(None, False, target,
+                          f"{target} gave no vector (the answer is not one vector)")
     width = len(vectors[0])
     if width != EMBED_DIMENSIONS:
-        return EmbedProbe(f"{target} answered a one-text embed with a vector of {width} "
-                          f"values; every stored vector has {EMBED_DIMENSIONS}", False)
-    return EmbedProbe(None, True)
+        line = (f"{target} answered a one-text embed with a vector of {width} "
+                f"values; every stored vector has {EMBED_DIMENSIONS}")
+        return EmbedProbe(line, False, target, line)
+    return EmbedProbe(None, True, target, model=client.embed_model)
+
+
+def _within(seconds: float, ask: Callable[[], Any]) -> Any:
+    """What `ask()` returns or raises, or `TimeoutError` when it has done neither after
+    `seconds`. It is then left behind, in a thread that does not keep the process alive."""
+    done: list[tuple[Any, Exception | None]] = []
+
+    def run() -> None:
+        try:
+            done.append((ask(), None))
+        except Exception as exc:
+            done.append((None, exc))
+
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    thread.join(seconds)
+    if not done:
+        raise TimeoutError
+    value, error = done[0]
+    if error is not None:
+        raise error
+    return value
 
 
 def probe_remote_embed(config: EmbedderConfig, env: Mapping[str, str] | None = None, *,
@@ -422,6 +502,16 @@ def _password(url: str) -> str:
         return urllib.parse.urlsplit(url).password or ""
     except ValueError:
         return ""
+
+
+def _askable(url: str) -> bool:
+    """Whether `url` is an address a request can be sent to at all."""
+    try:
+        parts = urllib.parse.urlsplit(url)
+        return (parts.scheme in ("http", "https") and bool(parts.hostname)
+                and (parts.port is None or parts.port > 0))
+    except ValueError:
+        return False
 
 
 def _printable(url: str) -> str:

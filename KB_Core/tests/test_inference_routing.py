@@ -560,6 +560,29 @@ def test_an_address_or_a_model_cannot_end_its_string_and_start_a_key(tmp_path):
     assert set(tomllib.loads(text)["task"]) == set(TASKS)
 
 
+def test_a_query_instruction_is_written_for_the_endpoint_and_reads_back_whole(tmp_path):
+    """The engine's own instruction holds a line break and the placeholder: written into
+    the endpoint's block it reads back byte for byte, and the loader knows it by its
+    version. Without one the block has no such line, and an embedder that is not the
+    endpoint is given none."""
+    from kb_core.embedding import QUERY_INSTRUCTION, QUERY_INSTRUCTION_VERSION
+
+    ok = dict(completion="claude-cli", embed="openai-compatible", url=_URL,
+              embed_model="example-embed")
+    for instruction in (QUERY_INSTRUCTION, 'A "quoted"\tline\n[task.nope]\n{q}'):
+        path = _write(tmp_path, render_routing(**ok, query_instruction=instruction))
+        config = load_embedder_config({}, path)
+        assert config.query_instruction == instruction
+        if instruction is QUERY_INSTRUCTION:
+            assert config.query_instruction_version == QUERY_INSTRUCTION_VERSION
+            assert config.thresholds is None
+
+    assert "query_instruction" not in render_routing(**ok)
+    assert "query_instruction" not in render_routing(
+        completion="openai-compatible", embed="local", url=_URL,
+        completion_model="example-chat", query_instruction=QUERY_INSTRUCTION)
+
+
 def test_the_renderer_reads_the_engine_s_shipped_routing_and_no_other(tmp_path, monkeypatch):
     """Not the working directory's file and not the one `KB_INFERENCE_ROUTING` names: what
     is rendered is what the engine ships, whatever this install routes with."""

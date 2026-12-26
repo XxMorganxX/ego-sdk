@@ -36,6 +36,7 @@ from ego_os.serve import (
     main,
     migrate_database,
     remote_embedder_check,
+    safe_reason,
     select_services,
     start_up_checks,
     with_http,
@@ -747,6 +748,30 @@ def test_a_database_that_does_not_answer_is_a_refusal_that_never_shows_the_url(t
         migrate_database(loaded, mistyped, {"HOST_DATABASE_URL": mistyped})
     assert "HOST_DATABASE_URL" in str(refused.value)
     assert "orchard" not in str(refused.value)
+
+
+@pytest.mark.parametrize("rest, refused", [
+    ("kb:My?x@Sekr3t@127.0.0.1/example", True),
+    ("kb:My?x@Se/kr3t@127.0.0.1/example", True),
+    ("127.0.0.1/example@orchard", True),
+    ("kb:kb@127.0.0.1/example@orchard", True),
+    ("kb:kb@127.0.0.1/example%40orchard", False),
+    ("kb:My?x@127.0.0.1/example", False),
+    ("kb:kb@127.0.0.1/example?application_name=a@b", False),
+    ("127.0.0.1/example?user=kb@orchard", False),
+])
+def test_a_bare_at_sign_is_refused_where_the_driver_would_misplace_it(rest, refused):
+    """The line names each part the @ can be in, for a database's name looks like the end
+    of a password; and it quotes nothing. An @ the driver reads as it is meant is taken."""
+    if not refused:
+        assert safe_reason(f"postgresql://{rest}", "HOST_DATABASE_URL")(OSError("x")) == "x"
+        return
+    with pytest.raises(ServeRefusal) as raised:
+        safe_reason(f"postgresql://{rest}", "HOST_DATABASE_URL")
+    assert str(raised.value) == (
+        "database.url: the value of HOST_DATABASE_URL is not a database URL the driver can "
+        "read as it is meant: in a user name, a password or a database name, @ is written "
+        "%40, / is %2F and : is %3A")
 
 
 # ---- what is only a warning -------------------------------------------------------------

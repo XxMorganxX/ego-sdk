@@ -928,15 +928,23 @@ kb init                                   # no model: both switches off, no rout
 kb init --llm openai-compatible --embed openai-compatible \
   --url https://example.com/v1 --key-env KB_LLM_API_KEY \
   --llm-model example-chat --embed-model example-embed
+kb init --embed ollama                    # search by meaning, from Ollama on this machine
 ```
 
 It names the database URL and a key by the variable that holds each (`--database-url-env`,
 `--key-env`) and never asks for, writes or prints one. It refuses to replace a file that
 is there unless `--force` is given, validates both files before it puts either in place,
-and connects to no database. When it writes an embedding endpoint whose key variable is
+and connects to no database. `kb init --update` changes an install instead: only the keys
+its options say, with the rest of the `kb.toml` kept as it was written; a new `--url` on
+another server needs its `--key-env` said again. When it writes an embedding endpoint whose key variable is
 set, it embeds one fixed text there to check that the model's vectors are 1024 wide, and
 refuses when they are not; when it could not check, it says so, and `kb serve` checks at
-start. Sources and the `[mcp]` table are added by hand. The options are listed under
+start. With `--embed ollama` a model Ollama does not have is a note that gives the
+`ollama pull` command, and the files are written; `kb serve` refuses to start until the
+model is there. Sources and the `[mcp]` table are added by hand, except that `--notes PATH` adds
+both for a folder of Markdown notes, which it never writes to (`--port N` moves the
+listener from port 3000), and prints the `claude mcp add` command for the listener. The
+options are listed under
 "The `kb` command" in [`KB_SDK/README.md`](../KB_SDK/README.md).
 
 - **Nine variables still override the file**, so each service can keep its own values
@@ -1148,7 +1156,7 @@ version, `kb migrate --list`, `kb migrate`, start the services.
 |---|---|
 | Applies nothing, and refuses to start on a schema that lacks a migration. Under `auto` these are the commands that apply them. | `kb serve` and every service it starts; `kb sync` and `kb-mcp-sync`; `kb import`; `kb mcp` and `kb-mcp`; `kb-mcp-ingestd`, `kb-mcp-reanalyzed`, `kb-mcp-entity-resolved`, `kb-mcp-consolidated`; `kb-consolidate`, `kb-denoise-instances`, `kb-entity-hygiene`; `kb-dashboard-api`, for the owner's database |
 | Refuses to run on a schema that lacks a migration. These never apply a migration under either setting, and under `auto` they run as they always did, with no check. | `kb-embed-backfill`, `kb-prune-instances`, `kb-reset-entities`, `kb-turns-rebuild`; `kb usage`, which only reads; `kb export`, which only reads, and which checks under `auto` too: it refuses there as well, since it reads every column the migrations made |
-| Reports it: a problem that names the missing versions and `kb migrate`, beside whatever else it found. | `kb-healthcheck` |
+| Reports it: a problem that names the missing versions and `kb migrate`, beside whatever else it found. | `kb-healthcheck`; `kb doctor`, which only reads, and which reports it under `auto` too |
 | Keeps working, so that a backup can be taken before the migrations are applied. | `kb migrate`, which applies them; `kb-backup run`; `kb-backup restore`, which applies the pending migrations to the database it restored, as part of the restore, whatever the setting; `kb-tenant` |
 | Never opens the owner's database, so nothing changes. | `kb init`, `kb config`, `kb mcp --attach`, `kb-run` (the services it starts are in the first row), `kb-policy`, `kb-library`, `kb-agent`, `kb-agent-gateway` |
 
@@ -1325,10 +1333,16 @@ their declared bounds resolve to, Python 3.12 at the locked versions, and Python
 the newest versions the bounds allow), `typecheck` (mypy on the example host, the
 guides' first example and the memory API's example in `KB_SDK/examples/typed_host`,
 against the built wheels), `kb-inference`,
-`evals-tests`, `frontend` and `gitleaks`. Every job runs on each push and each pull
-request except `python-compat`, whose three passes take most of an hour: it runs for a
-pull request and on `main`, and a push to any other branch reports it as skipped, so a
-branch has that result only once its pull request is open. Run a job locally the same
+`evals-tests`, `frontend` and `gitleaks`. A commit is tested once: a push starts a run
+on `main` only, and any other branch is tested by its pull request, so a branch with no
+pull request has no result. Two jobs do not run on every update of a pull request, and
+each shows as skipped where it did not run, which is not a pass. `python` waits until the
+pull request is marked ready for review: open a pull request as a draft while it is still
+changing, and mark it ready when the suites pass locally. `python-compat`, whose three
+passes take most of an hour, runs for no pull request: it runs on every push to `main`
+and when the workflow is started by hand, so run it locally, or start it with
+`gh workflow run CI --ref <branch>`, before merging a change to dependencies, to the
+Python range, or to code that only the oldest or newest versions exercise. Run a job locally the same
 way, for example `KB_TEST_DATABASE_URL=<a disposable test DB> scripts/ci/python.sh`; it
 creates that database and a second `_b` one for the tenant-isolation tests. Run by hand,
 those tests skip themselves when `KB_TEST_DATABASE_URL_B` is unreachable, so a local pass

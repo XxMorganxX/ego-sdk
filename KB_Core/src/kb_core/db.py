@@ -619,13 +619,69 @@ def ensure_schema(conn: psycopg.Connection, schema: str) -> bool:
         with conn.transaction():
             conn.execute(sql.SQL("CREATE SCHEMA {}").format(name))
     except psycopg.errors.InsufficientPrivilege as exc:
-        raise SchemaRefusal(
-            "schema-missing",
-            f'The engine schema "{schema}" does not exist and the role "{role}" may not '
-            f'create a schema in this database. Have an administrator run:',
-            f"CREATE SCHEMA {name.as_string(conn)} "
-            f"AUTHORIZATION {sql.Identifier(role).as_string(conn)};") from exc
+        raise _schema_missing_refusal(conn, schema, role) from exc
     return True
+
+
+def _schema_missing_refusal(conn: psycopg.Connection, schema: str, role: str) -> SchemaRefusal:
+    """The refusal for a schema that is not there and that `role` may not create, with the
+    statement an administrator runs."""
+    return SchemaRefusal(
+        "schema-missing",
+        f'The engine schema "{schema}" does not exist and the role "{role}" may not '
+        f'create a schema in this database. Have an administrator run:',
+        f"CREATE SCHEMA {sql.Identifier(schema).as_string(conn)} "
+        f"AUTHORIZATION {sql.Identifier(role).as_string(conn)};")
+
+
+def install_refusal(conn: psycopg.Connection, schema: str) -> "SchemaRefusal | None":
+    """Why the role `conn` connects as could not build the engine in `schema`, or None.
+
+    For a database that holds no install yet, and for a caller that must not find out by
+    trying: the privileges are read from the catalog and nothing is written. A schema that
+    does not exist needs CREATE on the database, one that does needs CREATE on it. The
+    extensions are not judged: who may create one is each server's own rule."""
+    with conn.cursor(row_factory=tuple_row) as cur:
+        role, may_create_schema = cur.execute(
+            "SELECT current_user, has_database_privilege(current_database(), 'CREATE')"
+        ).fetchone()
+        found = cur.execute(
+            "SELECT has_schema_privilege(n.oid, 'CREATE') FROM pg_catalog.pg_namespace n "
+            "WHERE n.nspname = %s", (schema,)).fetchone()
+    if found is None:
+        return None if may_create_schema else _schema_missing_refusal(conn, schema, role)
+    if found[0]:
+        return None
+    return SchemaRefusal(
+        "schema-usage",
+        f'The role "{role}" may not create the engine\'s tables in schema "{schema}". Have '
+        f'an administrator run:',
+        f"GRANT USAGE, CREATE ON SCHEMA {sql.Identifier(schema).as_string(conn)} TO "
+        f"{sql.Identifier(role).as_string(conn)};")
+
+
+def administrator_extensions(conn: psycopg.Connection, schema: str) -> str:
+    """The statements that create the missing extensions the role `conn` connects as may not
+    create itself, one per line, or "" when there are none.
+
+    Read from the catalog and nothing is tried: an extension that is for superusers and not
+    trusted (`vector` in the image pgvector publishes) takes one, and a trusted one CREATE on
+    the database. A managed server may have a rule of its own that lets the role create it
+    all the same."""
+    installed = extension_schemas(conn)
+    missing = [name for name in ENGINE_EXTENSIONS if name not in installed]
+    with conn.cursor(row_factory=tuple_row) as cur:
+        refused = {name for (name,) in cur.execute(
+            "SELECT v.name FROM pg_catalog.pg_available_extension_versions v "
+            "JOIN pg_catalog.pg_available_extensions a "
+            "  ON a.name = v.name AND a.default_version = v.version "
+            "WHERE v.name = ANY(%s) AND v.superuser "
+            "  AND NOT (v.trusted AND has_database_privilege(current_database(), 'CREATE')) "
+            "  AND NOT (SELECT rolsuper FROM pg_catalog.pg_roles WHERE rolname = current_user)",
+            (missing,))}
+    target = extension_target(installed, schema)
+    return "\n".join(_create_extension_statement(conn, name, schema, target)
+                     for name in missing if name in refused)
 
 
 def _create_extension_statement(conn: psycopg.Connection, name: str, schema: str,

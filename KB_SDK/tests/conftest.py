@@ -114,11 +114,15 @@ def _no_ambient_install(monkeypatch):
 
     The two values that are set, not removed, close the two fallbacks a missing variable
     has: without `KB_DATABASE_URL` the tenant registry builds a DSN on `DB_HOST_PORT`, and
-    without `KB_INFERENCE_URL` a client asks the default local port."""
+    without `KB_INFERENCE_URL` a client asks the default local port.
+
+    `kb init --embed ollama` asks an address that is a constant and no variable, so the
+    constant is what is aimed elsewhere: an Ollama may be running on this machine."""
     for name in _AMBIENT:
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("KB_INFERENCE_URL", "http://127.0.0.1:1")
     monkeypatch.setenv("DB_HOST_PORT", "1")
+    monkeypatch.setattr("ego_os.init.OLLAMA_URL", "http://127.0.0.1:1/v1")
 
 
 @pytest.fixture

@@ -661,6 +661,40 @@ def test_scripts_are_exported():
     assert sorted(manifest.select(rels, m)) == sorted(rels)
 
 
+# --- compat-weekly.yml (private only) --------------------------------------------
+
+WEEKLY = WORKFLOWS / "compat-weekly.yml"
+
+
+def test_weekly_compat_workflow_exists_exactly_where_the_denylist_does():
+    """ci.yml runs the three range passes for no pull request, so the weekly run on
+    main is what notices a dependency release that breaks the engine. Private repo:
+    it must be there. Exported tree: it must not be (it is no public workflow)."""
+    assert manifest.hard_deny_reason(".github/workflows/compat-weekly.yml")
+    assert WEEKLY.exists() == (ROOT / "publish.deny.toml").exists()
+
+
+def test_weekly_compat_runs_the_ci_script_under_a_name_kb_publish_does_not_read():
+    if not WEEKLY.exists():
+        pytest.skip("public tree: compat-weekly.yml is private-only")
+    text = WEEKLY.read_text(encoding="utf-8")
+    on = text.split("\non:\n", 1)[1].split("\n\n", 1)[0]
+    assert re.search(r"schedule:\n\s+- cron: \"\d+ \d+ \* \* \d\"", on)   # once a week
+    assert "workflow_dispatch" in on
+    assert "push" not in on and "pull_request" not in on
+    jobs = _jobs(text)
+    assert list(jobs) == ["python-compat"]
+    assert "- run: scripts/ci/python-compat.sh" in jobs["python-compat"]
+    # ci_attest refuses a commit holding a required check name from any run but a push
+    # or hand-started run of ci.yml on main: a scheduled run must not use one.
+    assert _name(jobs["python-compat"]) not in ci_attest.REQUIRED_CHECKS
+    # The same database service and addresses as ci.yml's job, so the two cannot drift.
+    ci_job = _jobs(CI_YML.read_text(encoding="utf-8"))["python-compat"]
+    after = "    services:\n"
+    assert jobs["python-compat"].split(after, 1)[1].rstrip() == \
+        ci_job.split(after, 1)[1].rstrip()
+
+
 # --- publish-candidate.yml (private only) ----------------------------------------
 
 def test_candidate_workflow_is_hard_denied():

@@ -1,8 +1,9 @@
 name: CI
 
 # The checks of this repository: lint, the test suites and a secret scan, on
-# every push and pull request. The Postgres-backed suites get a real pgvector
-# service.
+# every pull request and every push to main. A push to any other branch starts
+# nothing, because that branch's pull request tests it. The Postgres-backed
+# suites get a real pgvector service.
 #
 # Each job runs exactly one scripts/ci/<job>.sh, and that script is the single
 # definition of the check: run it on your own machine and you run what CI runs.
@@ -10,7 +11,10 @@ name: CI
 
 on:
   push:
+    branches: [main]
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -40,6 +44,10 @@ jobs:
     name: pytest — KB_Core + KB_Retrieval + KB_MCP + KB_Agent
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    # These suites take about twenty minutes, so a draft pull request does not pay for
+    # them on every update: they run once it is marked ready for review, and on each
+    # update after that. A draft cannot be merged, so nothing merges without them.
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     services:
       postgres:
         image: pgvector/pgvector:pg16@sha256:7b822b0aac60967beb1ea5e576b8602c94c300a157d187f385ae3e0da199b90a
@@ -75,11 +83,12 @@ jobs:
     name: pytest — Python 3.11 lowest, 3.12 locked, 3.14 highest
     runs-on: ubuntu-24.04
     timeout-minutes: 75
-    # Three passes over every package take most of an hour. A branch with an open
-    # pull request would pay for them twice (once for its push, once for the pull
-    # request), so a push runs this job on main only. main's push still produces the
-    # check kb-publish reads.
-    if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main'
+    # Three passes over every package take most of an hour, so no pull request pays
+    # for them. They run on every push to main, which produces the check kb-publish
+    # reads before a release, and when this workflow is started by hand on a branch
+    # (`gh workflow run CI --ref <branch>`), which is how a change to dependencies or
+    # to the Python range is checked before it merges.
+    if: github.event_name != 'pull_request'
     services:
       postgres:
         image: pgvector/pgvector:pg16@sha256:7b822b0aac60967beb1ea5e576b8602c94c300a157d187f385ae3e0da199b90a

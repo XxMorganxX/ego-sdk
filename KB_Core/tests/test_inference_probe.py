@@ -8,6 +8,7 @@ holds a credential.
 """
 import socket
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -520,6 +521,128 @@ def test_embed_probe_tells_a_verified_width_from_no_answer(tmp_path):
             assert result.verified is False
             assert result.refusal == inference_probe.probe_remote_embed(config, env)
             assert result.refusal is not None and KEY not in result.refusal
+            # The status of a rejection is there to be read, apart from the line about it.
+            assert result.status == settings.get("status")
+
+
+def test_embed_probe_says_what_went_wrong_when_no_vector_came_back(tmp_path):
+    """`failure` is the line for a caller that reports the embedder's state and does not
+    only refuse a start: every way of getting no vector has one, `status` is there when
+    something answered, and neither holds the key or the reply."""
+    from tests.fake_embeddings import fake_embeddings
+
+    with fake_embeddings() as fake:
+        env, config = _remote(tmp_path, fake.openai_url)
+        good = inference_probe.embed_probe(config, env)
+        assert (good.verified, good.failure, good.status, good.model) == (
+            True, None, None, config.model)
+        assert good.target == f"{fake.openai_url}/embeddings"
+    # The port is closed now.
+    closed = inference_probe.embed_probe(config, env, timeout=2.0)
+    assert (closed.answered, closed.status) == (False, None)
+    assert closed.failure == f"nothing answers at {fake.openai_url}/embeddings"
+    for settings, status, says in (
+            ({"status": 404}, 404, "rejected a one-text embed (HTTP 404)"),
+            ({"status": 503, "echo_auth": True}, 503, "gave no vector (HTTP 503)"),
+            ({"dimensions": 768}, None, "a vector of 768 values"),
+            ({"raw_body": b"<html>"}, None, "is not one vector"),
+            ({"delay": 1.0}, None, "no answer within 0.4 seconds")):
+        with fake_embeddings(**settings) as fake:
+            env, config = _remote(tmp_path, fake.openai_url)
+            found = inference_probe.embed_probe(config, env, timeout=0.4)
+            assert (found.answered, found.verified, found.status) == (True, False, status)
+            assert found.failure.startswith(f"{fake.openai_url}/embeddings ")
+            assert says in found.failure and KEY not in found.failure
+
+
+def test_embed_probe_asks_the_local_server_and_learns_its_model(tmp_path):
+    """The local embedder's model is known only from a reply, which is what its identity
+    needs. A password in KB_INFERENCE_URL, and the token, are in no line."""
+    from kb_core.inference_routing import load_embedder_config
+    from tests.fake_embeddings import fake_embeddings
+
+    routing = {"KB_INFERENCE_ROUTING": _shipped(tmp_path), "KB_INFERENCE_TOKEN": KEY}
+    config = load_embedder_config(routing)
+    with fake_embeddings(model="example-local") as fake:
+        env = {**routing, "KB_INFERENCE_URL": fake.url}
+        good = inference_probe.embed_probe(config, env)
+        assert (good.verified, good.model, good.target) == (
+            True, "example-local", f"{fake.url}/embed")
+        assert config.identity(good.model).model == "example-local"
+        assert config.identity(None) is None
+    closed = inference_probe.embed_probe(config, env, timeout=2.0)
+    assert closed.failure == f"nothing answers at {fake.url}/embed" and not closed.answered
+    for settings, status in (({"status": 503}, 503), ({"status": 401}, 401),
+                             ({"drop_last": True}, None)):
+        with fake_embeddings(**settings) as fake:
+            env["KB_INFERENCE_URL"] = fake.url
+            found = inference_probe.embed_probe(config, env)
+            assert (found.answered, found.verified, found.status) == (True, False, status)
+            assert KEY not in found.failure
+    env["KB_INFERENCE_URL"] = f"http://someone:{KEY}@127.0.0.1:{_closed_port()}"
+    assert KEY not in inference_probe.embed_probe(config, env, timeout=2.0).failure
+
+
+@pytest.mark.parametrize("url", ["myhost", "myhost:8001", "http://[::1", "http://", "ftp://h",
+                                 "http://host:port"])
+def test_an_address_nothing_can_be_sent_to_is_a_failure_that_does_not_repeat_it(tmp_path, url):
+    from kb_core.inference_routing import load_embedder_config
+
+    routing = {"KB_INFERENCE_ROUTING": _shipped(tmp_path), "KB_INFERENCE_URL": url}
+    found = inference_probe.embed_probe(load_embedder_config(routing), routing)
+    assert (found.refusal, found.verified, found.answered) == (None, False, False)
+    assert found.failure == ("KB_INFERENCE_URL is not an http:// or https:// address with a "
+                             "host")
+
+
+@pytest.mark.parametrize("body", [b"[1,2]", b'"x"', b"\xff\xfe", b"null", b'{"embeddings": 1}'])
+def test_a_program_that_answers_something_else_is_a_failure(tmp_path, body):
+    from kb_core.inference_routing import load_embedder_config
+    from tests.fake_embeddings import fake_embeddings
+
+    routing = {"KB_INFERENCE_ROUTING": _shipped(tmp_path)}
+    with fake_embeddings(raw_body=body) as fake:
+        routing["KB_INFERENCE_URL"] = fake.url
+        found = inference_probe.embed_probe(load_embedder_config(routing), routing)
+    assert (found.refusal, found.verified, found.answered) == (None, False, True)
+    assert found.failure.startswith(f"{fake.url}/embed gave no vector (")
+    assert "is not one vector" in found.failure
+
+
+def test_an_endpoint_that_sends_a_little_for_ever_is_given_up_on(tmp_path):
+    """The client's own limit is on each read, and every read here gives a byte."""
+    from kb_core.inference_routing import load_embedder_config
+
+    release = threading.Event()
+
+    class Dripping(BaseHTTPRequestHandler):
+        def do_POST(self):
+            self.send_response(200)
+            self.end_headers()
+            try:
+                while not release.wait(0.05):
+                    self.wfile.write(b" ")
+                    self.wfile.flush()
+            except OSError:
+                pass
+
+        def log_message(self, *args):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Dripping)
+    server.daemon_threads = True
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        env = {"KB_INFERENCE_ROUTING": _shipped(tmp_path),
+               "KB_INFERENCE_URL": f"http://127.0.0.1:{server.server_address[1]}"}
+        started = time.monotonic()
+        found = inference_probe.embed_probe(load_embedder_config(env), env, timeout=0.5)
+        assert time.monotonic() - started < 5
+    finally:
+        release.set()
+        server.shutdown()
+        server.server_close()
+    assert "gave no vector (no answer within 0.5 seconds)" in found.failure
 
 
 # ---- the claude CLI as a provider ---------------------------------------------------------

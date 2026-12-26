@@ -13,7 +13,7 @@ import psycopg
 import pytest
 
 from kb_core.domain import NodeRecord
-from kb_core.embedding import QUERY_INSTRUCTION, EmbeddingIdentity
+from kb_core.embedding import QUERY_INSTRUCTION, EmbeddingIdentity, embedding_refusal
 from kb_core.ingest.inference import EmbedderConfigError, EmbeddingIdentityMismatch
 from kb_core.knowledge_base import KnowledgeBase
 from kb_core.registry import default_registry
@@ -254,3 +254,30 @@ def test_the_table_lands_in_the_engine_schema(schema_db):
     finally:
         with schema_db.pool.connection() as conn:
             conn.execute("DELETE FROM embedding_identity")
+
+
+def test_the_record_and_its_comparison_need_no_knowledge_base_and_write_nothing(kb, pool):
+    """What `kb doctor` asks: the record and whether vectors are stored, on a connection
+    that may only read, and the refusal in the very words the check raises."""
+    def record():
+        with pool.connection() as conn:
+            conn.execute("SET TRANSACTION READ ONLY")
+            return KnowledgeBase.embedding_record(conn)
+
+    def raised(identity):
+        with pytest.raises(EmbeddingIdentityMismatch) as caught:
+            kb.check_embedding_identity(identity, record=False)
+        return str(caught.value)
+
+    assert record() == (None, False)
+    assert embedding_refusal(A, None, held=False) is None
+
+    _vectors_from_before_the_record(kb)
+    assert record() == (None, True)
+    assert embedding_refusal(L, None, held=True) is None       # the local model's own
+    assert embedding_refusal(A, None, held=True) == raised(A)
+
+    kb.check_embedding_identity(L, record=True)
+    assert record() == (L, True)
+    assert embedding_refusal(L, L, held=True) is None
+    assert embedding_refusal(B, L, held=True) == raised(B)

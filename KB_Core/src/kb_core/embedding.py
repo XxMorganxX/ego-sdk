@@ -1,6 +1,7 @@
 """Pure assembly of embed-text: an entity's text, and the instructed form of a search query.
 Also the two plain values that describe an embedder to the rest of the engine: which one
-made a database's vectors, and where its similarity scores turn from weak to strong.
+made a database's vectors, and where its similarity scores turn from weak to strong; and
+the comparison of an embedder with the one a database records.
 
 An entity's vector is grounded in *who mentions it*, not just its name — that is what
 disambiguates short names ('Apple', 'JP'). No DB or network here; independently testable.
@@ -83,3 +84,29 @@ class EmbeddingIdentity:
     model: str
     dimensions: int
     query_instruction: str
+
+
+def embedding_refusal(identity: EmbeddingIdentity, stored: "EmbeddingIdentity | None", *,
+                      held: bool) -> "str | None":
+    """Why the embedder `identity` may not be used with a database, or None when it may.
+
+    `stored` is the embedder the database records and `held` whether it holds vectors. One
+    that holds vectors and records nothing dates from before embedders were recorded, when
+    only the local embedder could make them: that one may take them as its own, and any
+    other is refused. `held` decides nothing once an embedder is recorded."""
+    configured = f"{identity.provider}:{identity.model} ({identity.dimensions} dimensions)"
+    unsupported = ("Changing the embedder of a populated database is not supported: "
+                   "restore the previous setting or start a new database.")
+    if stored is None:
+        if not held or identity.provider == "local":
+            return None
+        return ("this database's vectors were made by the local embedder, before embedders "
+                f"were recorded, and the configured embedder is {configured}. {unsupported}")
+    if stored == identity:
+        return None
+    made_by = f"{stored.provider}:{stored.model} ({stored.dimensions} dimensions)"
+    # Both halves print provider, model and width. When those agree the two would read the
+    # same, so the one field left that can differ is named.
+    instruction = ", with a different query instruction" if made_by == configured else ""
+    return (f"this database's vectors were made by {made_by} and the configured embedder is "
+            f"{configured}{instruction}. {unsupported}")

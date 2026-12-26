@@ -188,7 +188,10 @@ from kb_core.inference_probe import (
 from kb_core.inference_routing import (
     COMPLETION,
     TASKS,
+    EmbedderConfig,
+    OpenAIEndpoint,
     RoutingError,
+    TaskRoute,
     load_embedder_config,
     load_openai_endpoint,
     load_routing,
@@ -394,10 +397,8 @@ def start_up_checks(loaded: LoadedConfig, services: Sequence[str],
             raise ServeRefusal(str(exc)) from exc
 
     with_listener = "mcp" in services
-    if with_listener and config.mcp.host not in MCP_HOSTS:
-        # The value is not repeated: what the operator needs is the three that are taken.
-        raise ServeRefusal("[mcp] host must be 127.0.0.1, localhost or ::1 for the listener "
-                           "kb serve starts (it serves without authentication)")
+    if with_listener:
+        check_listener_host(config.mcp.host)
     with_api = "http" in services
     if with_api:
         # The one rule, made by the function the child's own `main` calls again: there
@@ -421,24 +422,11 @@ def start_up_checks(loaded: LoadedConfig, services: Sequence[str],
     # first, as a daemon does. Only the file and the key's presence are examined; no
     # client is built here, and no provider is asked anything by this check.
     view = engine_env(config, env)
-    try:
-        embedder = load_embedder_config(view)
-        routes = load_routing(view)
-        endpoint = load_openai_endpoint(view)
-    except RoutingError as exc:
-        raise ServeRefusal(str(exc)) from exc
-    except (OSError, ValueError) as exc:
-        # What the loader does not put in words of its own: a file that is not TOML, a
-        # directory, a file this process may not read. Each stops a daemon just the same.
-        raise ServeRefusal("the inference routing file does not load "
-                           f"({type(exc).__name__}: {exc})") from exc
+    embedder, routes, endpoint = read_routing(view)
     # The embedder's key, asked for only while the install embeds. With embedding off no
     # child builds an embedder, so none reads the variable and none would stop for it.
-    key = embedder.api_key
-    if (config.embedding.enabled and key is not None
-            and not (key.resolve(view) or "").strip()):
-        raise ServeRefusal(f"the inference routing names {key.env_name} for the embedding "
-                           "endpoint's key, and that variable is not set")
+    if config.embedding.enabled:
+        check_embedder_key(embedder, view)
     # The same endpoint's completion tasks, which run only with the LLM passes on. Off,
     # nothing is asked of a completion provider, so its key is not asked for either.
     completes = sorted(name for name, route in routes.items()
@@ -462,6 +450,38 @@ def start_up_checks(loaded: LoadedConfig, services: Sequence[str],
     except PolicyError as exc:
         raise ServeRefusal(str(exc)) from exc
     return dsn
+
+
+def check_listener_host(host: str) -> None:
+    """Refuse a `[mcp] host` the unauthenticated listener is not started on."""
+    if host not in MCP_HOSTS:
+        # The value is not repeated: what the operator needs is the three that are taken.
+        raise ServeRefusal("[mcp] host must be 127.0.0.1, localhost or ::1 for the listener "
+                           "kb serve starts (it serves without authentication)")
+
+
+def read_routing(view: Mapping[str, str]) -> tuple[EmbedderConfig, dict[str, TaskRoute],
+                                                   OpenAIEndpoint | None]:
+    """The embedder, the route of every task and the OpenAI-compatible endpoint, if any,
+    of the inference routing file `view` names, or `ServeRefusal` when it does not load.
+    `view` is the environment as the config sees it (`engine_env`)."""
+    try:
+        return load_embedder_config(view), load_routing(view), load_openai_endpoint(view)
+    except RoutingError as exc:
+        raise ServeRefusal(str(exc)) from exc
+    except (OSError, ValueError) as exc:
+        # What the loader does not put in words of its own: a file that is not TOML, a
+        # directory, a file this process may not read. Each stops a daemon just the same.
+        raise ServeRefusal("the inference routing file does not load "
+                           f"({type(exc).__name__}: {exc})") from exc
+
+
+def check_embedder_key(embedder: EmbedderConfig, view: Mapping[str, str]) -> None:
+    """Refuse an embedder whose key is named by a variable that is not set."""
+    key = embedder.api_key
+    if key is not None and not (key.resolve(view) or "").strip():
+        raise ServeRefusal(f"the inference routing names {key.env_name} for the embedding "
+                           "endpoint's key, and that variable is not set")
 
 
 def _check_extras(services: Sequence[str], loaded: LoadedConfig) -> None:
@@ -602,6 +622,39 @@ def list_pending(engine: Engine) -> list[str]:
         return pending_migrations(conn, schema=engine.schema)
 
 
+def safe_reason(dsn: str, variable: str) -> Callable[[Exception], str]:
+    """What puts an error of the driver's into one line without the database URL or its
+    password. Raises `ServeRefusal`, naming `variable` and quoting nothing, for a `dsn` the
+    driver cannot read: its complaint about one repeats pieces of it. So is a URL with a
+    bare @ or / in its password, which the driver reads as one with a shorter password and
+    the rest of it in the host's or the database's name. A bare @ in the database's own name
+    looks the same, so it is refused too."""
+    scheme, found, rest = dsn.partition("://")
+    if found and scheme in ("postgresql", "postgres"):
+        # As the driver splits it: the login ends at the first @, unless a / comes before
+        # it, and only what follows the login ends at a ?.
+        login, _, after = rest.partition("@")
+        if "@" in (rest if "/" in login else after).partition("?")[0]:
+            raise ServeRefusal(
+                f"database.url: the value of {variable} is not a database URL the driver can "
+                "read as it is meant: in a user name, a password or a database name, @ is "
+                "written %40, / is %2F and : is %3A")
+    try:
+        password = str(conninfo_to_dict(dsn).get("password") or "")
+    except psycopg.Error as exc:
+        raise ServeRefusal(f"database.url: the value of {variable} is not a database URL "
+                           "or connection string the driver can read") from exc
+
+    def reason(exc: Exception) -> str:
+        text = " ".join(str(exc).split())
+        for secret in (dsn, password):
+            if secret:
+                text = text.replace(secret, "<hidden>")
+        return text or type(exc).__name__
+
+    return reason
+
+
 def migrate_database(loaded: LoadedConfig, dsn: str, env: Mapping[str, str], *,
                      action: Callable[[Engine], list[str]] = migrate_at_start,
                      doing: str = "the migration") -> list[str]:
@@ -628,19 +681,7 @@ def migrate_database(loaded: LoadedConfig, dsn: str, env: Mapping[str, str], *,
     has the URL and its password taken out, and a URL the driver cannot read is not
     quoted at all, because the driver's complaint about one repeats pieces of it."""
     variable = loaded.config.database.url.env_name or _DSN_ENV
-    try:
-        password = str(conninfo_to_dict(dsn).get("password") or "")
-    except psycopg.Error as exc:
-        raise ServeRefusal(f"database.url: the value of {variable} is not a database URL "
-                           "or connection string the driver can read") from exc
-
-    def reason(exc: Exception) -> str:
-        text = " ".join(str(exc).split())
-        for secret in (dsn, password):
-            if secret:
-                text = text.replace(secret, "<hidden>")
-        return text or type(exc).__name__
-
+    reason = safe_reason(dsn, variable)
     try:
         engine = Engine.open(loaded, dsn=dsn, max_size=1, env=env)
         try:

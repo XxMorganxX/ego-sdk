@@ -19,14 +19,18 @@ are the ones `tests.example_host` runs.
 The migration policy of the operator guide is held to the engine: the refusal it quotes
 is the one the code prints, its table names every command a reader can run, and the
 config it and the other guides print for `[database] migrate` is one the engine loads.
+The personal quickstart, the one page for a person with a folder of notes, is held to the
+command the same way: every `kb` command and option on it is one the parser has, and its
+`kb init` command, run, writes what the page describes.
 The changelog is held to the versioning policy written at its top: the policy is there
 and names what it rules on, the second-level headings are "Unreleased" and then one dated
 heading per release, newest first, and the changes since v0.1.0 open with their upgrade
 notes.
 
-One test uses a database and starts processes: it follows the quickstart from `kb init`
+Two tests use a database and start processes. One follows the quickstart from `kb init`
 to the first search, with the files and commands lifted from the guide, and finds the
-ticket. No other test here opens a database or starts a process. A tree that carries no
+ticket. The other follows the personal quickstart to a `kb doctor` that prints the page's
+lines. No other test here opens a database or starts a process. A tree that carries no
 documentation (a package installed on its own) skips every test here.
 """
 import datetime
@@ -37,6 +41,7 @@ import subprocess
 import tomllib
 import sys
 import textwrap
+import time
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -44,11 +49,13 @@ import pytest
 
 from kb_core.config import load_config
 from kb_core.config.cli import check_loaded
-from tests.processes import clean_env
+from tests.fake_embeddings import fake_embeddings
+from tests.processes import clean_env, free_port, running, wait_for_port
 from tests.test_doc_links import slug
 
 ROOT = Path(__file__).resolve().parents[2]
 QUICKSTART = ROOT / "docs" / "setup" / "sdk-quickstart.md"
+PERSONAL = ROOT / "docs" / "setup" / "personal-quickstart.md"
 OPERATIONS = ROOT / "docs" / "operations.md"
 README = ROOT / "KB_SDK" / "README.md"
 CHANGELOG = ROOT / "CHANGELOG.md"
@@ -218,6 +225,7 @@ def test_the_quickstart_s_kb_init_writes_the_tables_its_config_shows(tmp_path, c
             "`kb init` wrote; the `[[source]]` and `[mcp]` tables you add by hand") in folded
     assert step.index("kb init --database-url-env") < step.index("# kb.toml")
     assert "`--force`" in folded and "connects to nothing" in folded
+    assert "`--update` changes it instead, key by key" in folded
     # The same command is what the package's own README gives for that config.
     readme = _folded(_section(_read(README), "A config"))
     assert "`kb init --database-url-env ORCHARD_KB_DATABASE_URL` writes" in readme
@@ -263,7 +271,8 @@ def test_the_embedder_level_is_a_kb_init_command_that_writes_a_routing_file(tmp_
             "An `inference.toml` beside `kb.toml`",
             "is written nowhere",
             "`--embed-dimensions`",
-            "add `--force` and then put your `[[source]]` and `[mcp]` tables back",
+            "add `--update`: the command then changes only the keys that differ and keeps "
+            "your `[[source]]` and `[mcp]` tables",
             "A remote embedder is sent the text of every record and every search query"):
         assert needed in folded, needed
     # The level no longer has the reader take a line out of the file to turn embedding on.
@@ -374,7 +383,7 @@ def test_the_third_level_gives_the_kb_init_command_for_each_api_provider(tmp_pat
 
     folded = _folded(level)
     for needed in ("`kb init` writes the config for each",
-                   "add `--force` and then put your `[[source]]` and `[mcp]` tables back",
+                   "add `--update`, which keeps your `[[source]]` and `[mcp]` tables",
                    "Add `--embed openai-compatible --embed-model example-embed`",
                    "set `ANTHROPIC_API_KEY` where the services run"):
         assert needed in folded, needed
@@ -596,12 +605,11 @@ def test_the_quickstart_s_claude_code_command_runs_signed_in_and_signed_out(tmp_
     for way in ("claude auth login", "claude setup-token"):
         assert any(line.strip().startswith(way) for line in out.splitlines()), way
     assert "`claude auth login`, or the token recipe below" in said
-    # Both ways to turn the passes on, as the command prints them, and what the second
-    # one costs: it writes the kb.toml anew.
+    # Both ways to turn the passes on, as the command prints them.
     assert "set `llm_passes = true` under `[enrichment]` in `kb.toml`" in said
     assert "set llm_passes = true under [enrichment] in the kb.toml" in out
-    assert "again with `--force` does the same, and writes both files anew" in said
-    assert "--force; that writes both files anew" in out
+    assert "run `kb init --update --llm claude-code`, which asks `claude` again" in said
+    assert "run kb init --update --llm claude-code, which does it for you" in out
     assert "`kb init` never asks for a token" in said
     assert [call["mode"] for call in stub.calls()] == ["auth status"]
 
@@ -837,6 +845,211 @@ def test_the_quickstart_reaches_a_first_search(database, tmp_path):
     # Nothing but the host's own files was left in its directory.
     assert sorted(p.name for p in host.iterdir() if p.name != "__pycache__") == [
         "kb.toml", "my_app", "search.py"]
+
+
+# ---- the personal quickstart ---------------------------------------------------------------
+
+def _personal_init() -> list[str]:
+    """The arguments of the page's first `kb init` command, the one that sets it up."""
+    return _init_commands(_section(_read(PERSONAL), "4. Set it up and start it"))[0]
+
+
+def test_every_kb_command_and_option_of_the_personal_quickstart_exists():
+    """Each `kb` command of a shell block parses as printed. In the prose, each command in
+    backticks is one the parser has, and each option belongs to `kb init`, or is one of the
+    two of other programs the page names."""
+    from ego_os.cli import _parser
+
+    text = _read(PERSONAL)
+    parser = _parser()
+    printed = [c for c in _commands(text) if c.startswith("kb ")]
+    assert len(printed) == 4, printed
+    for command in printed:
+        parser.parse_args(shlex.split(command)[1:])
+
+    prose = re.sub(r"```.*?```", "", text, flags=re.DOTALL)
+    spans = [" ".join(span.split()) for span in re.findall(r"`([^`]+)`", prose)]
+    commands = {span for span in spans if span.startswith("kb ")}
+    assert commands == {"kb init", "kb init --update", "kb serve", "kb doctor",
+                        "kb sync notes"}
+    for command in commands:
+        parser.parse_args(command.split()[1:])
+    init_options = set(parser.parse_args(["init"]).parser._option_string_actions)
+    options = {word for span in spans if span.startswith("--") for word in span.split()
+               if word.startswith("--")}
+    assert options - init_options == {"--scope"}, options       # `claude mcp add`'s own
+    assert {"--port", "--update", "--embed-model"} <= options
+
+
+def test_the_personal_quickstart_describes_what_its_kb_init_writes(tmp_path, monkeypatch,
+                                                                   capsys):
+    """The page's command, run beside a folder of notes, writes the source, the listener
+    and the switches the page describes, and ends with the line the page has the reader
+    run. The two `--update` commands then change what the page says and keep a table a
+    person added."""
+    from ego_os import init
+    from ego_os.cli import _parser
+    from kb_core.config.models import Ingest
+
+    text = _read(PERSONAL)
+    home, setup = tmp_path / "home", tmp_path / "my-kb"
+    for folder in ("Notes", "OtherNotes"):
+        (home / folder).mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(home))
+    with fake_embeddings() as ollama:
+        monkeypatch.setattr(init, "OLLAMA_URL", ollama.openai_url)
+        out = _run_init(setup, _personal_init(), capsys)
+    connect = _section(text, "5. Connect Claude Code and ask")
+    assert out.splitlines()[-1].strip() == _commands(connect)[0]
+    assert sorted(p.name for p in setup.iterdir()) == ["inference.toml", "kb.toml"]
+
+    def written() -> dict:
+        return tomllib.loads((setup / "kb.toml").read_text(encoding="utf-8"))
+
+    first = written()
+    assert first["database"]["url"] == {"env": "KB_DATABASE_URL"}
+    assert first["embedding"] == {"enabled": True}
+    assert first["enrichment"] == {"llm_passes": False}
+    assert first["mcp"] == {"host": "127.0.0.1", "port": 3000}
+    (source,) = first["source"]
+    assert (source["name"], source["every"], source["enrich"]) == ("notes", "tick", True)
+    assert source["options"] == {"vault": str(home / "Notes"), "layer": "Notes",
+                                 "stamp": False}
+    folded = _folded(text)
+    for needed in ("writes `kb.toml` and `inference.toml`",
+                   "`stamp = false` under `[source.options]` in `kb.toml`",
+                   f"every {Ingest().tick:g} seconds",
+                   f"`ollama pull {init.OLLAMA_MODEL}`",
+                   "**needs a new database**"):
+        assert needed in folded, needed
+    assert init.CALLS_PER_NOTE == 5 and "up to five calls" in folded
+
+    with (setup / "kb.toml").open("a", encoding="utf-8") as f:
+        f.write("\n[ingest]\ntick = 30   # mine\n")
+    folder, login = _init_commands(_section(text, "7. Change your mind"))
+    for arguments in (folder, login):
+        # No `claude` is on the PATH given, so it counts as not signed in.
+        status = init.run(_parser().parse_args(["init", *arguments]),
+                          {"PATH": str(tmp_path)}, setup, None)
+        assert (status, capsys.readouterr().err) == (0, ""), arguments
+    source["options"]["vault"] = str(home / "OtherNotes")
+    assert written() == {**first, "source": [source], "ingest": {"tick": 30}}
+    assert "tick = 30   # mine\n" in (setup / "kb.toml").read_text(encoding="utf-8")
+
+
+def test_the_personal_quickstart_s_question_shares_no_word_with_its_note():
+    """The example shows search by meaning only while no word of the question is in the
+    note."""
+    section = _section(_read(PERSONAL), "5. Connect Claude Code and ask")
+    (note,) = re.findall(r"```markdown\n(.*?)```", section, flags=re.DOTALL)
+    (question,) = re.findall(r"^> Search my knowledge base: (.*)$", section, re.MULTILINE)
+    asked, held = (set(re.findall(r"\w+", words.lower())) for words in (question, note))
+    assert len(asked) >= 5 and len(held) >= 8
+    assert not asked & held
+
+
+def test_the_personal_quickstart_installs_and_starts_what_its_commands_need():
+    """The install line is the SDK quickstart's own, the Python floor the package's, and
+    the URL names the server the `docker` line starts, published to this machine only."""
+    text = _read(PERSONAL)
+    install = [c for c in _commands(_section(text, "2. Install")) if c.startswith("uv pip ")]
+    assert len(install) == 1 and install[0] in _commands(
+        _section(_read(QUICKSTART), "1. Install"))
+    floor = tomllib.loads((ROOT / "KB_SDK" / "pyproject.toml").read_text(encoding="utf-8"))[
+        "project"]["requires-python"].removeprefix(">=")
+    assert f"Python {floor} or newer" in _folded(text)
+
+    run, export = _commands(_section(text, "3. Start the database"))
+    words = shlex.split(run)
+    assert words[:3] == ["docker", "run", "-d"] and words[-1] == "pgvector/pgvector:pg16"
+    settings = dict(words[n + 1].split("=", 1) for n, w in enumerate(words) if w == "-e")
+    address, port, inside = words[words.index("-p") + 1].split(":")
+    assert (address, inside) == ("127.0.0.1", "5432")
+    name, value = shlex.split(export)[1].split("=", 1)
+    url = urlsplit(value)
+    assert name == "KB_DATABASE_URL"
+    assert (url.username, url.password) == ("postgres", settings["POSTGRES_PASSWORD"])
+    assert (url.hostname, str(url.port), url.path) == (address, port,
+                                                       "/" + settings["POSTGRES_DB"])
+
+
+def test_the_personal_quickstart_reaches_a_doctor_with_nothing_to_say(database, tmp_path,
+                                                                      monkeypatch, capsys):
+    """The page, followed: `kb init` over a folder that holds the page's note, `kb serve`,
+    and `kb doctor`, which prints the lines the page shows, but for the paths, the port and
+    the embedder's address. The folder is as it was."""
+    from ego_os import init
+
+    text = _read(PERSONAL)
+    home, setup, port = tmp_path / "home", tmp_path / "my-kb", free_port()
+    env = clean_env(home, KB_DATABASE_URL=database)
+    (home / "Notes").mkdir()
+    (note,) = re.findall(r"```markdown\n(.*?)```", text, flags=re.DOTALL)
+    (home / "Notes" / "Bicycle.md").write_text(note, encoding="utf-8")
+    monkeypatch.setenv("HOME", str(home))
+    (shown,) = re.findall(r"```text\n(.*?)```", _section(
+        text, "6. When something does not work"), flags=re.DOTALL)
+
+    kb = [sys.executable, "-m", "ego_os"]
+    with fake_embeddings() as ollama:
+        monkeypatch.setattr(init, "OLLAMA_URL", ollama.openai_url)
+        _run_init(setup, [*_personal_init(), "--port", str(port)], capsys)
+        with running([*kb, "serve"], env=env, cwd=setup) as serve:
+            wait_for_port(port, serve)
+            deadline = time.monotonic() + 60
+            while True:
+                done = subprocess.run([*kb, "doctor"], cwd=setup, env=env, text=True,
+                                      stdin=subprocess.DEVNULL, capture_output=True,
+                                      timeout=120)
+                # Until the note is embedded the database holds no vector yet.
+                if "vectors are its own" in done.stdout or time.monotonic() > deadline:
+                    break
+                time.sleep(0.5)
+    printed = done.stdout
+    for here, on_the_page in ((str((setup / "kb.toml").resolve()), "/Users/you/my-kb/kb.toml"),
+                              (str(setup / "kb.toml"), "/Users/you/my-kb/kb.toml"),
+                              (str(home / "Notes"), "/Users/you/Notes"),
+                              (ollama.openai_url, "http://127.0.0.1:11434/v1"),
+                              (f"127.0.0.1:{port}/", "127.0.0.1:3000/")):
+        printed = printed.replace(here, on_the_page)
+    assert (done.returncode, printed) == (0, shown), done.stderr + serve.output()
+    assert [p.name for p in (home / "Notes").iterdir()] == ["Bicycle.md"]
+    assert (home / "Notes" / "Bicycle.md").read_text(encoding="utf-8") == note
+
+
+def test_the_guides_say_that_a_file_that_cannot_be_named_or_read_stops_removals(
+        database, tmp_path, monkeypatch, capsys):
+    """One such file, and a deleted note stays stored until it has another name. Two names
+    that differ only in punctuation stop nothing."""
+    from ego_os.cli import main
+
+    notes, setup = tmp_path / "Notes", tmp_path / "my-kb"
+    notes.mkdir()
+    for name in ("Bicycle.md", "Rust.md", "Paint.md", "A b.md", "A-b.md"):
+        (notes / name).write_text(f"# {name}\n", encoding="utf-8")
+    _run_init(setup, ["--notes", str(notes)], capsys)
+    monkeypatch.setenv("KB_DATABASE_URL", database)
+    monkeypatch.chdir(setup)
+
+    def synced() -> str:
+        main(["sync", "notes"])
+        return capsys.readouterr().out
+
+    assert synced() == "[notes] upserted=4 deleted=0 errors=1\n"
+    (notes / "Rust.md").unlink()
+    assert synced() == "[notes] upserted=3 deleted=1 errors=1\n"
+    (notes / "Paint.md").unlink()
+    (notes / "笔记.md").write_text("# Notes\n", encoding="utf-8")
+    assert synced() == "[notes] upserted=2 deleted=0 errors=2\n"
+    (notes / "笔记.md").rename(notes / "Diary.md")
+    assert synced() == "[notes] upserted=3 deleted=1 errors=1\n"
+
+    page = _read(PERSONAL)
+    assert "**nothing is removed**" in _folded(
+        _section(page, "6. When something does not work"))
+    assert "[nothing is removed](#6-when-something-does-not-work)" in _folded(
+        _section(page, "7. Change your mind"))
+    assert "nothing is removed from the database" in _folded(_read(README))
 
 
 def test_the_quickstart_says_which_role_the_engine_connects_as():
@@ -1099,7 +1312,7 @@ def test_the_guides_install_lines_name_the_extras_their_commands_need():
     # `pip install` followed by the name is only ever the start of a git URL requirement
     # (`ego-os @ git+...`, with or without extras), which uv resolves from the repository.
     by_name = r"pip install ['\"]?ego-os(?!(\[[a-z,]+\])? @ git\+)"
-    for path in (README, QUICKSTART, OPERATIONS, CHANGELOG, ROOT / "KB_Core" / "README.md"):
+    for path in (README, QUICKSTART, PERSONAL, OPERATIONS, CHANGELOG, ROOT / "KB_Core" / "README.md"):
         assert not re.search(by_name, _read(path)), path.name
 
 

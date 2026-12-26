@@ -1,8 +1,9 @@
 """The `kb` command: one entry point for a host that installed `ego-os`.
 
     kb --version
-    kb init [--config PATH] [--force] [--database-url-env NAME] [--llm {openai-compatible,anthropic,claude-code,none}] [--embed {openai-compatible,none}]
+    kb init [--config PATH] [--force | --update] [--database-url-env NAME] [--llm {openai-compatible,anthropic,claude-code,none}] [--embed {openai-compatible,ollama,none}]
     kb init [--url URL] [--key-env NAME] [--llm-model MODEL] [--embed-model MODEL] [--embed-dimensions N]
+    kb init [--notes PATH] [--port N]
     kb config check [PATH] [--config PATH]
     kb config show  [PATH] [--config PATH] [--json] [--prompts] [--prompt NAME]
     kb sync SOURCE [--config PATH] [--no-prune] [--dry-run]
@@ -13,23 +14,32 @@
     kb mcp [--config PATH]
     kb mcp --attach [--url URL] [--wait SECONDS] [--config PATH]
     kb serve [--config PATH] [--only A,B] [--except A,B]
+    kb doctor [--config PATH]
 
 `init` writes the config a new install starts from: a `kb.toml` and, when the install is
-to use a model, the `inference.toml` beside it. All of it is in `ego_os.init`. Its two
+to use a model, the `inference.toml` beside it. All of it is in `ego_os.init`. Its three
 lines above are one command; the second holds the options that describe an
-OpenAI-compatible endpoint. It reads no config, so its `--config` is its own and names the
-file to write. `--llm` and `--embed` say what runs the LLM passes and what embeds, and
-each is `none` when nothing is chosen; at a terminal the command asks for what no option
-gave. It names secrets and never holds one: the database URL and a key are written as the
-name of the variable that holds each. `--llm claude-code` runs the passes on the `claude`
-command the developer installed and signed in, for their own KB; a product or service
-that serves other people uses an API key. The command is asked whether it is signed in,
-and when it is not, or is not found, the files are written with the passes off, the two
-ways to sign in are printed, and the exit status is still 0. No token is asked for,
-written or printed. Exit status 0 when the files were written, 1 with
-one `kb init: ...` line when it refuses (a file that exists and no `--force`, an embedding
-model whose vectors are not 1024 wide, an endpoint that rejects the embed), 2 for a usage
-error. Nothing written below about which config a command reads applies to it.
+OpenAI-compatible endpoint, and the third adds a source over a folder of Markdown notes
+and an `[mcp]` table, and prints the command that connects Claude Code to the listener.
+It reads no config, so its `--config` is its own and names the file to write. `--llm` and
+`--embed` say what runs the LLM passes and what embeds, and each is `none` when nothing is
+chosen. `--force` replaces the files that are there; `--update` changes only the keys the
+other options say, and keeps the tables and comments a person added. `--embed ollama` is
+an Ollama on this machine and needs no other option; one that is not running, or does not
+have the model, is a note and not a refusal. At a terminal the command asks for what no
+option gave, but never for a folder of notes, and with `--notes` or `--embed ollama` not for
+the name of the database variable either. It names secrets and never holds one: the
+database URL and a key are written as the name of the variable that holds each. `--llm
+claude-code` runs the passes on the `claude` command the developer installed and signed
+in, for their own KB; a product or service that serves other people uses an API key. The
+command is asked whether it is signed in, and when it is not, or is not found, the files
+are written with the passes off, the two ways to sign in are printed, and the exit status
+is still 0. No token is asked for, written or printed. Exit status 0 when the files were
+written, 1 with one `kb init: ...` line when it refuses (a file that exists and neither
+`--force` nor `--update`, a `kb.toml` `--update` cannot edit, a `--notes` that is not a
+directory or cannot be listed, an embedding model whose vectors are not 1024 wide, an endpoint that rejects
+the embed), 2 for a usage error. Nothing written below about which config a command reads
+applies to it.
 
 `config`, `sync` and `mcp` each hand over to a command that already exists and add no
 behaviour of their own: `config` is `python -m kb_core.config`, `sync` is `kb-mcp-sync`
@@ -83,6 +93,12 @@ message under `kb usage:`, is a database that cannot be reached or that has no
 a routing file that cannot be read, and a config that switches telemetry on where the
 OpenTelemetry API cannot be imported; the message never holds the database URL.
 
+`doctor` is this package's own as well (`ego_os.doctor`): seven checks in a fixed order,
+one line each, `passed`, `failed` with the fix, or `skipped` with the reason. It reads and
+never writes: nothing is created, migrated or started. A config that cannot be read and a
+database URL variable that is not set are failed checks here, not usage errors. Exit
+status 1 when a check failed.
+
 `export` writes every memory, entity and link of the database to FILE in the portable
 format (`kb_core.portable`, `ego-os.portable` version 1): one JSON object per line, the
 notes in clear text, no secret, written owner-only (0600) through a temporary file in
@@ -135,7 +151,7 @@ Nothing else is written, and `kb config` writes nothing: it passes the path as a
 argument. `kb serve` writes nothing either: it builds each child's environment as a new
 mapping and leaves its own alone. Nor do `kb migrate`, `kb usage`, `kb export` and
 `kb import`: each opens the engine itself, with the config it loaded, and hands over to
-no entry point.
+no entry point. `kb doctor` opens no engine and hands over to nobody.
 
 **The database URL is required.** `kb sync`, `kb migrate`, `kb usage`, `kb export`,
 `kb import` and `kb mcp` all refuse, as a usage error naming the variable the config reads the URL from, when that
@@ -198,7 +214,13 @@ def _parser() -> argparse.ArgumentParser:
     # The choices are the module's own tuples, so the parser, its help and the questions
     # the command asks list the same names in the same order. Importing it costs nothing:
     # it loads the standard library only.
-    from ego_os.init import CLAUDE_CODE_BOUNDARY, EMBED_CHOICES, LLM_CHOICES
+    from ego_os.init import (
+        CLAUDE_CODE_BOUNDARY,
+        EMBED_CHOICES,
+        LLM_CHOICES,
+        OLLAMA_MODEL,
+        OLLAMA_URL,
+    )
 
     init = commands.add_parser(
         "init", help="write the kb.toml, and the inference routing, of a new install",
@@ -208,16 +230,21 @@ def _parser() -> argparse.ArgumentParser:
                     "never asked for, written or printed. Questions are asked only at a "
                     "terminal, and only for what no option gave. Nothing is written "
                     "unless both files validate; the database is not connected to. Exit "
-                    "1 for a file that already exists (without --force), an embedding "
-                    "model whose vectors are not 1024 wide, and an endpoint that rejects "
-                    "the embed.")
+                    "1 for a file that already exists (without --force or --update), a "
+                    "--notes that is not a directory, an embedding model whose vectors "
+                    "are not 1024 wide, and an endpoint that rejects the embed.")
     # Its own --config: this command reads no config, it writes one.
     init.add_argument("--config", metavar="PATH", default=None,
                       help="the kb.toml to write (default: kb.toml in the working "
                            "directory); the routing file is written beside it, as "
                            "inference.toml")
-    init.add_argument("--force", action="store_true",
-                      help="replace a kb.toml or an inference.toml that is already there")
+    there = init.add_mutually_exclusive_group()
+    there.add_argument("--force", action="store_true",
+                       help="replace a kb.toml or an inference.toml that is already there")
+    there.add_argument("--update", action="store_true",
+                       help="change the kb.toml that is there to what the other options "
+                            "say, key by key, and keep the rest of it; an option left out "
+                            "keeps its value and nothing is asked")
     init.add_argument("--database-url-env", metavar="NAME", default=None,
                       help="the environment variable the database URL is read from "
                            "(default KB_DATABASE_URL); the URL itself is never written")
@@ -231,20 +258,32 @@ def _parser() -> argparse.ArgumentParser:
     init.add_argument("--embed", choices=EMBED_CHOICES, default=None,
                       metavar="{" + ",".join(EMBED_CHOICES) + "}",
                       help="what embeds, for search by meaning: an OpenAI-compatible "
-                           "endpoint, or none (the default: search is by words)")
+                           "endpoint, ollama (Ollama on this machine, with "
+                           f"{OLLAMA_MODEL}; no other option is needed), or none (the "
+                           "default: search is by words)")
     init.add_argument("--url", metavar="URL", default=None,
                       help="the address of the OpenAI-compatible endpoint, such as "
-                           "https://example.com/v1; one endpoint serves --llm and --embed")
+                           "https://example.com/v1; one endpoint serves --llm and "
+                           f"--embed. With --embed ollama: where Ollama is, when not at "
+                           f"{OLLAMA_URL}")
     init.add_argument("--key-env", metavar="NAME", default=None,
                       help="the environment variable that holds that endpoint's key; "
-                           "leave it out for an endpoint that needs none")
+                           "leave it out for an endpoint that needs none. --update keeps it "
+                           "while --url stays on the same server")
     init.add_argument("--llm-model", metavar="MODEL", default=None,
                       help="with --llm openai-compatible: the model that runs the passes")
     init.add_argument("--embed-model", metavar="MODEL", default=None,
-                      help="with --embed openai-compatible: the embedding model")
+                      help="the embedding model: needed with --embed openai-compatible, "
+                           f"and {OLLAMA_MODEL} with --embed ollama when it is not given")
     init.add_argument("--embed-dimensions", metavar="N", type=int, default=None,
                       help="the width of that model's vectors, when you know it; any "
                            "width but 1024, the width of every vector column, is refused")
+    init.add_argument("--notes", metavar="PATH", default=None,
+                      help="add a source over this folder of Markdown notes, which is only "
+                           "ever read, and an [mcp] table, and print the command that "
+                           "connects Claude Code to the listener")
+    init.add_argument("--port", metavar="N", type=_port, default=None,
+                      help="with --notes: the port of the MCP listener (default 3000)")
     init.set_defaults(run=_init, parser=init)
 
     config = commands.add_parser(
@@ -377,6 +416,16 @@ def _parser() -> argparse.ArgumentParser:
     serve.add_argument("--except", dest="excluded", metavar="A,B", default=None,
                        help="run every service but these (comma-separated)")
     serve.set_defaults(run=_serve, parser=serve)
+
+    doctor = commands.add_parser(
+        "doctor", parents=[common],
+        help="check each part of an install, and say how to mend what does not work",
+        description="Check, in this order: the config, the database, its extensions, its "
+                    "migrations, the notes folder, the embedder and the MCP listener. One "
+                    "line each: passed, failed with the fix, or skipped with the reason. "
+                    "Reads only: nothing is created, migrated or started. Exit 1 when a "
+                    "check failed.")
+    doctor.set_defaults(run=_doctor, parser=doctor)
     return parser
 
 
@@ -390,6 +439,17 @@ def _seconds(text: str) -> float:
     if not 0 <= seconds < float("inf"):
         raise argparse.ArgumentTypeError("must be a number of seconds, zero or more")
     return seconds
+
+
+def _port(text: str) -> int:
+    """The value of `--port`: a port a listener can be bound to."""
+    try:
+        port = int(text)
+    except ValueError:
+        port = 0
+    if not 1 <= port <= 65535:
+        raise argparse.ArgumentTypeError("must be a port number, 1 to 65535")
+    return port
 
 
 def _days(text: str) -> int:
@@ -909,3 +969,14 @@ def _serve(args: argparse.Namespace) -> int:
     except ValueError as exc:
         args.parser.error(str(exc))
     return serve.main(args.config, only=args.only, excluded=args.excluded)
+
+
+# ---- kb doctor --------------------------------------------------------------------------
+
+def _doctor(args: argparse.Namespace) -> int:
+    """`kb doctor`: which part of this install works. Everything is the command's own
+    (`ego_os.doctor.main`), a config that cannot be read included: that is its first
+    check, not a usage error."""
+    from ego_os import doctor
+
+    return doctor.main(args.config)

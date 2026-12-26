@@ -15,6 +15,8 @@ positional arguments:
               running listener
     serve     run the engine's services and a local MCP listener in the
               foreground
+    doctor    check each part of an install, and say how to mend what does not
+              work
 
 options:
   -h, --help  show this help message and exit

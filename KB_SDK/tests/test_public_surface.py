@@ -1383,14 +1383,16 @@ KB_COMMAND = {
         "options": ["--config PATH", "--json", "--prompt NAME", "--prompts", "-h, --help"],
         "positionals": ["[PATH]"],
     },
+    "kb doctor": {"options": ["--config PATH", "-h, --help"], "positionals": []},
     "kb export": {"options": ["--config PATH", "--force", "-h, --help"], "positionals": ["FILE"]},
     "kb import": {"options": ["--config PATH", "-h, --help"], "positionals": ["FILE"]},
     "kb init": {
         "options": [
-            "--config PATH", "--database-url-env NAME", "--embed {openai-compatible,none}",
+            "--config PATH", "--database-url-env NAME",
+            "--embed {openai-compatible,ollama,none}",
             "--embed-dimensions N", "--embed-model MODEL", "--force", "--key-env NAME",
             "--llm {openai-compatible,anthropic,claude-code,none}", "--llm-model MODEL",
-            "--url URL",
+            "--notes PATH", "--port N", "--update", "--url URL",
             "-h, --help",
         ],
         "positionals": [],

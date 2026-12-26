@@ -23,6 +23,8 @@ Quickstart.
 - [Routing the engine's log](setup/recipes/logging.md): the loggers a host application
   gives a handler and a level, what the installed commands write by default, and what
   `KB_LOG_FORMAT` and `KB_LOG_LEVEL` change
+- [Search your notes from Claude Code](setup/personal-quickstart.md): one page for a person
+  with a folder of Markdown notes, from installing the `ego-os` package to a first question
 - [Embedding the engine in your own application](setup/sdk-quickstart.md): install the
   `ego-os` package from a git URL, write a `kb.toml` and a connector, run `kb serve`,
   and attach an agent with `kb mcp --attach`, with no checkout

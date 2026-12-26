@@ -54,7 +54,7 @@ from kb_core import llm_usage
 from kb_core.config import Secret
 from kb_core.defaults import locate
 from kb_core.embedding import (QUERY_INSTRUCTION, QUERY_INSTRUCTION_VERSION,
-                               ConfidenceThresholds)
+                               ConfidenceThresholds, EmbeddingIdentity)
 from kb_core.inference_limits import ProviderLimiter, budget_key
 from kb_core.ingest.inference import (LOCAL_INFERENCE_URL, EmbeddingClient,
                                       HTTPInferenceClient, InferenceClient,
@@ -176,6 +176,15 @@ class EmbedderConfig:
         if not self.query_instruction:
             return q
         return self.query_instruction.format(q=q)
+
+    def identity(self, reported: "str | None") -> "EmbeddingIdentity | None":
+        """What a database records about this embedder, or None while that is not yet
+        known. The configured model when the config names one (an endpoint may echo an
+        alias that changes); otherwise `reported`, the name a client learned from a reply."""
+        model = self.model or reported
+        if not model:
+            return None
+        return EmbeddingIdentity(self.provider, model, EMBED_DIMENSIONS, self.query_instruction)
 
 
 @dataclass(frozen=True)
@@ -768,7 +777,8 @@ def _toml_string(value: str) -> str:
 def render_routing(*, completion: str, embed: str, url: "str | None" = None,
                    api_key_env: "str | None" = None,
                    completion_model: "str | None" = None,
-                   embed_model: "str | None" = None, passes_off: bool = False) -> str:
+                   embed_model: "str | None" = None,
+                   query_instruction: "str | None" = None, passes_off: bool = False) -> str:
     """The text of a complete inference.toml: every task in TASKS, routed one of the few
     ways an install is offered. The one writer of the format, so a file made for an
     install is made by the module that reads it.
@@ -793,6 +803,11 @@ def render_routing(*, completion: str, embed: str, url: "str | None" = None,
     serves both kinds, so there is one `url` and one key. The key is written only as
     `api_key = { env = "<api_key_env>" }`, the name of a variable; with no name the block
     has no key line, for an endpoint that needs none.
+
+    `query_instruction` is the string an `openai-compatible` embedder wraps a search
+    query in, `{q}` standing for the query. It is a property of the embedding model, so
+    whoever names the model gives it; without one the block has no such line and queries
+    are embedded as typed.
 
     `passes_off` adds a comment saying that the completion routes are not used while
     `[enrichment] llm_passes` is false; the routes are written all the same, because a
@@ -854,6 +869,11 @@ def render_routing(*, completion: str, embed: str, url: "str | None" = None,
                          "    # the embedding model")
             lines.append(f"dimensions = {EMBED_DIMENSIONS}"
                          "    # the width of every vector column")
+            if query_instruction:
+                lines += ["# What this model is given for a search query, {q} being the "
+                          "query. Notes",
+                          "# are embedded as they are.",
+                          f"query_instruction = {_toml_string(query_instruction)}"]
         lines.append("")
 
     for name, spec in TASKS.items():

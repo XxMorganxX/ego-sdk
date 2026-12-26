@@ -118,7 +118,8 @@ MIGRATES_OR_REFUSES = {      # applies them under `auto`; under `manual` refuses
 REFUSES_WITHOUT_MIGRATING = {    # never applies one; under `manual` refuses a stale schema
     "kb-embed-backfill", "kb-prune-instances", "kb-reset-entities", "kb-turns-rebuild",
     "kb usage", "kb export"}     # `kb export` refuses one under `auto` too
-REPORTS = {"kb-healthcheck"}     # under `manual` names what is missing as a problem
+REPORTS = {"kb-healthcheck",     # under `manual` names what is missing as a problem
+           "kb doctor"}          # a failed check under either setting
 OPERATOR = {"kb migrate", "kb-tenant", "kb-backup"}    # works whatever the setting says
 NO_DATABASE = {                  # never opens the owner's database
     "kb init", "kb config", "kb-run", "kb-policy", "kb-library", "kb-check-publishable",

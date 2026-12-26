@@ -27,7 +27,7 @@ from kb_core import skills
 from kb_core import telemetry
 from kb_core.doc_kind import DEFAULT_DOC_KIND_SUPPORT
 from kb_core.domain import AGENT_SOURCE, Edge, Entity, Node, NodePatch, NodeRecord, SearchResult
-from kb_core.embedding import ConfidenceThresholds, EmbeddingIdentity
+from kb_core.embedding import ConfidenceThresholds, EmbeddingIdentity, embedding_refusal
 from kb_core.entities import (
     BELONGS_TO, ENTITY_CLASS, ENTITY_INSTANCE, ENTITY_ROOT, ENTITY_SOURCE, ENTITY_TYPE,
     KINDS, MENTIONS, ROLES, STATUS_ACTIVE, STATUS_BLOCKED, STATUS_INACTIVE, UNTYPED_CATEGORY,
@@ -2634,6 +2634,26 @@ class KnowledgeBase:
                                  dimensions=row["dimensions"],
                                  query_instruction=row["query_instruction"])
 
+    @staticmethod
+    def _holds_vectors(conn: "psycopg.Connection") -> bool:
+        return conn.execute(
+            "SELECT EXISTS (SELECT 1 FROM nodes WHERE embedding IS NOT NULL) "
+            "    OR EXISTS (SELECT 1 FROM entities WHERE embedding IS NOT NULL) "
+            "    OR EXISTS (SELECT 1 FROM concepts WHERE embedding IS NOT NULL) "
+            "AS held").fetchone()["held"]
+
+    @staticmethod
+    def embedding_record(conn: "psycopg.Connection") -> "tuple[EmbeddingIdentity | None, bool]":
+        """The embedder the database records, or None, and whether it holds any vector:
+        what `kb_core.embedding.embedding_refusal` compares an embedder with. For a caller
+        that must not open an engine (`kb doctor`): `conn` is its own, on the engine's
+        search path and returning dict rows, and this only reads.
+
+        The vectors are looked for first. A writer commits the record before its first
+        vector, so vectors seen here with no record beside them have none."""
+        held = KnowledgeBase._holds_vectors(conn)
+        return KnowledgeBase._read_embedding_identity(conn), held
+
     def embedding_identity(self) -> "EmbeddingIdentity | None":
         """The embedder this database's vectors were made with, or None while none is
         recorded. Read from the table on every call and never remembered: another process
@@ -2674,8 +2694,6 @@ class KnowledgeBase:
 
         configured = (f"{identity.provider}:{identity.model} "
                       f"({identity.dimensions} dimensions)")
-        unsupported = ("Changing the embedder of a populated database is not supported: "
-                       "restore the previous setting or start a new database.")
         notice = None
         with self._pool.connection() as conn:
             stored = self._read_embedding_identity(conn)
@@ -2686,11 +2704,7 @@ class KnowledgeBase:
                 # install costs the one-row lookup above and nothing more.
                 held = False
                 if record or identity.provider != "local":
-                    held = conn.execute(
-                        "SELECT EXISTS (SELECT 1 FROM nodes WHERE embedding IS NOT NULL) "
-                        "    OR EXISTS (SELECT 1 FROM entities WHERE embedding IS NOT NULL) "
-                        "    OR EXISTS (SELECT 1 FROM concepts WHERE embedding IS NOT NULL) "
-                        "AS held").fetchone()["held"]
+                    held = self._holds_vectors(conn)
                 if held and identity.provider != "local":
                     # Each statement reads its own snapshot, so a writer may have committed
                     # the record and its first vector since the read above. Read it again:
@@ -2698,9 +2712,7 @@ class KnowledgeBase:
                     # before embedders were recorded. A row found now is compared below.
                     stored = self._read_embedding_identity(conn)
                     if stored is None:
-                        refusal = ("this database's vectors were made by the local "
-                                   "embedder, before embedders were recorded, and the "
-                                   f"configured embedder is {configured}. {unsupported}")
+                        refusal = embedding_refusal(identity, None, held=True)
                 elif not record:
                     return
                 else:
@@ -2730,14 +2742,7 @@ class KnowledgeBase:
                 # The row this call wrote or waited for is gone again. Only something
                 # outside the engine deletes it; settle nothing and let the next call look.
                 return
-            if stored != identity:
-                made_by = f"{stored.provider}:{stored.model} ({stored.dimensions} dimensions)"
-                # Both halves print provider, model and width. When those agree the two
-                # would read the same, so the one field left that can differ is named.
-                instruction = (", with a different query instruction"
-                               if made_by == configured else "")
-                refusal = (f"this database's vectors were made by {made_by} and the "
-                           f"configured embedder is {configured}{instruction}. {unsupported}")
+            refusal = embedding_refusal(identity, stored, held=True)
         with self._embedding_lock:
             first = identity not in self._embedding_verdicts
             self._embedding_verdicts.setdefault(identity, refusal)

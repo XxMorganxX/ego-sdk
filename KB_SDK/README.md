@@ -15,6 +15,8 @@ agent attached, follow the
 database (with one command that starts it), `kb.toml`, a connector, `kb config check`, a
 first search, `kb serve`, pushing records, `kb mcp --attach`, and what the engine does
 with no model, with an embedder and with an LLM. It starts from an empty directory.
+To search your own folder of Markdown notes from Claude Code, follow the shorter
+[personal quickstart](../docs/setup/personal-quickstart.md) instead.
 
 ## Installing
 
@@ -197,8 +199,9 @@ the service scripts `kb-run` starts (outside a checkout `kb-run` says so and nam
 
 ```text
 kb --version
-kb init [--config PATH] [--force] [--database-url-env NAME] [--llm {openai-compatible,anthropic,claude-code,none}] [--embed {openai-compatible,none}]
+kb init [--config PATH] [--force | --update] [--database-url-env NAME] [--llm {openai-compatible,anthropic,claude-code,none}] [--embed {openai-compatible,ollama,none}]
 kb init [--url URL] [--key-env NAME] [--llm-model MODEL] [--embed-model MODEL] [--embed-dimensions N]
+kb init [--notes PATH] [--port N]
 kb config check [PATH] [--config PATH]
 kb config show  [PATH] [--config PATH] [--json] [--prompts] [--prompt NAME]
 kb sync SOURCE [--config PATH] [--no-prune] [--dry-run]
@@ -209,13 +212,14 @@ kb import FILE [--config PATH]
 kb mcp [--config PATH]
 kb mcp --attach [--url URL] [--wait SECONDS] [--config PATH]
 kb serve [--config PATH] [--only A,B] [--except A,B]
+kb doctor [--config PATH]
 ```
 
 - **`kb init`** writes the config a new install starts from: a `kb.toml` in the working
   directory (or at `--config PATH`) and, when a model is chosen, an `inference.toml`
-  beside it. Its two lines above are one command; the second holds the options of an
-  OpenAI-compatible endpoint. `--llm` says what runs the LLM passes and `--embed` what
-  embeds, and each is `none` when nothing is chosen, so `kb init` alone writes an
+  beside it. Its three lines above are one command; the second holds the options of an
+  OpenAI-compatible endpoint, and the third sets up a folder of Markdown notes. `--llm`
+  says what runs the LLM passes and `--embed` what embeds, and each is `none` when nothing is chosen, so `kb init` alone writes an
   install that uses no model. The choices are listed in the order above: an
   OpenAI-compatible endpoint first, because one address (`--url`) and one key
   (`--key-env`) give both the passes (`--llm-model`) and search by meaning
@@ -224,6 +228,16 @@ kb serve [--config PATH] [--only A,B] [--except A,B]
   Code login, which needs the `claude` command on the machine and does not embed; then
   `none`. A routing file names one OpenAI-compatible endpoint, so `--llm` and `--embed`
   share it when both choose it.
+  `--embed ollama` is that endpoint filled in for an Ollama on this machine, and needs no
+  other option: `http://127.0.0.1:11434/v1`, the model `qwen3-embedding:0.6b` and no key.
+  `--url`, which must end in `/v1`, and `--embed-model` replace the first two; `--key-env`
+  is refused. A `qwen3-embedding` model is written with the `query_instruction` made for
+  that family; with another model one line says that search queries are embedded as typed.
+  With `--llm openai-compatible` the LLM passes run on Ollama too, and a `--url` other than
+  the address above is refused, because it would be a second endpoint (once both run on
+  Ollama, `--update --url` moves them together). An Ollama that is
+  not running, or does not have the model, does not stop the files being written: a note
+  gives the fix (`ollama serve`, `ollama pull qwen3-embedding:0.6b`).
   `--llm claude-code` runs the LLM passes through the `claude` command you installed
   and signed in. Your Claude Code login is for your own KB (your data, on a machine or
   container you run, for your own agents); a product or service that serves other people
@@ -235,26 +249,62 @@ kb serve [--config PATH] [--only A,B] [--except A,B]
   login`; or `claude setup-token` on a machine with a browser, then
   `CLAUDE_CODE_OAUTH_TOKEN` in the environment of the user that runs `kb serve`), and
   the exit status is 0. Once signed in, set `llm_passes = true` in the `kb.toml`, or
-  run the command again with `--force`, which writes both files anew and so drops the
-  tables added to the first. No token is asked for, and none is written or printed.
+  run `kb init --update --llm claude-code`, which does it and keeps the rest of the file.
+  No token is asked for, and none is written or printed.
   The `kb.toml` holds `[database]` (the variable `--database-url-env` names, or
   `KB_DATABASE_URL`; `schema = "kb"`; `mode = "managed"`), `[embedding] enabled`,
   `[enrichment] llm_passes` and, with a routing file, `[files] inference`. Sources and
-  an `[mcp]` table are yours to add. A key, a token and the database URL are only ever
-  named, by the variable that holds each: none is asked for, written or printed, an
-  option that takes a name takes nothing else, and the variables need not be set yet
-  (the command lists the ones that are not). At a terminal it asks for what no option
-  gave; without one it asks nothing, and a missing answer it needs is a usage error
-  that names the option. Both files are validated before either is put in place, and
-  the database is not connected to. Every vector column is 1024 wide:
-  `--embed-dimensions N` with another number is refused, and when the endpoint's key
-  variable is set (or it needs none) one text is embedded to verify the model, so an
-  endpoint that rejects the request or returns another width is refused too. If no
-  vector came back, the files are written and one line says the width was not
-  verified; `kb serve` verifies it at start in any case. Exit 0 when the files were
-  written; exit 1, with one `kb init: ...` line on stderr and nothing written, for a
-  file that already exists without `--force`, a width other than 1024 and an endpoint
-  that rejects the embed; exit 2 for a usage error.
+  an `[mcp]` table are yours to add, unless `--notes` is given.
+  `--notes PATH` adds a source named `notes` over that folder, pulled on every tick by
+  `kb_connectors.obsidian:ObsidianAdapter`, and an `[mcp]` table for a listener on
+  `127.0.0.1`, on port 3000 or `--port N` (which needs `--notes`). The folder is only
+  read: the source is written with `stamp = false`, and `true` would write an id into
+  each note, so that a moved note keeps its identity. A file or folder whose name holds no
+  ASCII letter or digit is skipped, and so is the second of two whose names differ only in
+  punctuation: `kb sync notes` lists each. While the folder holds a file or folder of the
+  first kind, or one that cannot be read, nothing is removed from the database: a note that
+  was deleted or moved, or that came from the folder before `--update`, stays until that file
+  has another name or can be read. PATH is written as an absolute path, and one that cannot be
+  listed is refused. The source has `enrich = true` when an embedder or an LLM was
+  chosen, and with an LLM one line says how many notes the folder holds and what each can
+  cost: up to five completion calls, plus the follow-on calls. The output ends with the
+  `claude mcp add` command that connects Claude Code to the listener; it is printed and never
+  run. The folder is never asked for.
+  `--force` replaces the files that are there. `--update` changes them instead: of the
+  `kb.toml` only the keys the other options change, so that every table, comment and
+  setting a person added stays as it was written, and an option left out keeps its value. The
+  name of a key is kept only while the endpoint's scheme, host and port stay the same: a new
+  address gets no key until `--key-env` names one, and a line says so. After `--llm none
+  --embed none` nothing of the `inference.toml` that is left counts until `--llm` or `--embed`
+  names it again. Nothing is asked, and `schema` and `mode` are never changed.
+  `inference.toml` is written only when what it routes changes, and only over a file `kb init`
+  wrote: one edited by hand is refused, and so is a `kb.toml` laid out in a way the command
+  cannot edit (an inline or dotted table), with the line to set by hand. With `--notes` it
+  points the source named `notes` at the folder and sets its `enrich`, leaves that source's
+  other settings (`stamp` and `enabled` too, with a line when either is in the way), and adds
+  the source and the `[mcp]` table when there is none; no other source is changed, and one line
+  names those with `enrich = false` when a model is switched on. A file that somebody else
+  changed while the command ran is not overwritten: it stops and writes nothing. A changed
+  embedder is written with a warning: a database that holds vectors of another embedder
+  refuses it and needs to be replaced by a new one. A key, a token and the database URL are
+  only ever named, by the variable that holds each: none is asked for, written or printed, an
+  option that takes a name takes nothing else, and the variables need not be set yet (the
+  command lists the ones that are not). At a terminal it asks for what no option gave, but
+  never for the database variable's name when `--notes` or `--embed ollama` is given: it is
+  then `KB_DATABASE_URL` unless `--database-url-env` says otherwise. Without one it asks
+  nothing, and a missing answer it needs is a usage error that names the option. Both files
+  are validated before either is put in place, and the database is not connected to. Every
+  vector column is 1024 wide: `--embed-dimensions N` with another number is refused, and when
+  the endpoint's key variable is set (or it needs none) one text is embedded to verify the
+  model, so an endpoint that rejects the request or returns another width is refused too (a
+  model that Ollama does not have is the note above). If no vector came back, the files are
+  written and one line says the width was not verified; `kb serve` verifies it at start in any
+  case. Exit 0 when the files were written; exit 1, with one `kb init: ...` line on stderr and
+  nothing written, for a file that already exists without `--force` or `--update`, an
+  `--update` that finds no `kb.toml` or cannot edit the files as above, a `--notes` that is
+  not a directory or cannot be listed, a file that cannot be replaced, a width other than
+  1024, an endpoint that rejects the embed and a second endpoint beside Ollama; exit 2 for a
+  usage error.
 - **`kb config check`** validates the config and every enabled source, constructing and
   connecting to nothing. It prints `ok: <path>` and exits 0, or names the first setting
   that is wrong and exits 1. A file that passes is a file the engine opens.
@@ -333,6 +383,20 @@ kb serve [--config PATH] [--only A,B] [--except A,B]
   [Attaching an agent](#attaching-an-agent) below.
 - **`kb serve`** checks the config, migrates the database and runs the engine's services
   in the foreground until it is stopped. See [`kb serve`](#kb-serve) below.
+- **`kb doctor`** says which part of an install works. It checks, in this order, the
+  config, the database, its extensions, its migrations, the notes folder of each enabled
+  Obsidian source, the embedder (that it answers with a vector of the stored width, and
+  that the vectors in the database are its own) and the MCP listener, and prints one line
+  for each: `passed`, `failed` with the fix, or `skipped` with the reason. A check that
+  needs one that failed is skipped, so one fault is one `failed` line, and
+  `kb doctor | grep ^failed` prints what to mend. It only reads: the database connection
+  is read-only, nothing is created, migrated or started, and an empty database, which is
+  not a fault, is still empty afterwards. Every wait has a limit, whoever goes quiet. When
+  nothing listens because `kb serve` would refuse to start, the last line gives its reason.
+  The embedder is sent one short fixed text, never a note. Exit 0 when no check failed, 1 when
+  one did, 2 for a usage error. A config that cannot be read, one that is not there and a
+  database URL variable that is not set are failed checks. No line shows the database URL, a
+  password or a key.
 
 `--config` belongs to each subcommand: `kb sync tickets --config kb.toml`, not
 `kb --config kb.toml sync tickets`. For `kb init` it names the file to write; for every
@@ -349,7 +413,8 @@ variable the file names.
 
 When the variable is not set, each command stops and names it: `kb sync`, `kb migrate`,
 `kb usage`, `kb export`, `kb import` and `kb mcp` with a usage error, `kb serve` with a refusal (exit 1). None goes on to an address built
-from other variables.
+from other variables. `kb doctor` looks at the same database, and reports the variable as
+its failed `database` check.
 
 The engine's own commands (`kb-mcp`, `kb-mcp-ingestd`, `kb-consolidate`,
 `kb-embed-backfill` and the rest), started by a process manager with `KB_CONFIG` naming
@@ -1293,6 +1358,9 @@ Everything below is present and works, and may change in a 0.x release.
   and `sanitize_slug` for a connector, `signed_headers` for a pushed request.
 - **The parameters and the result shapes of the MCP tools.** Only the tool names above
   are public.
+- **What `kb doctor` prints after the first word of a line.** Public are the words
+  `passed`, `failed` and `skipped` that start each line, and its exit statuses. Which
+  checks there are, their names, their order and what each says are not.
 - **What `kb usage` prints and what it reads.** The subcommand, its options and its exit
   statuses are public, as the synopsis says. Its lines, the keys of its `--json` object
   and the `llm_usage` table it reads are not, and neither are the two keys of the

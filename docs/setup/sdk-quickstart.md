@@ -198,7 +198,7 @@ the commands of steps 5 and 7. `--llm none` and `--embed none` are also what it 
 when the two options are left out; they are written here because they are this guide's
 first level, an install that uses no model. [Three levels](#three-levels) has the
 options that turn one on. A `kb.toml` that is already there is never replaced unless you
-add `--force`.
+add `--force`; `--update` changes it instead, key by key, and keeps everything you added.
 
 The `[database]`, `[embedding]` and `[enrichment]` tables below are what `kb init` wrote;
 the `[[source]]` and `[mcp]` tables you add by hand, so that the file reads:
@@ -670,8 +670,8 @@ kb init --database-url-env ORCHARD_KB_DATABASE_URL --embed openai-compatible \
 ```
 
 Run it in place of the command of step 3. In a directory that already holds this guide's
-`kb.toml`, add `--force` and then put your `[[source]]` and `[mcp]` tables back: the
-command writes the file anew. What it writes:
+`kb.toml`, add `--update`: the command then changes only the keys that differ and keeps your
+`[[source]]` and `[mcp]` tables. What it writes:
 
 1. `[embedding] enabled = true` in `kb.toml`, so the install has an embedder. The LLM
    passes stay off:
@@ -686,7 +686,8 @@ command writes the file anew. What it writes:
    the variable `--key-env` names when a service starts, and is written nowhere. Leave
    `--key-env` out for an endpoint that needs no key.
 
-Then set `enrich = true` on the sources, so that their records are embedded.
+Then set `enrich = true` on the sources, so that their records are embedded: `--update`
+names the ones that say `false` and does not change them.
 
 **Every vector column is 1024 wide**, so the model must return vectors of 1024 values;
 many models take a `dimensions` setting, and the engine sends 1024 in it. The width is
@@ -729,8 +730,8 @@ Every pass is routed by `inference.toml`, the file `[files] inference` names. Th
 three ways to power the passes, and `kb init` writes the config for each: the switch
 above, the routing file with a `[task.<name>]` block for every task, and `[files]
 inference` to name it. Run the command in place of the one of step 3; in a directory
-that already holds this guide's `kb.toml`, add `--force` and then put your `[[source]]`
-and `[mcp]` tables back.
+that already holds this guide's `kb.toml`, add `--update`, which keeps your `[[source]]`
+and `[mcp]` tables.
 
 - **One endpoint and one key.** Any endpoint that speaks the OpenAI protocol
   (`/chat/completions`, and `/embeddings` if it is to embed as well) serves every pass
@@ -799,8 +800,8 @@ Run this where `kb serve` will run, as the user that will run it:
 kb init --database-url-env ORCHARD_KB_DATABASE_URL --llm claude-code --embed none
 ```
 
-If the `kb.toml` of step 3 is already there, add `--force` and then put your
-`[[source]]` and `[mcp]` tables back. The command asks the `claude` command-line tool
+If the `kb.toml` of step 3 is already there, add `--update`, which keeps your
+`[[source]]` and `[mcp]` tables. The command asks the `claude` command-line tool
 whether it is signed in (`claude auth status`) and writes two files either way:
 
 - **Signed in.** `inference.toml` routes the ten completion tasks to `claude-cli`, with
@@ -810,9 +811,9 @@ whether it is signed in (`claude auth status`) and writes two files either way:
 - **Not found, or signed out.** The same routing is written with `llm_passes = false`,
   so nothing is switched on that would fail, and the two ways to sign in are printed:
   `claude auth login`, or the token recipe below. The exit status is still 0. Sign in,
-  then set `llm_passes = true` under `[enrichment]` in `kb.toml`. Running the command
-  again with `--force` does the same, and writes both files anew: the `[[source]]` and
-  `[mcp]` tables you added go with the old file.
+  then set `llm_passes = true` under `[enrichment]` in `kb.toml`, or run `kb init
+  --update --llm claude-code`, which asks `claude` again, sets that key and changes
+  nothing else.
 
 `kb init` never asks for a token, and nothing it writes or prints holds one.
 

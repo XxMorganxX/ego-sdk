@@ -295,6 +295,7 @@ def link_problems(root: Path) -> list[str]:
 # both trees this runs in hold more than 250.
 FLOOR = 200
 QUICKSTART = "docs/setup/sdk-quickstart.md"
+PERSONAL = "docs/setup/personal-quickstart.md"
 
 
 def _this_tree() -> Report:
@@ -314,7 +315,7 @@ def test_the_check_reads_the_guides_and_their_links():
     """An empty list from a check that read nothing would prove nothing."""
     report = _this_tree()
     assert report.links > FLOOR, report.links
-    for guide in (QUICKSTART, "docs/operations.md", "docs/README.md", "README.md",
+    for guide in (QUICKSTART, PERSONAL, "docs/operations.md", "docs/README.md", "README.md",
                   "KB_SDK/README.md", "KB_MCP/README.md"):
         assert guide in report.files, guide
     text = (ROOT / QUICKSTART).read_text(encoding="utf-8")
@@ -324,6 +325,22 @@ def test_the_check_reads_the_guides_and_their_links():
     steps = [t for t in written if re.fullmatch(r"#\d-[a-z-]+", t)]
     assert len(steps) >= 8, steps
     assert {t[1:] for t in steps} <= anchors(text)
+
+
+def test_the_personal_quickstart_leads_to_the_longer_guides_and_is_led_to():
+    """The page is short because the rest is one link away, and it is found from the places
+    a reader starts: near the top of the setup guide, the index and the package README."""
+    _this_tree()
+    onward = {t.split("#")[0] for t in _targets((ROOT / PERSONAL).read_text(encoding="utf-8"))}
+    assert {"sdk-quickstart.md", "../../KB_SDK/README.md", "../operations.md",
+            "recipes/remote-embedder.md", "recipes/portable-export.md"} <= onward
+    for page, target in (("docs/setup/README.md", "personal-quickstart.md"),
+                         ("docs/README.md", "setup/personal-quickstart.md"),
+                         ("KB_SDK/README.md", "../docs/setup/personal-quickstart.md")):
+        text = (ROOT / page).read_text(encoding="utf-8")
+        assert target in _targets(text), page
+    assert PERSONAL.rpartition("/")[2] in _targets("\n".join(
+        (ROOT / "docs/setup/README.md").read_text(encoding="utf-8").splitlines()[:25]))
 
 
 def test_a_published_tree_is_read_without_what_stays_private():

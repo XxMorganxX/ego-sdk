@@ -1,5 +1,6 @@
 import pytest
 
+from kb_connectors.obsidian import iter_markdown
 from kb_connectors.obsidian.adapter import ObsidianAdapter
 
 
@@ -131,3 +132,15 @@ def test_fetch_never_follows_a_symlinked_note(tmp_path):
     (vault / "linked.md").symlink_to(target)
     assert sorted(r.slug for r in ObsidianAdapter(vault, stamp=True).fetch()) == ["real"]
     assert target.read_text(encoding="utf-8") == "outside the vault"
+
+
+def test_iter_markdown_is_the_rule_fetch_walks_by(tmp_path):
+    """The files a caller counts are the files `fetch` reads: no hidden file or folder, no
+    link, nothing but `.md`."""
+    vault = tmp_path / "vault"
+    for rel in ("a.md", "Deep/er/b.md", "c.txt", ".hidden.md", ".obsidian/d.md"):
+        _write(vault, rel, "text")
+    (vault / "link.md").symlink_to(_write(tmp_path, "outside.md", "text"))
+    walked = {p.as_uri() for p in iter_markdown(vault)}
+    assert walked == {(vault / "a.md").as_uri(), (vault / "Deep/er/b.md").as_uri()}
+    assert walked == {r.uri for r in ObsidianAdapter(vault).fetch()}

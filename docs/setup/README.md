@@ -11,9 +11,10 @@ Human reading this? Point your agent at it, or in Claude Code run `/setup-kb`.
 The hand-driven version of the same setup is the Quickstart of the
 [README](../../README.md). To try ego-OS on invented demo notes first, see "Try it in
 5 minutes" in the same README.
-This guide sets up a checkout with a dashboard; for the engine as an installed package
-inside another program, see
-[Embedding the engine in your own application](sdk-quickstart.md).
+This guide sets up a checkout with a dashboard. Two shorter guides install the engine as a
+package instead: [Search your notes from Claude Code](personal-quickstart.md), for one person
+with a folder of Markdown notes, and
+[Embedding the engine in your own application](sdk-quickstart.md), for a developer.
 
 **What you will have at the end:** Postgres and the service fleet running on
 this machine, a folder of the user's Markdown notes ingesting continuously, an

@@ -470,6 +470,35 @@ includes a value that is not the name of a variable given to `--database-url-env
 terminal, a missing answer the files need (`--url`, `--llm-model`, `--embed-model`). No
 existing subcommand, option or exit status changed. "Other changes" has the entry.
 
+`kb init` takes two more options: `kb init [--notes PATH] [--port N]`. `--notes` adds a
+source over a folder of Markdown notes and an `[mcp]` table to the `kb.toml`, and
+`--port`, 1 to 65535 and 3000 when it is not given, is that table's port. Their exit
+statuses, written here by hand: 1, with one line and nothing written, for a `--notes`
+that is not a directory or cannot be listed; 2 for `--port` without `--notes`, a `--port` out of range and an
+empty `--notes`. Without `--notes` the command writes and prints what it did. "Other
+changes" has the entry.
+
+`kb init --embed` takes a third choice, `ollama`: the choices are now
+`{openai-compatible,ollama,none}`, and `none` is still what an unanswered one means. Its
+exit statuses, written here by hand: 0 also when Ollama does not answer or answers 404 for
+the model, with one note on stderr; 1, with one line and nothing written, for any other
+rejection, a vector that is not 1024 wide, and a `--url` other than Ollama's own address
+together with `--llm openai-compatible` (but not one that moves an Ollama both already use);
+2 for `--key-env` and for a `--url` that does not
+end in `/v1`. No other choice, option or exit status changed. "Other changes" has the entry.
+
+`kb init` takes one more option: `kb init [--force | --update]`. `--update` changes the
+`kb.toml` and the `inference.toml` that are there instead of replacing them. Its exit
+statuses, written here by hand: 0 when it wrote the files or found nothing to change; 1,
+with one line and nothing written, when there is no `kb.toml`, when the file does not load
+or is laid out in a way the command cannot edit, when the routing changes and the
+`inference.toml` was edited by hand, when either file was changed by somebody else while the
+command ran, and for the refusals of a first run; 2 when it is given
+with `--force`, and for a value that is newly needed and that no option gives. Without the
+option the command does what it did, but for the last line a signed-out `kb init --llm
+claude-code` prints, which names `--update` where it named `--force`. "Other changes" has
+the entry.
+
 `JsonFormatter` is a new name `ego_os` exports: a `logging.Formatter`, called with no
 argument, that writes a record as one JSON object on one line with the keys `time`,
 `level`, `logger` and `message`, and `exc` for a record that carries an exception. A host
@@ -600,7 +629,95 @@ and link ends first, the bound on the length of a line, and the header's `engine
 `schema`. No existing name, field, default, subcommand, option, exit status or MCP tool
 name changed. "Other changes" has the entry.
 
+The kb command has a new subcommand, `kb doctor`, an addition. `kb doctor [--config PATH]`
+checks an install and prints one line per check on stdout, which starts with one of the
+three words `passed`, `failed` and `skipped`. Exit status 0 when no check failed, 1 when
+one did, 2 for a usage error. Public: those words, that they start the line, and the exit
+statuses. Not public: the names, number and order of the checks and the rest of each line.
+No existing name, field, default, subcommand, option, exit status or MCP tool name
+changed. "Other changes" has the entry.
+
 ### Other changes
+
+`kb doctor` says which part of an install works and what to do about one that does not:
+the config, the database, its extensions, its migrations, the notes folder of each enabled
+Obsidian source, the embedder and the MCP listener. One fault is one `failed` line with
+its fix; a check that needs a failed one, or that the config leaves off, is `skipped` with
+the reason. It also reports an embedder that is not the one that made the database's
+vectors, which until now was seen only when something embedded or searched. When nothing
+listens and `kb serve` would refuse to start, it gives that reason. Every wait has a limit of
+the command's own, for a database that goes quiet after the login too. It only reads:
+it creates no schema, extension or table, applies no migration and starts nothing, so an
+empty database is still empty afterwards.
+
+`kb init --update` changes an install's config and keeps what a person wrote in it. It
+edits the `kb.toml` key by key: only the keys the given options change are touched
+(`[database] url`, `[embedding] enabled`, `[enrichment] llm_passes`, `[files] inference`,
+the port of `[mcp]`, and the folder and `enrich` of the source named `notes`), and every
+other byte stays, comments, order and line endings included. An option left out keeps the
+value the files have, a switch set by hand too, and nothing is asked. One value is not kept:
+the name of a key, when `--url` names another scheme, host or port. The new address is sent no
+key until `--key-env` names one, and a line says so. Each edit is checked
+by parsing the file before and after; a layout it cannot edit is refused with the line to
+set by hand. `inference.toml` is written only when what it routes changes, and only over a
+file `kb init` wrote. Both files are changed or neither is: when the second cannot be put in
+place, the first is put back, for a first run and `--force` too. A changed embedder is written with a warning, because a database that
+holds vectors of another embedder refuses it. When a model is switched on, one line names
+the sources that have `enrich = false`. A signed-out `kb init --llm claude-code` now says
+that `kb init --update --llm claude-code` turns the passes on once you are signed in;
+before, it named `--force`, which dropped the tables you had added.
+
+A new one-page guide, `docs/setup/personal-quickstart.md`, takes a person with a folder of
+Markdown notes from installing the package to a question asked in Claude Code, with
+`kb init --notes`, `kb serve` and `kb doctor`.
+
+`kb init --embed ollama` sets up search by meaning from an Ollama on the same machine,
+with no other option. It writes the OpenAI-compatible endpoint a developer could already
+write by hand: `http://127.0.0.1:11434/v1`, the model `qwen3-embedding:0.6b`, 1024 wide,
+with no key. `--url` and `--embed-model` replace the address and the model. For a model of
+the `qwen3-embedding` family the `inference.toml` also holds the query instruction the
+engine uses for that family, through a new `query_instruction` parameter of
+`kb_core.inference_routing.render_routing`; for another model one line says that search
+queries are embedded as typed. No confidence thresholds are written, so search reports its
+confidence as `uncalibrated`. An Ollama that is not running, or that does not have the
+model, does not stop the files being written: a note gives the command that fixes it. `kb
+serve` is unchanged, and refuses to start while the model is missing.
+`kb_core.inference_probe.EmbedProbe` has five new fields, for a caller that reports why no
+vector came back: `target`, the address asked; `failure`, one line for every way of getting no
+usable vector; `answered`, whether anything took the connection; `status`, the HTTP status of
+any error answer, a rejection or not, else None; and `model`. `embed_probe` takes the `local`
+provider too, and its time limit now holds for the whole request, not for each read: `kb
+serve` no longer waits at start for an endpoint that sends its answer a byte at a time.
+
+A database URL whose password holds a bare `@` or `/` is refused by `kb serve` and `kb
+migrate` with a line that names the escapes (`%40`, `%2F`). The driver reads the rest of such
+a password as part of the host or of the database name, so it could never connect, and its
+error showed that part. A bare `@` in the database's own name cannot be told from one in a
+password and is refused too, although such a URL used to connect: write it `%40`.
+
+`kb init --notes PATH` sets up a folder of Markdown notes without an edit to a file. It
+adds a source named `notes` to the `kb.toml`, read by the connector the plain install
+holds, and an `[mcp]` table for a listener on `127.0.0.1`, on port 3000 or `--port N`, and
+its output ends with the `claude mcp add` command that connects Claude Code to that
+listener; the command is printed, never run. The folder is never written to: the source has
+`stamp = false`, which is not the connector's own default. It is enriched when an embedder
+or an LLM is chosen, and with an LLM one line says how many notes the folder holds and that
+each can cost up to five completion calls, plus follow-on calls. The folder is never asked
+for, and at a terminal neither is the name of the database variable, so the command and the
+ones after it can be pasted together. The notes are counted by
+`kb_connectors.obsidian.iter_markdown`, a new function that is the rule `ObsidianAdapter`
+itself walks a folder by; what the connector reads is unchanged. With `--notes` or `--embed
+ollama`, a `kb.toml` that already exists is refused with a line that names `--update` beside
+`--force`.
+
+CI runs once per commit: a push starts a run on `main` only, and any other branch is
+tested by its pull request (before, a branch with an open pull request ran every job
+twice). On a pull request the `python` job waits until the request is marked ready for
+review, and the three passes of `python-compat` no longer run for pull requests: they run
+on every push to `main` and when the workflow is started by hand
+(`gh workflow run CI --ref <branch>`). A skipped job is not a pass: before merging a
+change to dependencies or to the Python range, run `scripts/ci/python-compat.sh` locally
+or start the workflow by hand. `docs/operations.md` says which job runs when.
 
 The text of one `kb serve` usage error changed: an unknown service name is now answered
 with `the services are ingest, reanalyze, resolve, consolidate, mcp, http` (six names, where

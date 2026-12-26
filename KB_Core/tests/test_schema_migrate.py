@@ -26,7 +26,7 @@ from pathlib import Path
 import psycopg
 import pytest
 from psycopg import sql
-from psycopg.conninfo import make_conninfo
+from psycopg.conninfo import conninfo_to_dict, make_conninfo
 from psycopg.rows import dict_row
 
 from kb_core import engine as E
@@ -35,11 +35,13 @@ from kb_core.db import (
     MIGRATIONS_DIR,
     MigrationsPending,
     SchemaRefusal,
+    administrator_extensions,
     applied_versions,
     check_schema,
     connect,
     ensure_extensions,
     extension_schemas,
+    install_refusal,
     migrate,
     migrate_pool,
     migrations_table,
@@ -230,6 +232,51 @@ def test_a_role_that_cannot_create_its_schema_is_told_the_sql():
                 migrate(conn, schema="kb", mode="integrated")
         assert e.value.kind == "schema-missing"
         assert e.value.fix == f'CREATE SCHEMA "kb" AUTHORIZATION "{db.engine_role}";'
+
+
+def test_what_a_role_lacks_to_install_the_engine_is_read_without_trying():
+    """`install_refusal` answers what `migrate` would run into, on a connection that may
+    only read, and leaves the database as it was."""
+    def refusal(url: str):
+        with psycopg.connect(url) as conn:
+            conn.read_only = True
+            return install_refusal(conn, "kb")
+
+    with shared_database("askmissing", engine_schema=False) as db:
+        found = refusal(db.engine)
+        assert found.kind == "schema-missing"
+        assert found.fix == f'CREATE SCHEMA "kb" AUTHORIZATION "{db.engine_role}";'
+        assert refusal(db.admin) is None                     # this role may create it
+        with psycopg.connect(db.admin, autocommit=True) as c:
+            assert c.execute("SELECT 1 FROM pg_namespace WHERE nspname = 'kb'"
+                             ).fetchone() is None
+            c.execute("CREATE SCHEMA kb")                    # there, and not this role's
+        found = refusal(db.engine)
+        assert found.kind == "schema-usage"
+        assert found.fix == f'GRANT USAGE, CREATE ON SCHEMA "kb" TO "{db.engine_role}";'
+    with shared_database("askowned") as db:
+        assert refusal(db.engine) is None
+
+
+def test_the_extensions_a_role_may_not_create_are_read_without_trying():
+    """`vector` is for superusers on a stock server; the two others are trusted, so CREATE
+    on the database is enough for them."""
+    def statements(url: str) -> str:
+        with psycopg.connect(url) as conn:
+            conn.read_only = True
+            return administrator_extensions(conn, "kb")
+
+    with shared_database("extrights", extensions=()) as db:
+        database = conninfo_to_dict(db.admin)["dbname"]
+        assert statements(db.admin) == ""                    # a superuser
+        assert statements(db.engine).count("CREATE EXTENSION") == 3
+        with psycopg.connect(db.admin, autocommit=True) as c:
+            c.execute(sql.SQL("GRANT CREATE ON DATABASE {} TO {}").format(
+                sql.Identifier(database), sql.Identifier(db.engine_role)))
+        assert statements(db.engine) == "CREATE EXTENSION IF NOT EXISTS vector SCHEMA public;"
+        with psycopg.connect(db.admin, autocommit=True) as c:
+            c.execute("CREATE EXTENSION vector")
+        assert statements(db.engine) == ""                   # there already
 
 
 def test_a_managed_role_that_may_not_create_vector_is_told_the_sql_before_any_migration():

@@ -105,23 +105,35 @@ def test_the_declared_python_versions_are_the_ones_ci_runs():
         assert f"tested on Python {floor} to {top}" in text, guide
 
 
-def test_the_range_passes_run_for_a_pull_request_and_on_main_and_the_guide_says_so():
-    """python-compat is the one job with a condition: its three passes take most of an
-    hour, so a push runs them on main only and a branch gets them from its pull request.
-    A branch that is pushed with no pull request therefore shows that check as skipped,
-    and its result for 3.11, 3.12 and 3.14 does not exist yet. The operator guide says
-    so, because a skipped check is easy to read as a passed one."""
+def test_ci_spends_its_minutes_once_per_commit_and_the_guide_says_so():
+    """What starts a run, and which jobs a pull request pays for.
+
+    A commit is tested once: a push starts a run on main only, and any other branch is
+    tested by its pull request. Two jobs have a condition. `python` (about twenty
+    minutes) waits until a pull request is no longer a draft; a draft cannot be merged,
+    so nothing merges without it. `python-compat` (most of an hour) runs for no pull
+    request: it runs on main, where kb-publish reads it before a release, and when the
+    workflow is started by hand. The operator guide says so, because a skipped check
+    is easy to read as a passed one."""
     ci = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
-    jobs = ci.split("\njobs:\n", 1)[1]
+    head, jobs = ci.split("\njobs:\n", 1)
+    assert ("\non:\n  push:\n    branches: [main]\n  pull_request:\n"
+            "    types: [opened, synchronize, reopened, ready_for_review]\n"
+            "  workflow_dispatch:\n") in head
+    assert "schedule" not in head     # a scheduled run's checks would make kb-publish refuse
     conditions = re.findall(r"^    if: (.+)$", jobs, re.MULTILINE)
-    assert conditions == ["github.event_name == 'pull_request' || github.ref == 'refs/heads/main'"]
-    assert conditions[0] in _job(ci, "python-compat")
-    assert re.search(r"^on:\n  push:\n  pull_request:\n", ci, re.MULTILINE)
+    assert conditions == [
+        "github.event_name != 'pull_request' || !github.event.pull_request.draft",
+        "github.event_name != 'pull_request'"]
+    assert conditions[0] in _job(ci, "python")
+    assert conditions[1] in _job(ci, "python-compat")
 
     guide = " ".join((ROOT / "docs" / "operations.md").read_text(encoding="utf-8").split())
-    assert ("Every job runs on each push and each pull request except `python-compat`" in guide
-            and "it runs for a pull request and on `main`, and a push to any other branch "
-                "reports it as skipped" in guide)
+    assert ("A commit is tested once" in guide
+            and "`python` waits until the pull request is marked ready for review" in guide
+            and "`python-compat`, whose three passes take most of an hour, runs for no pull "
+                "request" in guide
+            and "gh workflow run CI --ref" in guide)
 
 
 def test_the_engine_bounds_the_majors_no_pass_has_run():

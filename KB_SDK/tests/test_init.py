@@ -6,17 +6,22 @@ questions, an `ask` that answers from a script; one runs the installed command l
 process with no terminal. The endpoints are loopback fakes of this suite, the keys are
 plainly fake, and no test connects to a database: the command never does.
 """
+import hashlib
+import os
 import subprocess
 import sys
 import tomllib
 from pathlib import Path
 
+import psycopg
 import pytest
 
 from ego_os import init
 from ego_os.cli import _parser, main
 from ego_os.serve import SERVICES, ServeRefusal, claude_cli_warnings, start_up_checks
 from kb_core.config import load_config
+from kb_core.embedding import QUERY_INSTRUCTION
+from kb_core.ingest.llm import load_passes, passes_for_phase
 from kb_core.inference_routing import (
     EMBED,
     TASKS,
@@ -38,6 +43,8 @@ from tests.test_public_surface import KB_COMMAND
 
 _KEY = "fake-endpoint-key-for-tests-0000"
 _DSN = "postgresql://kb:fake-password-for-tests@127.0.0.1:1/nowhere"
+# The preset's own address, read before the suite's fixture aims it at a closed port.
+_OLLAMA_URL = init.OLLAMA_URL
 _HEADER = "# The config of this ego-OS install, written by `kb init`."
 
 # These tests call the command's own function, below its `main()`. What the engine logs
@@ -111,7 +118,19 @@ _ENDPOINT_FLAGS = {
     ("anthropic", "openai-compatible"): ("--embed-model", "example-embed"),
     ("claude-code", "openai-compatible"): ("--embed-model", "example-embed"),
     ("none", "openai-compatible"): ("--embed-model", "example-embed"),
+    ("openai-compatible", "ollama"): ("--llm-model", "example-chat"),
 }
+
+
+def _choice_flags(llm: str, embed: str) -> list[str]:
+    """`--llm` and `--embed` with every other option the pair needs. The endpoint is a
+    port nothing listens on, with a key variable that is not set: nothing is asked of it.
+    Ollama is given neither, and is at the closed port of the suite's own fixture."""
+    flags = ["--llm", llm, "--embed", embed, *_ENDPOINT_FLAGS.get((llm, embed), ())]
+    if "openai-compatible" in (llm, embed) and embed != "ollama":
+        flags += ["--url", f"http://127.0.0.1:{free_port()}/v1", "--key-env",
+                  "ORCHARD_LLM_KEY"]
+    return flags
 
 
 @pytest.mark.parametrize("llm", init.LLM_CHOICES)
@@ -121,12 +140,8 @@ def test_every_pair_of_choices_writes_files_a_start_accepts(tmp_path, capsys, ll
     is written for every pair but none and none and routes every task where the choice
     sends it, the text is the engine's own writer's, and with the named variables set the
     start-up checks of `kb serve` pass for every service the install would run."""
-    flags = ["--database-url-env", "ORCHARD_KB_DATABASE_URL", "--llm", llm, "--embed", embed]
-    remote = "openai-compatible" in (llm, embed)
-    if remote:
-        # A port nothing listens on, and a key variable that is not set: nothing is asked.
-        flags += ["--url", f"http://127.0.0.1:{free_port()}/v1", "--key-env",
-                  "ORCHARD_LLM_KEY", *_ENDPOINT_FLAGS[llm, embed]]
+    flags = ["--database-url-env", "ORCHARD_KB_DATABASE_URL", *_choice_flags(llm, embed)]
+    keyed, ollama = "--key-env" in flags, embed == "ollama"
     # The one choice that asks a command on the machine: a signed-in stand-in for
     # `claude` is the only thing on the PATH the command is given.
     given = {}
@@ -136,7 +151,8 @@ def test_every_pair_of_choices_writes_files_a_start_accepts(tmp_path, capsys, ll
         tmp_path.mkdir()
     assert _run(tmp_path, *flags, env=given) == 0
     out, err = capsys.readouterr()
-    assert err == ""
+    # An Ollama that does not answer is a note; nothing else is asked, so nothing is said.
+    assert err.count("\n") == ollama and err.startswith("kb init: note: " if ollama else "")
 
     passes, embeds = llm != "none", embed != "none"
     routed = (llm, embed) != ("none", "none")
@@ -160,21 +176,23 @@ def test_every_pair_of_choices_writes_files_a_start_accepts(tmp_path, capsys, ll
         assert {name: route.provider for name, route in routes.items()} == {
             name: embedder if spec.kind == EMBED else completion
             for name, spec in TASKS.items()}
-        url = flags[flags.index("--url") + 1] if remote else None
+        url = flags[flags.index("--url") + 1] if keyed else init.OLLAMA_URL
         assert routing.read_text(encoding="utf-8") == render_routing(
             completion=completion, embed=embedder, url=url,
-            api_key_env="ORCHARD_LLM_KEY" if remote else None,
+            api_key_env="ORCHARD_LLM_KEY" if keyed else None,
             completion_model="example-chat" if llm == "openai-compatible" else None,
-            embed_model="example-embed" if embeds else None, passes_off=not passes) + "\n"
+            embed_model="qwen3-embedding:0.6b" if ollama else "example-embed",
+            query_instruction=QUERY_INSTRUCTION if ollama else None,
+            passes_off=not passes) + "\n"
         assert ("not used while [enrichment] llm_passes" in routing.read_text()) is not passes
 
     # The named variables, and nothing else, are reported as not set.
-    named = ["ORCHARD_KB_DATABASE_URL", *(["ORCHARD_LLM_KEY"] if remote else []),
+    named = ["ORCHARD_KB_DATABASE_URL", *(["ORCHARD_LLM_KEY"] if keyed else []),
              *(["ANTHROPIC_API_KEY"] if llm == "anthropic" else [])]
     assert [line.split()[3] for line in out.splitlines()
             if line.startswith("not set now: ")] == named
     assert ("not verified: " in out) is embeds
-    assert ("use the one endpoint" in out) is (llm == embed == "openai-compatible")
+    assert ("use the one endpoint" in out) is (llm == "openai-compatible" and embeds)
 
     # A host adds its own [mcp] table (the file has none); with the variables set, the
     # start is accepted, and without the database URL it is refused by name.
@@ -199,7 +217,8 @@ def test_the_choices_are_the_ones_the_command_line_takes():
     assert "--embed {" + ",".join(init.EMBED_CHOICES) + "}" in options
     assert tuple(init._LLM) == init.LLM_CHOICES == (
         "openai-compatible", "anthropic", "claude-code", "none")
-    assert tuple(init._EMBED) == init.EMBED_CHOICES == ("openai-compatible", "none")
+    assert tuple(init._EMBED) == init.EMBED_CHOICES == (
+        "openai-compatible", "ollama", "none")
     # `none` is last and is what an unanswered choice takes.
     args = _parser().parse_args(["init"])
     assert (args.llm, args.embed) == (None, None)
@@ -407,6 +426,15 @@ def test_a_file_that_exists_is_kept_unless_force_is_given(tmp_path, capsys):
     assert err == "kb init: kb.toml already exists; nothing was written (--force replaces it)\n"
     assert out == "" and (tmp_path / "kb.toml").read_text(encoding="utf-8") == "# mine\n"
 
+    # An option for a person's own notes: `--update` is named first, since `--force` drops
+    # what they added.
+    for argv in (("--notes", str(tmp_path)), ("--embed", "ollama")):
+        assert _run(tmp_path, *argv) == 1
+        assert capsys.readouterr() == (
+            "", "kb init: kb.toml already exists; nothing was written (--update changes it and "
+                "keeps what you added; --force replaces it)\n")
+    assert (tmp_path / "kb.toml").read_text(encoding="utf-8") == "# mine\n"
+
     # The routing file alone is in the way: the config is not written either.
     (tmp_path / "kb.toml").unlink()
     (tmp_path / "inference.toml").write_text("# my routing\n", encoding="utf-8")
@@ -608,6 +636,215 @@ def test_an_endpoint_that_gives_no_vector_is_a_note_and_the_width_is_not_verifie
     assert err == "" and "not verified" not in out and "not set now: ORCHARD_LLM_KEY" not in out
 
 
+# ---- Ollama --------------------------------------------------------------------------------
+#
+# `--embed ollama` is a preset over the OpenAI-compatible endpoint. Its address is a
+# constant, aimed at a closed port for every test (`tests/conftest.py`); a test that wants
+# an answer aims it at the fake, or gives the fake as `--url`.
+
+_OLLAMA_PLAIN = """\
+[provider.openai-compatible]
+url = "{url}"
+model = "qwen3-embedding:0.6b"    # the embedding model
+dimensions = 1024    # the width of every vector column
+"""
+
+
+@pytest.fixture
+def ollama(monkeypatch):
+    """A fake at the address the preset uses."""
+    with fake_embeddings() as fake:
+        monkeypatch.setattr(init, "OLLAMA_URL", fake.openai_url)
+        yield fake
+
+
+def _block(directory: Path) -> dict:
+    return _config(directory, "inference.toml")["provider"]["openai-compatible"]
+
+
+def test_ollama_needs_no_other_option(tmp_path, capsys, ollama):
+    """`--embed ollama` alone: Ollama's own address, the model the engine's instruction
+    was made for, its width and that instruction, and no key. One text is embedded there
+    to verify the width, without a key."""
+    assert (_OLLAMA_URL, init.OLLAMA_MODEL) == ("http://127.0.0.1:11434/v1",
+                                                "qwen3-embedding:0.6b")
+    assert _run(tmp_path, "--embed", "ollama", env={"KB_DATABASE_URL": _DSN}) == 0
+    assert capsys.readouterr() == ("wrote kb.toml\nwrote inference.toml\n"
+                                   "next:\n  kb config check\n  kb serve\n", "")
+    (request,) = ollama.requests
+    assert request["body"]["model"] == "qwen3-embedding:0.6b"
+    assert "Authorization" not in request["headers"]
+
+    assert _config(tmp_path)["embedding"] == {"enabled": True}
+    assert _config(tmp_path)["enrichment"] == {"llm_passes": False}
+    assert _OLLAMA_PLAIN.format(url=ollama.openai_url) in (
+        tmp_path / "inference.toml").read_text(encoding="utf-8")
+    assert _block(tmp_path) == {
+        "url": ollama.openai_url, "model": "qwen3-embedding:0.6b", "dimensions": 1024,
+        "query_instruction": QUERY_INSTRUCTION}
+    # Search asks in the form the model was trained on, and calls no score strong or weak.
+    embedder = load_embedder_config({}, path=str(tmp_path / "inference.toml"))
+    assert embedder.query_instruction_version == "instructed-v1"
+    assert embedder.thresholds is None
+
+
+def test_at_a_terminal_ollama_is_asked_nothing_more(tmp_path, capsys, ollama):
+    """Neither its address nor its model is asked for, nor a key. With the LLM passes on
+    an OpenAI-compatible endpoint the one endpoint is Ollama, and the question for their
+    model says so."""
+    ask = Script("", "none", "ollama")
+    assert _run(tmp_path, ask=ask) == 0
+    assert len(ask.questions) == 3 and "  2. ollama " in ask.questions[2]
+
+    ask = Script("", "openai-compatible", "2", "example-chat")
+    assert _run(tmp_path, "--force", ask=ask) == 0
+    assert ask.answers == [] and len(ask.questions) == 4
+    assert f"Ollama at {ollama.openai_url}" in ask.questions[3]
+    assert _block(tmp_path)["completion_model"] == "example-chat"
+
+
+def test_the_one_command_setup_asks_nothing_at_a_terminal(tmp_path, capsys, ollama):
+    """The quickstart's line, pasted with the next command under it: a question would take
+    that command for its answer. An option still names another variable."""
+    line = ("--notes", str(_notes(tmp_path)), "--llm", "none", "--embed", "ollama")
+    ask = Script()
+    assert _run(tmp_path, *line, ask=ask) == 0
+    assert _run(tmp_path, "--force", *line[2:], ask=ask) == 0
+    assert ask.questions == []
+    assert _config(tmp_path)["database"]["url"] == {"env": "KB_DATABASE_URL"}
+    assert _run(tmp_path, "--force", *line, "--database-url-env", "ORCHARD_KB_URL", ask=ask) == 0
+    assert _config(tmp_path)["database"]["url"] == {"env": "ORCHARD_KB_URL"}
+
+
+def test_an_address_and_a_model_replace_the_preset_s(tmp_path, capsys):
+    with fake_embeddings() as fake:
+        assert _run(tmp_path, "--embed", "ollama", "--url", fake.openai_url, "--embed-model",
+                    "qwen3-embedding:4b", "--embed-dimensions", "1024") == 0
+        assert [r["body"]["model"] for r in fake.requests] == ["qwen3-embedding:4b"]
+    assert capsys.readouterr().err == ""
+    assert (_block(tmp_path)["url"], _block(tmp_path)["model"]) == (
+        fake.openai_url, "qwen3-embedding:4b")
+
+
+@pytest.mark.parametrize("model, instructed", [
+    ("qwen3-embedding", True), ("qwen3-embedding:8b", True),
+    ("orchard/qwen3-embedding:0.6b", True),
+    ("models.example.com:5000/orchard/qwen3-embedding", True),
+    ("Qwen3-Embedding:0.6b", True), ("orchard/Qwen3-Embedding-0.6B:Q8_0", True),
+    ("models.example.com/orchard/Qwen3-Embedding-0.6B-GGUF:Q8_0", True),
+    ("example-embed", False), ("qwen3-embedding-tuned:1b", False), ("qwen3:0.6b", False),
+    ("qwen3-embedding/example-embed", False)])
+def test_the_instruction_is_written_for_its_own_family_of_models_only(tmp_path, capsys, ollama,
+                                                                      model, instructed):
+    """Another model gets no instruction made for this one, and one line says that its
+    queries are embedded as typed."""
+    assert _run(tmp_path, "--embed", "ollama", "--embed-model", model) == 0
+    assert _block(tmp_path).get("query_instruction") == (
+        QUERY_INSTRUCTION if instructed else None)
+    said = [line for line in capsys.readouterr().out.splitlines() if "as typed" in line]
+    assert len(said) == (not instructed) and all(model in line for line in said)
+
+    # The same model named on the general endpoint is the host's to instruct.
+    assert _run(tmp_path, "--force", "--embed", "openai-compatible", "--url",
+                ollama.openai_url, "--embed-model", model) == 0
+    assert "query_instruction" not in _block(tmp_path)
+    assert "as typed" not in capsys.readouterr().out
+
+
+def test_an_ollama_that_is_not_running_is_a_note_with_the_fix(tmp_path, capsys):
+    """The files are right whether or not Ollama is up, so they are written; the note is
+    one line that holds both commands, and the width is said not to be verified."""
+    assert _run(tmp_path, "--embed", "ollama") == 0
+    out, err = capsys.readouterr()
+    assert err.count("\n") == 1
+    assert err.startswith(f"kb init: note: Ollama at {init.OLLAMA_URL} gave no vector")
+    assert "`ollama serve`" in err and "`ollama pull qwen3-embedding:0.6b`" in err
+    assert "not verified: the width of the vectors qwen3-embedding:0.6b returns" in out
+    assert _left(tmp_path) == ["inference.toml", "kb.toml"]
+
+
+def test_a_model_ollama_does_not_have_is_a_note_with_the_command_that_pulls_it(
+        tmp_path, capsys, ollama):
+    """Ollama answers 404 for a model that is not pulled. For the preset that is one
+    command away, so it stops nothing here."""
+    ollama.status = 404
+    assert _run(tmp_path, "--embed", "ollama", "--embed-model", "example-embed") == 0
+    out, err = capsys.readouterr()
+    assert err.count("\n") == 1
+    assert err.startswith(f"kb init: note: Ollama at {ollama.openai_url} does not have the "
+                          "model example-embed (HTTP 404)")
+    assert "`ollama pull example-embed`" in err and "ollama serve" not in err
+    assert "not verified: " in out and _left(tmp_path) == ["inference.toml", "kb.toml"]
+
+
+@pytest.mark.parametrize("settings, said", [
+    ({"dimensions": 768}, "a vector of 768 values"), ({"status": 400}, "(HTTP 400)"),
+    ({"status": 401}, "(HTTP 401)"), ({"status": 403}, "(HTTP 403)")])
+def test_every_other_refusal_of_an_embed_stops_the_preset_too(tmp_path, capsys, ollama,
+                                                              settings, said):
+    for name, value in settings.items():
+        setattr(ollama, name, value)
+    assert _run(tmp_path, "--embed", "ollama") == 1
+    out, err = capsys.readouterr()
+    assert out == "" and err.count("\n") == 1 and said in err
+    assert "nothing was written (check --url and --embed-model)" in err
+    assert _left(tmp_path) == []
+
+
+def test_the_llm_passes_and_ollama_share_the_one_endpoint(tmp_path, capsys, ollama):
+    """`--llm openai-compatible` with `--embed ollama` is Ollama for both, and the output
+    says so. Its own address may be given; any other names a second endpoint, which a
+    routing file cannot hold."""
+    both = ("--llm", "openai-compatible", "--llm-model", "example-chat", "--embed", "ollama")
+    for given in ((), ("--url", ollama.openai_url), ("--url", ollama.openai_url + "/")):
+        assert _run(tmp_path, "--force", *both, *given) == 0
+        assert (f"the LLM passes and the embedder use the one endpoint, Ollama at "
+                f"{ollama.openai_url}") in capsys.readouterr().out
+        assert _block(tmp_path)["url"] == ollama.openai_url
+        assert _block(tmp_path)["completion_model"] == "example-chat"
+        assert _block(tmp_path)["model"] == "qwen3-embedding:0.6b"
+
+    other = tmp_path / "other"
+    other.mkdir()
+    asked = len(ollama.requests)
+    assert _run(other, *both, "--url", "https://example.com/v1") == 1
+    out, err = capsys.readouterr()
+    assert out == "" and err.count("\n") == 1 and err.startswith("kb init: ")
+    assert ollama.openai_url in err and "nothing was written" in err
+    assert _left(other) == [] and len(ollama.requests) == asked
+
+
+@pytest.mark.parametrize("llm", [(), ("--llm", "none"), ("--llm", "anthropic"),
+                                 ("--llm", "claude-code"),
+                                 ("--llm", "openai-compatible", "--llm-model", "example-chat")])
+def test_ollama_takes_no_key(tmp_path, capsys, llm):
+    """A key belongs to an endpoint that has one. With the passes on the same endpoint
+    too: that endpoint is Ollama."""
+    assert _run(tmp_path, *llm, "--embed", "ollama", "--key-env", "ORCHARD_LLM_KEY") == 2
+    assert "kb init: error: --key-env belongs to openai-compatible" in capsys.readouterr().err
+    assert _left(tmp_path) == []
+
+
+@pytest.mark.parametrize("flags, said", [
+    (("--llm-model", "example-chat"), "--llm-model belongs to --llm openai-compatible"),
+    (("--llm", "openai-compatible"), "--llm-model is needed"),
+    (("--embed-model", " "), "--embed-model is empty"),
+    (("--url", "example.com/v1"), "--url must be an http:// or https:// address"),
+    (("--url", "http://example.com:11434"), "--url must end in /v1"),
+])
+def test_an_option_the_preset_cannot_take_is_a_usage_error(tmp_path, capsys, flags, said):
+    assert _run(tmp_path, "--embed", "ollama", *flags) == 2
+    err = capsys.readouterr().err
+    assert err.startswith("usage: kb init ") and said in err, err
+    assert _left(tmp_path) == []
+
+
+def test_a_stated_width_is_held_for_the_preset_too(tmp_path, capsys, ollama):
+    assert _run(tmp_path, "--embed", "ollama", "--embed-dimensions", "768") == 1
+    assert "every vector column is 1024 wide" in capsys.readouterr().err
+    assert _left(tmp_path) == [] and ollama.requests == []
+
+
 # ---- your Claude Code login ---------------------------------------------------------------
 #
 # `--llm claude-code` asks the `claude` command whether it is signed in. Every test hands
@@ -623,8 +860,8 @@ _SIGN_IN_WAYS = [
     "in the environment of the user that runs kb serve)",
     "once signed in, turn the passes on: set llm_passes = true under [enrichment] in the "
     "kb.toml",
-    "  (or run kb init again with the same options and --force; that writes both files "
-    "anew, so put back the [[source]] and [mcp] tables you added)",
+    "  (or run kb init --update --llm claude-code, which does it for you and keeps "
+    "everything else in the file)",
 ]
 
 
@@ -774,10 +1011,10 @@ def test_claude_code_without_a_sign_in_enables_nothing_and_says_how_to_sign_in(
 
 
 def test_claude_code_once_signed_in_the_switch_alone_turns_the_passes_on(tmp_path, capsys):
-    """The first way the signed-out output names, and the one that loses nothing: the
+    """The first way the signed-out output names: the
     host has added a source and an `[mcp]` table since, signs in, and sets the one key.
     The file still loads, both tables are there, and the start-up checks pass with the
-    passes on and `claude` asked. `--force` would have written the file anew."""
+    passes on and `claude` asked. The second way is held in `test_init_update`."""
     stub = write_stub_claude(tmp_path / "claude", replies=False)
     stub.signed_out()
     host = tmp_path / "host"
@@ -786,7 +1023,7 @@ def test_claude_code_once_signed_in_the_switch_alone_turns_the_passes_on(tmp_pat
     assert _run(host, "--llm", "claude-code", env=env) == 0
     out = capsys.readouterr().out
     assert "set llm_passes = true under [enrichment] in the kb.toml" in out
-    assert "put back the [[source]] and [mcp] tables you added" in out
+    assert "run kb init --update --llm claude-code, which does it for you" in out
 
     config = host / "kb.toml"
     text = config.read_text(encoding="utf-8")
@@ -969,6 +1206,241 @@ def test_kb_init_never_writes_or_prints_a_claude_credential(tmp_path):
         assert secret not in printed
 
 
+# ---- a folder of notes ------------------------------------------------------------------------
+
+_PLAIN = """\
+# The config of this ego-OS install, written by `kb init`. `kb config check`
+# validates it, and `kb config show` prints every value and where it came from.
+
+[database]
+url = { env = "KB_DATABASE_URL" }
+schema = "kb"
+mode = "managed"
+
+[embedding]
+enabled = false
+
+[enrichment]
+llm_passes = false
+
+# Each source is its own [[source]] table: add one for every connector.
+"""
+
+
+def _notes(directory: Path) -> Path:
+    """A small folder of invented notes, with what the connector does not read beside
+    them: a hidden folder, a file that is not Markdown and a link out of the folder."""
+    notes = directory / "Notes"
+    for name, text in {
+            "Orchard.md": "# Orchard\n\nThe pear trees by the gate fruit in September.\n",
+            "Kitchen/Bread.md": "---\ntitle: Bread\n---\nProve the dough overnight.\n",
+            "Kitchen/Soup.md": "Leek and potato, no cream.\n",
+            ".obsidian/workspace.md": "not a note\n",
+            "Kitchen/list.txt": "not Markdown\n"}.items():
+        path = notes / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+    outside = directory / "outside.md"
+    outside.write_text("not in the folder\n", encoding="utf-8")
+    (notes / "Linked.md").symlink_to(outside)
+    return notes
+
+
+def _fingerprint(folder: Path) -> list[tuple]:
+    """Every path below `folder`, and `folder` itself, with its modification time and, for
+    a file, a digest of its bytes."""
+    return [(str(path.relative_to(folder)), path.lstat().st_mtime_ns,
+             hashlib.sha256(path.read_bytes()).hexdigest() if path.is_file() else None)
+            for path in sorted([folder, *folder.rglob("*")])]
+
+
+def test_without_notes_the_files_and_the_output_are_what_they_always_were(tmp_path, capsys):
+    """The option adds to a run that gives it and changes no byte of one that does not."""
+    assert _run(tmp_path) == 0
+    assert (tmp_path / "kb.toml").read_bytes() == _PLAIN.encode()
+    assert capsys.readouterr() == (
+        "wrote kb.toml\n"
+        "not set now: KB_DATABASE_URL (the database URL); set it where the kb commands run\n"
+        "next:\n  kb config check\n  kb serve\n", "")
+
+    with fake_embeddings() as fake:
+        assert _run(tmp_path, "--force", *_embed_flags(fake.openai_url),
+                    env={"ORCHARD_EMBED_KEY": _KEY, "KB_DATABASE_URL": _DSN}) == 0
+    assert (tmp_path / "kb.toml").read_text(encoding="utf-8") == _PLAIN.replace(
+        "enabled = false", "enabled = true").replace(
+        "# Each source", '[files]\ninference = "inference.toml"\n\n# Each source')
+    assert capsys.readouterr() == ("wrote kb.toml\nwrote inference.toml\n"
+                                   "next:\n  kb config check\n  kb serve\n", "")
+
+
+def test_notes_adds_the_source_and_the_listener_and_prints_the_agents_line(tmp_path, capsys):
+    """`--notes` appends one source over the folder and an `[mcp]` table, both as the
+    design words them, and the output ends with the command that connects an agent."""
+    notes = _notes(tmp_path)
+    assert _run(tmp_path, "--notes", str(notes), env={"KB_DATABASE_URL": _DSN}) == 0
+    assert (tmp_path / "kb.toml").read_text(encoding="utf-8") == _PLAIN + f"""
+[[source]]
+name = "notes"
+connector = "kb_connectors.obsidian:ObsidianAdapter"
+every = "tick"
+enrich = false
+[source.options]
+vault = "{notes}"
+layer = "Notes"
+stamp = false   # true writes an id into each note, so a moved note keeps its identity
+
+[mcp]
+host = "127.0.0.1"
+port = 3000
+"""
+    out, err = capsys.readouterr()
+    assert err == ""
+    assert out.splitlines() == [
+        "wrote kb.toml", "next:", "  kb config check", "  kb serve",
+        "to connect Claude Code, in another terminal while kb serve runs:",
+        "  claude mcp add --transport http kb http://127.0.0.1:3000/mcp"]
+
+
+def test_port_is_the_listeners_in_the_file_and_in_the_agents_line(tmp_path, capsys):
+    port = free_port()
+    assert _run(tmp_path, "--notes", str(_notes(tmp_path)), "--port", str(port)) == 0
+    assert _config(tmp_path)["mcp"] == {"host": "127.0.0.1", "port": port}
+    assert capsys.readouterr().out.splitlines()[-1] == (
+        f"  claude mcp add --transport http kb http://127.0.0.1:{port}/mcp")
+    # What was written is what a start takes.
+    env = {"KB_DATABASE_URL": _DSN}
+    loaded = load_config(tmp_path / "kb.toml", env=env)
+    assert start_up_checks(loaded, ["ingest", "mcp"], env) == _DSN
+
+
+def test_port_belongs_to_notes_and_is_a_port(tmp_path, capsys):
+    assert _run(tmp_path, "--port", "3100") == 2
+    assert "kb init: error: --port belongs to --notes" in capsys.readouterr().err
+    for port in ("0", "65536", "-1", "http"):
+        with pytest.raises(SystemExit) as stopped:
+            _run(tmp_path, "--notes", str(tmp_path), "--port", port)
+        assert stopped.value.code == 2
+        assert "--port: must be a port number, 1 to 65535" in capsys.readouterr().err
+    assert _left(tmp_path) == []
+
+
+@pytest.mark.parametrize("given, meant", [
+    ("Notes", "{cwd}/Notes"), ("./Kitchen/../Notes/", "{cwd}/Notes"), ("~/Notes", "{home}/Notes"),
+    ("Linked", "{cwd}/Linked")])
+def test_the_folder_is_written_absolute_and_not_resolved(tmp_path, monkeypatch, given, meant):
+    """Expanded, made absolute against the working directory and normalised; a link stays
+    the path the person gave."""
+    work, home = tmp_path / "work", tmp_path / "home"
+    for directory in (work, home):
+        (directory / "Notes").mkdir(parents=True)
+    (work / "Linked").symlink_to(home / "Notes")
+    monkeypatch.setenv("HOME", str(home))
+    assert _run(work, "--notes", given) == 0
+    assert _config(work)["source"][0]["options"]["vault"] == meant.format(cwd=work, home=home)
+
+
+def test_a_folder_of_any_name_reads_back_as_it_was_given(tmp_path):
+    notes = tmp_path / 'My "Notes" \\ Büro 🌳'
+    notes.mkdir()
+    assert _run(tmp_path, "--notes", str(notes)) == 0
+    assert _config(tmp_path)["source"][0]["options"]["vault"] == str(notes)
+
+
+def test_what_is_not_a_folder_is_refused_and_nothing_is_written(tmp_path, capsys):
+    (tmp_path / "note.md").write_text("one note\n", encoding="utf-8")
+    for given in ("absent", "note.md"):
+        assert _run(tmp_path, "--notes", given) == 1
+        assert capsys.readouterr() == (
+            "", f"kb init: --notes: {given} is not a directory; nothing was written\n")
+    # An unset variable in a script must not become the working directory.
+    assert _run(tmp_path, "--notes", " ") == 2
+    assert "kb init: error: --notes is empty" in capsys.readouterr().err
+    assert _left(tmp_path) == ["note.md"]
+
+
+def test_a_folder_that_cannot_be_listed_is_never_said_to_be_empty(tmp_path, capsys):
+    """The folder itself is refused, whatever was chosen; one below it is left out of the
+    count, and the line says so."""
+    notes = _notes(tmp_path)
+    try:
+        notes.chmod(0)
+        if os.access(notes, os.R_OK):
+            pytest.skip("this user reads every folder")
+        for flags in ((), ("--llm", "anthropic")):
+            assert _run(tmp_path, *flags, "--notes", str(notes)) == 1
+            out, err = capsys.readouterr()
+            assert out == "" and err.startswith(
+                f"kb init: --notes: {notes} cannot be listed (Permission denied); nothing was")
+        assert not (tmp_path / "kb.toml").exists()
+        notes.chmod(0o755)
+        (notes / "Kitchen").chmod(0)
+        assert _run(tmp_path, "--notes", str(notes), "--llm", "anthropic") == 0
+        assert (f"{notes} holds 1 Markdown file (not counting 1 folder that cannot be listed): "
+                "each can cost" in capsys.readouterr().out)
+    finally:
+        notes.chmod(0o755)
+        (notes / "Kitchen").chmod(0o755)
+
+
+@pytest.mark.parametrize("llm", init.LLM_CHOICES)
+@pytest.mark.parametrize("embed", init.EMBED_CHOICES)
+def test_notes_are_enriched_when_anything_was_chosen_and_an_llm_is_costed(tmp_path, capsys,
+                                                                          llm, embed):
+    """`enrich` follows the choice, for a `claude` that is not signed in too: there
+    `llm_passes` holds the passes back. The number of notes is said when an LLM would read
+    them, by the rule the connector walks by."""
+    notes = _notes(tmp_path)
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    flags = [*_choice_flags(llm, embed), "--notes", str(notes)]
+    assert _run(tmp_path, *flags, env={"PATH": str(empty)}) == 0
+    config = _config(tmp_path)
+    assert config["source"][0]["enrich"] is ((llm, embed) != ("none", "none"))
+    assert config["enrichment"]["llm_passes"] is (llm in ("openai-compatible", "anthropic"))
+
+    out = capsys.readouterr().out.splitlines()
+    costed = [line for line in out if "Markdown file" in line]
+    assert costed == ([] if llm == "none" else [
+        f"{notes} holds 3 Markdown files: each can cost up to 5 completion calls, plus "
+        "follow-on calls (entities, concepts, re-analysis, retries)"])
+    assert out[-1].startswith("  claude mcp add ")
+
+
+def test_the_calls_a_note_costs_are_the_shipped_passes():
+    """One completion call for each pass the shipped `enrichment.toml` runs over a new
+    note; a pass added or dropped there changes what `kb init` says."""
+    assert init.CALLS_PER_NOTE == len(passes_for_phase(load_passes({}), "enrich"))
+
+
+def test_notes_are_never_asked_for(tmp_path):
+    ask = Script("", "", "")
+    assert _run(tmp_path, ask=ask) == 0
+    assert len(ask.questions) == 3 and not any("notes" in q.lower() for q in ask.questions)
+    assert "source" not in _config(tmp_path)
+
+
+def test_a_first_sync_stores_every_note_and_changes_none(tmp_path, monkeypatch, capsys, database,
+                                                         isolated_environ):
+    """`kb init --notes`, then `kb sync notes`: every note is in the database under the
+    layer, and the folder is the one it was, names, contents and times."""
+    notes = _notes(tmp_path)
+    before = _fingerprint(notes)
+    work = tmp_path / "work"
+    work.mkdir()
+    monkeypatch.chdir(work)
+    isolated_environ["KB_DATABASE_URL"] = database
+    assert main(["init", "--notes", str(notes)]) == 0
+    capsys.readouterr()
+    assert main(["sync", "notes"]) == 0
+    assert "[notes] upserted=3 deleted=0 errors=0" in capsys.readouterr().out
+    with psycopg.connect(database) as conn:
+        stored = conn.execute("SELECT path::text, title FROM kb.nodes WHERE source = 'notes' "
+                              "AND type = 'note' ORDER BY 1").fetchall()
+    assert stored == [("Notes.Kitchen.Bread", "Bread"), ("Notes.Kitchen.Soup", "Soup"),
+                      ("Notes.Orchard", "Orchard")]
+    assert _fingerprint(notes) == before
+
+
 # ---- the command line, as a process ---------------------------------------------------------
 
 def test_the_command_runs_without_a_terminal_and_its_config_checks(tmp_path):
@@ -1013,7 +1485,6 @@ def test_at_a_real_terminal_the_command_asks_and_takes_what_is_typed(tmp_path):
     """The same command with a terminal on its standard input: it asks its three
     questions, takes a name, a number and an empty line, and writes what they say. This
     is the one test that goes through `terminal_ask`; the others hand `run` a script."""
-    import os
     import pty
     import select
     import time

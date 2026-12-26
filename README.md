@@ -21,7 +21,11 @@ them the install is the headless engine. The details are in
 
 ## Quickstart
 
-Write a `kb.toml` (a database, a schema and a source of notes), then:
+To search a folder of your own Markdown notes from Claude Code, follow the one-page
+[personal quickstart](docs/setup/personal-quickstart.md).
+
+To put the engine inside an application, write a `kb.toml` (a database, a schema and a
+source of notes), then:
 
 ```sh
 kb config check      # validate kb.toml and its connectors; connects to nothing
